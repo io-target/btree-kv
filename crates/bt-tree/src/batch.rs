@@ -7,6 +7,7 @@
 //!
 //! put:  1 | klen u32 | vlen u32 | key | value
 //! del:  2 | klen u32 | key
+//! range: 3 | start len u32 | end len u32 | start | end
 //! ```
 //!
 //! The payload is opaque bytes of the caller. The tree is changed from this buffer and a log stores this buffer, so a
@@ -16,12 +17,23 @@ use crate::{Error, Result};
 
 const PUT: u8 = 1;
 const DEL: u8 = 2;
+const DEL_RANGE: u8 = 3;
 
 /// One change of a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op<'a> {
-    Put { key: &'a [u8], val: &'a [u8] },
-    Del { key: &'a [u8] },
+    Put {
+        key: &'a [u8],
+        val: &'a [u8],
+    },
+    Del {
+        key: &'a [u8],
+    },
+    /// Remove every key from `start` (included) to `end` (excluded).
+    DelRange {
+        start: &'a [u8],
+        end: &'a [u8],
+    },
 }
 
 /// A list of changes under construction.
@@ -65,6 +77,18 @@ impl Batch {
         self.buf.push(DEL);
         self.buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(key);
+        self
+    }
+
+    /// Remove every key from `start` (included) to `end` (excluded).
+    ///
+    /// In one batch, range deletes must not overlap, and no later put may lie inside an earlier range.
+    pub fn del_range(&mut self, start: &[u8], end: &[u8]) -> &mut Self {
+        self.buf.push(DEL_RANGE);
+        self.buf.extend_from_slice(&(start.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(&(end.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(start);
+        self.buf.extend_from_slice(end);
         self
     }
 
@@ -119,6 +143,13 @@ fn next_op<'a>(b: &mut &'a [u8]) -> Option<Op<'a>> {
         DEL => {
             let klen = take_len(b)?;
             Some(Op::Del { key: take(b, klen)? })
+        }
+        DEL_RANGE => {
+            let (slen, elen) = (take_len(b)?, take_len(b)?);
+            Some(Op::DelRange {
+                start: take(b, slen)?,
+                end: take(b, elen)?,
+            })
         }
         _ => None,
     }

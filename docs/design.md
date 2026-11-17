@@ -685,3 +685,67 @@ commits follow while it is written.
   without one device read.
 - A batch with one key in each of hundreds of leaves is refused with
   `BatchTooLarge` and changes nothing.
+
+## 13. Range delete
+
+`del_range(start, end)` removes every key from `start` (included) to
+`end` (excluded). It is a batch operation like put and delete.
+
+### 13.1 Only the two edges are used
+
+```
+ del_range(a, b):
+
+                     root
+          /     |      |      |     \\
+        [..]  [edge]  [in]   [in]  [edge]  [..]
+                |      \\______/       |
+              path      unlinked     path
+              to a      whole,       to b
+                        unread
+```
+
+| Page | What happens |
+|---|---|
+| On the way to `a` or to `b` | It must be in memory. Its keys inside the range are removed; its children between the edges are unlinked |
+| A child wholly inside the range | Its entry is removed from the parent. The page is not read. It goes on the *dead list* |
+| A leaf that the range empties | Unlinked in `finish`, like after a delete |
+
+So a range delete reads at most two paths, however many keys it removes.
+In a test, removing 8000 of 9000 keys from a cold tree reads no more than
+`2 * height` pages.
+
+### 13.2 Giving the pages back: the dead list
+
+An unlinked subtree still holds device pages. `reap` goes through the
+dead list:
+
+| Dead page | How it is given up |
+|---|---|
+| A leaf that is not in memory | By its address alone: no read |
+| A page in memory | Its children join the dead list; the page is dropped |
+| An interior page that is not in memory | It must be read first, to learn its children |
+
+`apply` reaps what needs no read at once. The rest is reaped before the
+next freeze: **a checkpoint never holds dead subtrees.** That keeps the
+dead list out of the device format: a crash before the checkpoint simply
+replays the range delete from the log. In the same test, freeing over 600
+pages took fewer than one read per 20 pages.
+
+If a dead interior page cannot be read, that one page is given up and
+what lies below it leaks. `Tree::leaked` counts such subtrees; the tree
+works on.
+
+### 13.3 Range deletes in a batch
+
+A range delete unlinks pages in the middle of a batch, so two rules keep
+the "no key is routed to an unprepared page" argument of section 5:
+
+| Rule | Reason |
+|---|---|
+| No put after a range delete may lie inside its range | Such a key would be routed into the left edge's subtree, on a path that was not prepared. The batch is refused with `BadBatch` |
+| Range deletes of one batch must not overlap | The same, for the second range's edges |
+| A delete after a range delete of a key inside its range is skipped | The key is gone already |
+
+Keys outside the range are routed as before: the entries removed from a
+parent all lie between the two edge children.

@@ -260,6 +260,13 @@ impl<D: Device + Clone> Tree<D> {
         self.apply(&b).await
     }
 
+    /// Remove every key from `start` (included) to `end` (excluded). The leaves in between are not read.
+    pub async fn del_range(&self, start: &[u8], end: &[u8]) -> Result<()> {
+        let mut b = Batch::new();
+        b.del_range(start, end);
+        self.apply(&b).await
+    }
+
     /// Remove `key`.
     pub async fn del(&self, key: &[u8]) -> Result<()> {
         let mut b = Batch::new();
@@ -292,15 +299,59 @@ impl<D: Device + Clone> Tree<D> {
         while self.flushing.replace(true) {
             self.changed.wait().await;
         }
-        let pages = self.core.borrow_mut().freeze();
-        at_freeze();
-        let r = self.write_pages(pages).await;
+        let r = self.freeze_and_write(at_freeze).await;
         if r.is_err() {
             self.poisoned.set(true);
             self.flushing.set(false);
             self.changed.notify();
         }
         r
+    }
+
+    async fn freeze_and_write(&self, at_freeze: impl FnOnce()) -> Result<()> {
+        // a checkpoint must not hold dead subtrees: after it, nothing would remember to free them
+        let pages = loop {
+            let want = {
+                let mut core = self.core.borrow_mut();
+                match core.reap() {
+                    // the freeze, in the step that found nothing dead
+                    None => break core.freeze(),
+                    Some(want) => want,
+                }
+            };
+            self.load_dead(want).await?;
+        };
+        at_freeze();
+        self.write_pages(pages).await
+    }
+
+    /// Bring a dead interior page into memory so that its children can be given up. A page that cannot be read is
+    /// given up alone, and what lies below it leaks.
+    async fn load_dead(&self, want: Want) -> Result<()> {
+        match self.make_available(want).await {
+            Err(Error::Corrupt(_)) => {
+                self.core.borrow_mut().forget_dead(want.child.addr);
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
+    /// Give up the pages of every subtree a range delete unlinked. A checkpoint does this by itself.
+    pub async fn reap(&self) -> Result<()> {
+        self.usable()?;
+        loop {
+            let want = self.core.borrow_mut().reap();
+            match want {
+                None => return Ok(()),
+                Some(want) => self.load_dead(want).await?,
+            }
+        }
+    }
+
+    /// Dead subtrees that could not be read, and so leaked.
+    pub fn leaked(&self) -> u64 {
+        self.core.borrow().leaked()
     }
 
     /// The second half: write the root slot. When it is durable, this checkpoint is the current one and the pages
@@ -371,7 +422,7 @@ impl<D: Device + Clone> Tree<D> {
     ///
     /// The check needs every page in memory at once, so the cache limit does not apply while it runs.
     pub async fn check(&self) -> Result<usize> {
-        self.usable()?;
+        self.reap().await?;
         let limit = self.core.borrow_mut().set_cache_pages(usize::MAX);
         let r = loop {
             let step = self.core.borrow().check();
@@ -482,6 +533,11 @@ pub(crate) mod tests {
         }
         fn dev(&self) -> Rc<SimDevice> {
             self.0.dev.clone()
+        }
+        /// Like [`T::reopen`], with another configuration.
+        pub fn reopen_with(&mut self, cfg: Config) -> T {
+            self.flush();
+            T(block_on(Tree::open(self.dev(), cfg)).unwrap())
         }
         /// The tree as a restart finds it: a new tree on the same device, from a checkpoint made now.
         pub fn reopen(&mut self) -> T {
@@ -1082,6 +1138,7 @@ pub(crate) mod tests {
                         match op {
                             crate::Op::Put { key, val } => m.insert(key.to_vec(), val.to_vec()),
                             crate::Op::Del { key } => m.remove(key),
+                            crate::Op::DelRange { .. } => unreachable!(),
                         };
                     }
                 }
@@ -1449,5 +1506,142 @@ pub(crate) mod tests {
         };
         let r = block_on(Tree::create(Rc::new(SimDevice::new(4096, 1 << 10, 0)), cfg));
         assert!(matches!(r, Err(Error::BadConfig(_))));
+    }
+
+    // ---------------------------------------------------------------- range delete
+
+    fn del_range(t: &mut T, model: &mut Model, a: &[u8], b: &[u8]) {
+        block_on(t.0.del_range(a, b)).unwrap();
+        model.retain(|k, _| !(a <= k.as_slice() && k.as_slice() < b));
+    }
+
+    #[test]
+    fn a_range_delete_removes_exactly_its_range() {
+        let (mut t, mut model) = filled(3000, &mut Rng::new(90));
+        del_range(&mut t, &mut model, &key(1000, 8), &key(1010, 8));
+        del_range(&mut t, &mut model, &key(2000, 8), &key(4000, 8));
+        del_range(&mut t, &mut model, &key(500, 8), &key(500, 8));
+        del_range(&mut t, &mut model, &key(700, 8), &key(600, 8));
+        assert_same(&mut t, &model);
+        del_range(&mut t, &mut model, b"", b"zzzz");
+        assert_same(&mut t, &model);
+        assert_eq!((model.len(), t.height(), t.0.pages_in_memory()), (0, 1, 1));
+    }
+
+    #[test]
+    fn random_range_deletes_match_a_model() {
+        for seed in 0..5 {
+            let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));
+            let mut t = T(block_on(Tree::create(dev, SMALL)).unwrap());
+            let mut rng = Rng::new(100 + seed);
+            let mut model = Model::new();
+            for round in 0..200 {
+                let mut b = Batch::new();
+                for _ in 0..40 {
+                    let k = key(rng.below(3000), 8);
+                    let v = rng.bytes_below(500);
+                    b.put(&k, &v);
+                    model.insert(k, v);
+                }
+                assert_eq!(t.apply(&b), Ok(()));
+                // a range of any width: a few keys, or most of the tree
+                let from = rng.below(3000);
+                let width = if rng.below(5) == 0 {
+                    rng.below(2500)
+                } else {
+                    rng.below(60)
+                };
+                del_range(&mut t, &mut model, &key(from, 8), &key(from + width, 8));
+                if round % 10 == 9 {
+                    t.flush();
+                }
+                if round % 40 == 39 {
+                    assert_same(&mut t, &model);
+                    assert_same(&mut t.reopen_with(SMALL), &model);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_mixes_range_deletes_with_other_operations_in_order() {
+        let (mut t, mut model) = filled(3000, &mut Rng::new(91));
+        let mut b = Batch::new();
+        // a put that the range delete after it removes again; a put and a delete outside; a delete inside
+        b.put(&key(1500, 8), b"gone");
+        b.del_range(&key(1000, 8), &key(2000, 8));
+        b.put(&key(2500, 8), b"stays");
+        b.del(&key(1700, 8));
+        b.del(&key(300, 8));
+        b.del_range(&key(2000, 8), &key(2100, 8));
+        assert_eq!(t.apply(&b), Ok(()));
+        model.retain(|k, _| !(key(1000, 8) <= *k && *k < key(2100, 8)));
+        model.insert(key(2500, 8), b"stays".to_vec());
+        model.remove(&key(300, 8));
+        assert_same(&mut t, &model);
+
+        let mut bad = Batch::new();
+        bad.del_range(&key(100, 8), &key(200, 8)).put(&key(150, 8), b"inside");
+        assert!(matches!(t.apply(&bad), Err(Error::BadBatch(_))));
+        let mut bad = Batch::new();
+        bad.del_range(&key(100, 8), &key(200, 8))
+            .del_range(&key(150, 8), &key(250, 8));
+        assert!(matches!(t.apply(&bad), Err(Error::BadBatch(_))));
+        assert_same(&mut t, &model);
+    }
+
+    #[test]
+    fn a_range_delete_reads_the_two_edges_and_no_leaf_in_between() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        for n in 0..9000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        let free_before = t.0.free_pages();
+        let reads = dev.stats().reads;
+        block_on(t.0.del_range(&key(500, 8), &key(8500, 8))).unwrap();
+        let for_the_delete = dev.stats().reads - reads;
+        assert!(
+            for_the_delete <= 2 * u64::from(t.height()),
+            "{for_the_delete} reads for the delete itself"
+        );
+
+        // the pages come back with the next checkpoint: it reads the interior pages of the range, not its leaves
+        t.flush();
+        let freed = t.0.free_pages() - free_before;
+        let all = dev.stats().reads - reads;
+        assert!(freed > 600, "{freed} pages freed");
+        assert!(all < freed / 20, "{all} reads to free {freed} pages");
+        assert_eq!(t.0.leaked(), 0);
+        assert_eq!(t.check(), Ok(1000));
+        assert_eq!(t.reopen().check(), Ok(1000));
+    }
+
+    #[test]
+    fn a_dead_page_that_cannot_be_read_leaks_and_the_tree_goes_on() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        for n in 0..9000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        assert!(t.height() >= 3);
+        // bring the pages of the keys used below into memory
+        assert!(t.get(&key(100, 8)).is_some() && t.get(b"still").is_none());
+        block_on(t.0.del_range(&key(500, 8), &key(8500, 8))).unwrap();
+        // damage every page that is not in memory: the dead interior pages are among them
+        let loaded = t.0.core.borrow().loaded_addrs();
+        for addr in 2..dev.geometry().blocks {
+            if !loaded.contains(&addr) {
+                dev.flip_byte(addr, 200);
+            }
+        }
+        block_on(t.0.reap()).unwrap();
+        assert!(t.0.leaked() > 0);
+        t.put(b"still", b"works").unwrap();
+        assert_eq!(t.get(b"still").as_deref(), Some(&b"works"[..]));
+        assert_eq!(t.get(&key(100, 8)), Some(vec![0; 300]));
+        assert_eq!(t.get(&key(5000, 8)), None);
     }
 }

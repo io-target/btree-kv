@@ -147,6 +147,10 @@ pub(crate) struct Core<D: Device> {
     generation: u64,
     /// The checkpoint that is being written.
     ckpt: Option<Ckpt<D::Buf>>,
+    /// Subtrees a range delete unlinked: their pages are still in use until [`Core::reap`] has gone through them.
+    dead: Vec<(ChildRef, u8)>,
+    /// Dead subtrees that could not be read: their pages stay in use until a repair.
+    leaked: u64,
     /// Most pages to keep in memory. Dirty pages cannot leave, so there may be more for a while.
     cache_pages: usize,
     /// The clock hand: the next frame to look at for eviction.
@@ -195,6 +199,8 @@ impl<D: Device> Core<D> {
             bitmap_head: ChildRef::default(),
             generation: 1,
             ckpt: None,
+            dead: Vec::new(),
+            leaked: 0,
             cache_pages: cfg.cache_pages,
             hand: 0,
             installs: 0,
@@ -278,6 +284,12 @@ impl<D: Device> Core<D> {
     /// The device block where the page at `addr` starts.
     pub fn block_of(&self, addr: u64) -> u64 {
         addr * self.bpp
+    }
+
+    /// Addresses of the pages in memory.
+    #[cfg(test)]
+    pub fn loaded_addrs(&self) -> Vec<u64> {
+        self.map.keys().copied().collect()
     }
 
     /// Addresses of the leaves in memory.
@@ -605,11 +617,31 @@ impl<D: Device> Core<D> {
     /// is in memory; if anything is wrong or missing, nothing has changed. *Apply* then makes all the changes in one
     /// step and cannot fail.
     pub fn apply(&mut self, ops: Ops<'_>) -> Try<()> {
+        let inside = |ranges: &[(&[u8], &[u8])], key: &[u8]| ranges.iter().any(|&(a, b)| a <= key && key < b);
         let mut count = 0u64;
+        // the range deletes of the batch, in order
+        let mut ranges: Vec<(&[u8], &[u8])> = Vec::new();
         for op in ops.clone() {
             match op {
-                Op::Put { key, val } => self.check_entry(key, val)?,
+                Op::Put { key, val } => {
+                    self.check_entry(key, val)?;
+                    if inside(&ranges, key) {
+                        return Err(Error::BadBatch("a put lies inside an earlier range delete of the batch").into());
+                    }
+                }
                 Op::Del { key } => self.check_entry(key, &[])?,
+                Op::DelRange { start, end } => {
+                    self.check_entry(start, &[])?;
+                    self.check_entry(end, &[])?;
+                    if start < end {
+                        if ranges.iter().any(|&(a, b)| start < b && a < end) {
+                            return Err(Error::BadBatch("range deletes of one batch overlap").into());
+                        }
+                        ranges.push((start, end));
+                        // it changes two paths
+                        count += 1;
+                    }
+                }
             }
             count += 1;
         }
@@ -617,12 +649,26 @@ impl<D: Device> Core<D> {
         if self.alloc.free() < count * (2 * u64::from(self.height) + 1) + self.ckpt_reserve() {
             return Err(Error::NoSpace.into());
         }
+        let mut done = 0;
         for op in ops.clone() {
-            let (Op::Put { key, .. } | Op::Del { key }) = op;
-            self.find_leaf(key)?;
+            match op {
+                Op::Put { key, .. } => drop(self.find_leaf(key)?),
+                // a key inside an earlier range delete is gone by then: nothing to find
+                Op::Del { key } if inside(&ranges[..done], key) => {}
+                Op::Del { key } => drop(self.find_leaf(key)?),
+                Op::DelRange { start, end } if start < end => {
+                    self.find_leaf(start)?;
+                    self.find_leaf(end)?;
+                    done += 1;
+                }
+                Op::DelRange { .. } => {}
+            }
         }
-        // Prepared. From here on no page can be missing: applying only splits pages that are in memory into pages
-        // that are in memory, and unlinks nothing before `finish`, so no key is routed to another page.
+        // Prepared. From here on no page can be missing. Applying only splits pages that are in memory into pages
+        // that are in memory. A range delete unlinks subtrees, but only keys inside its range were routed there, and
+        // no later operation of the batch uses such a key. Empty pages are unlinked only in `finish`. So no key is
+        // routed to a page that was not prepared.
+        let mut done = 0;
         for op in ops {
             match op {
                 Op::Put { key, val } => {
@@ -630,6 +676,7 @@ impl<D: Device> Core<D> {
                     self.touch_path(leaf);
                     self.put_in(leaf, key, val);
                 }
+                Op::Del { key } if inside(&ranges[..done], key) => {}
                 Op::Del { key } => {
                     let leaf = self.locate(key).expect("prepared");
                     if page::search(self.buf(leaf), key).is_ok() {
@@ -637,10 +684,121 @@ impl<D: Device> Core<D> {
                         self.del_in(leaf, key);
                     }
                 }
+                Op::DelRange { start, end } if start < end => {
+                    self.del_range(start, end);
+                    done += 1;
+                }
+                Op::DelRange { .. } => {}
             }
         }
         self.finish();
+        // free what can be freed without reading
+        self.reap();
         Ok(())
+    }
+
+    // ------------------------------------------------------------ range delete
+
+    /// Remove every key from `a` to `b` (excluded). Only the two paths to `a` and `b` are used: a subtree that lies
+    /// wholly between them is unlinked without being read.
+    fn del_range(&mut self, a: &[u8], b: &[u8]) {
+        let leaf = self.locate(a).expect("prepared");
+        self.touch_path(leaf);
+        let leaf = self.locate(b).expect("prepared");
+        self.touch_path(leaf);
+        let root = self.map[&self.root.addr];
+        self.del_range_in(root, a, b, true, true);
+    }
+
+    /// Remove the keys of the range from the subtree in frame `f`. `low`: the page is on the way to `a`, so it may
+    /// hold keys below the range; otherwise all its keys are at or above `a`. `high`: the same for `b` and the keys
+    /// at or above the range.
+    fn del_range_in(&mut self, f: u32, a: &[u8], b: &[u8], low: bool, high: bool) {
+        let p = self.buf(f);
+        let n = page::nslots(p);
+        if page::is_leaf(p) {
+            let from = if low {
+                page::search(p, a).unwrap_or_else(|i| i)
+            } else {
+                0
+            };
+            let to = if high {
+                page::search(p, b).unwrap_or_else(|i| i)
+            } else {
+                n
+            };
+            for i in (from..to).rev() {
+                page::remove(self.buf_mut(f), i);
+            }
+            if to > from && page::nslots(self.buf(f)) == 0 && self.height > 1 {
+                // `finish` finds this leaf again on the way to `a` or to `b`
+                self.emptied.push(if low { a.to_vec() } else { b.to_vec() });
+            }
+            return;
+        }
+        let level = page::level(p);
+        // the edge children: the one on the way to `a` and the one on the way to `b`. Every child between them, and
+        // every child on a side without an edge, lies wholly inside the range.
+        let (i, j) = (low.then(|| page::route(p, a)), high.then(|| page::route(p, b)));
+        let (first, last) = (i.map_or(0, |i| i + 1), j.unwrap_or(n));
+        for c in (first..last).rev() {
+            self.dead.push((page::child(self.buf(f), c), level - 1));
+            page::remove(self.buf_mut(f), c);
+        }
+        if let Some(i) = i {
+            let left = self.map[&page::child(self.buf(f), i).addr];
+            self.del_range_in(left, a, b, true, j == Some(i));
+        }
+        if let Some(j) = j
+            && i != Some(j)
+        {
+            // after the removal it is the first child that was not removed
+            let right = self.map[&page::child(self.buf(f), first).addr];
+            self.del_range_in(right, a, b, false, true);
+        }
+    }
+
+    /// Go through the dead subtrees and give up their pages. A leaf that is not in memory is given up by its address
+    /// alone, unread. An interior page must be in memory to name its children: `Some(want)` asks for the first one
+    /// that is not, and the rest waits.
+    pub fn reap(&mut self) -> Option<Want> {
+        while let Some((child, level)) = self.dead.pop() {
+            match self.map.get(&child.addr) {
+                Some(&f) if self.frame(f).buf.is_some() => {
+                    let p = self.buf(f);
+                    if level > 0 {
+                        let children: Vec<_> = (0..page::nslots(p)).map(|i| (page::child(p, i), level - 1)).collect();
+                        self.dead.extend(children);
+                    }
+                    self.drop_page(f);
+                }
+                None if level == 0 => self.retired.push(child.addr),
+                _ => {
+                    self.dead.push((child, level));
+                    return Some(Want {
+                        child,
+                        level,
+                        scan: false,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// The dead page `addr` cannot be read: give up that one page. What lies below it stays in use: a leak that only
+    /// a repair can undo.
+    pub fn forget_dead(&mut self, addr: u64) {
+        if let Some(i) = self.dead.iter().position(|(child, _)| child.addr == addr) {
+            self.dead.swap_remove(i);
+            self.retired.push(addr);
+            self.leaked += 1;
+        }
+    }
+
+    /// Dead subtrees that could not be read.
+    pub fn leaked(&self) -> u64 {
+        self.leaked
     }
 
     fn put_in(&mut self, leaf: u32, key: &[u8], val: &[u8]) {
@@ -776,6 +934,7 @@ impl<D: Device> Core<D> {
     /// sets a copy aside first ([`Core::touch`]).
     pub fn freeze(&mut self) -> usize {
         assert!(self.ckpt.is_none(), "one checkpoint at a time");
+        assert!(self.dead.is_empty(), "dead subtrees are given up before a freeze");
         // the dirty pages, every child before its parent, the root last
         let mut order = Vec::new();
         if let Some(&root) = self.map.get(&self.root.addr)
@@ -988,7 +1147,7 @@ impl<D: Device> Core<D> {
             }
             used.set(addr);
         }
-        if used != self.alloc_without_hint() {
+        if self.leaked == 0 && (!self.dead.is_empty() || used != self.alloc_without_hint()) {
             let bad = format!(
                 "{} pages in use, {} accounted for",
                 self.pages - self.alloc.free(),

@@ -224,6 +224,7 @@ fn commits_in_flight_are_recovered_in_lsn_order() {
                 match op {
                     bt_tree::Op::Put { key, val } => model.insert(key.to_vec(), val.to_vec()),
                     bt_tree::Op::Del { key } => model.remove(key),
+                    bt_tree::Op::DelRange { .. } => unreachable!(),
                 };
             }
         }
