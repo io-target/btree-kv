@@ -749,3 +749,25 @@ the "no key is routed to an unprepared page" argument of section 5:
 
 Keys outside the range are routed as before: the entries removed from a
 parent all lie between the two edge children.
+
+## 14. Merging thin leaves
+
+A delete can leave a leaf nearly empty. `finish` tries to join it with a
+neighbour.
+
+| Rule | Value |
+|---|---|
+| A leaf is thin when its entries use less than | a third of a page |
+| It is joined with | the neighbour before or after it under the same parent |
+| Only if that neighbour is | in memory, and both fit in 65 % of a page |
+| Otherwise | nothing happens: no page is read for a merge |
+
+The left page takes the entries; the right page and its entry in the
+parent go. Keys of the right page are then routed to the left one, since
+its separator is the nearest one below them. A root left with one child
+is dropped.
+
+It is best effort by design: a thin leaf whose neighbours are not in
+memory stays thin. In a test, deleting four of every five keys, spread
+evenly so that no leaf empties by itself, gives back over two thirds of
+the pages.

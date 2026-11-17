@@ -1644,4 +1644,48 @@ pub(crate) mod tests {
         assert_eq!(t.get(&key(100, 8)), Some(vec![0; 300]));
         assert_eq!(t.get(&key(5000, 8)), None);
     }
+
+    // ---------------------------------------------------------------- leaf merge
+
+    #[test]
+    fn deleting_most_keys_gives_most_pages_back() {
+        let mut t = tree();
+        for n in 0..8000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let before = t.0.pages_in_memory();
+        // four of every five keys go, spread evenly: no leaf becomes empty by itself
+        for n in (0..8000).filter(|n| n % 5 != 0) {
+            assert!(t.del(&key(n, 8)));
+        }
+        let after = t.0.pages_in_memory();
+        assert!(after * 3 < before, "{before} pages before, {after} after");
+        assert_eq!(t.check(), Ok(1600));
+        for n in (0..8000).step_by(5) {
+            assert_eq!(t.get(&key(n, 8)), Some(vec![0; 300]));
+        }
+        assert_eq!(t.reopen().check(), Ok(1600));
+    }
+
+    #[test]
+    fn a_merge_never_reads_a_page() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        for n in 0..4000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        // only the path of each deleted key is in memory: its neighbours are not, so nothing merges and nothing is read
+        for n in (0..4000).step_by(40) {
+            let paths = dev.stats().reads;
+            for m in n..n + 9 {
+                assert!(t.del(&key(m, 8)));
+            }
+            assert!(
+                dev.stats().reads - paths <= 2 * u64::from(t.height()),
+                "only paths are read"
+            );
+        }
+        assert_eq!(t.check(), Ok(4000 - 900));
+    }
 }

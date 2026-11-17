@@ -162,6 +162,8 @@ pub(crate) struct Core<D: Device> {
     path: Vec<Hop>,
     /// Keys whose delete left an empty leaf; [`Core::finish`] removes those leaves.
     emptied: Vec<Vec<u8>>,
+    /// Keys whose delete left a leaf under a third full; [`Core::finish`] tries to merge those leaves.
+    thinned: Vec<Vec<u8>>,
 }
 
 impl<D: Device> std::fmt::Debug for Core<D> {
@@ -207,6 +209,7 @@ impl<D: Device> Core<D> {
             evictions: 0,
             path: Vec::new(),
             emptied: Vec::new(),
+            thinned: Vec::new(),
         })
     }
 
@@ -733,6 +736,8 @@ impl<D: Device> Core<D> {
             if to > from && page::nslots(self.buf(f)) == 0 && self.height > 1 {
                 // `finish` finds this leaf again on the way to `a` or to `b`
                 self.emptied.push(if low { a.to_vec() } else { b.to_vec() });
+            } else if to > from && self.height > 1 {
+                self.thinned.push(if low { a.to_vec() } else { b.to_vec() });
             }
             return;
         }
@@ -869,9 +874,20 @@ impl<D: Device> Core<D> {
         let p = self.buf_mut(leaf);
         let i = page::search(p, key).expect("the key is there");
         page::remove(p, i);
-        if page::nslots(p) == 0 && self.height > 1 {
-            self.emptied.push(key.to_vec());
+        let (left, used) = (page::nslots(p), page::used(p));
+        if self.height == 1 {
+            return;
         }
+        if left == 0 {
+            self.emptied.push(key.to_vec());
+        } else if used < Self::thin(self.psz) {
+            self.thinned.push(key.to_vec());
+        }
+    }
+
+    /// A leaf with fewer bytes in use than this is worth merging: a third of a page.
+    fn thin(psz: usize) -> usize {
+        (psz - page::HDR) / 3
     }
 
     /// Structural clean-up after a change: unlink the leaves a delete left empty.
@@ -884,6 +900,75 @@ impl<D: Device> Core<D> {
             if page::nslots(self.buf(leaf)) == 0 && self.height > 1 {
                 self.unlink(leaf);
             }
+        }
+        while let Some(key) = self.thinned.pop() {
+            let leaf = self.locate(&key).expect("prepared");
+            self.merge(leaf);
+        }
+    }
+
+    /// Join the thin leaf `leaf`, which the path leads to, with a neighbour under the same parent, if one is in
+    /// memory and both fit in 65 % of a page. Best effort: no page is read for it.
+    fn merge(&mut self, leaf: u32) {
+        let Some(&Hop { frame: parent, index }) = self.path.last() else {
+            return;
+        };
+        let used = page::used(self.buf(leaf));
+        if used == 0 || used >= Self::thin(self.psz) {
+            return;
+        }
+        let room = (self.psz - page::HDR) * 65 / 100;
+        let n = page::nslots(self.buf(parent));
+        // (left, right) as entries of the parent: the leaf with the neighbour before it, or after it
+        for (l, r) in [(index.wrapping_sub(1), index), (index, index + 1)] {
+            if l >= n || r >= n {
+                continue;
+            }
+            let other = if l == index { r } else { l };
+            let Some(&of) = self.map.get(&page::child(self.buf(parent), other).addr) else {
+                continue;
+            };
+            if self.frame(of).buf.is_none() || used + page::used(self.buf(of)) > room {
+                continue;
+            }
+            let (lf, rf) = if l == index { (leaf, of) } else { (of, leaf) };
+            // the left page takes the entries; the right page and its entry in the parent go
+            self.touch(lf, Some((parent, l)));
+            let [left, right] = self
+                .frames
+                .get_disjoint_mut([lf as usize, rf as usize])
+                .expect("two frames");
+            let (left, right) = (
+                left.as_mut().unwrap().buf.as_mut().unwrap(),
+                right.as_ref().unwrap().buf.as_ref().unwrap(),
+            );
+            let (left, right) = (left.as_mut(), right.as_ref());
+            for i in 0..page::nslots(right) {
+                let at = page::nslots(left);
+                assert!(
+                    page::insert_leaf(left, at, page::key(right, i), page::value(right, i)),
+                    "it fits"
+                );
+            }
+            page::remove(self.buf_mut(parent), r);
+            self.drop_page(rf);
+            self.collapse_root();
+            return;
+        }
+    }
+
+    /// A root with one child is not needed: the child becomes the root.
+    fn collapse_root(&mut self) {
+        while self.height > 1 {
+            let Ok(root) = self.resident(self.root, self.height - 1) else {
+                break;
+            };
+            if page::nslots(self.buf(root)) != 1 {
+                break;
+            }
+            self.root = page::child(self.buf(root), 0);
+            self.drop_page(root);
+            self.height -= 1;
         }
     }
 
@@ -907,18 +992,7 @@ impl<D: Device> Core<D> {
                 self.height = 1;
             }
         }
-        // a root with one child is not needed
-        while self.height > 1 {
-            let Ok(root) = self.resident(self.root, self.height - 1) else {
-                break;
-            };
-            if page::nslots(self.buf(root)) != 1 {
-                break;
-            }
-            self.root = page::child(self.buf(root), 0);
-            self.drop_page(root);
-            self.height -= 1;
-        }
+        self.collapse_root();
     }
 
     // ------------------------------------------------------------ checkpoint
