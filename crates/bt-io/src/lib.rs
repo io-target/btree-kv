@@ -13,6 +13,7 @@
 mod clock;
 mod crc;
 mod device;
+pub mod file;
 pub mod sim;
 mod slice;
 

@@ -7,6 +7,12 @@ pub enum Error {
     KeyTooLong { len: usize, max: usize },
     /// Key plus value is longer than a page of this size takes. The caller splits such a value.
     EntryTooLarge { len: usize, max: usize },
+    /// The device failed.
+    Io(bt_io::Error),
+    /// What was read from the device is not what was written there.
+    Corrupt(String),
+    /// The device has no room for the change.
+    NoSpace,
     /// Bytes that should be a batch are not one.
     BadBatch(&'static str),
     /// The configuration is not usable.
@@ -20,6 +26,9 @@ impl fmt::Display for Error {
             Error::EntryTooLarge { len, max } => {
                 write!(f, "key plus value of {len} bytes, at most {max}")
             }
+            Error::Io(e) => write!(f, "{e}"),
+            Error::Corrupt(m) => write!(f, "corrupt: {m}"),
+            Error::NoSpace => f.write_str("no space left on the device"),
             Error::BadBatch(m) => write!(f, "bad batch: {m}"),
             Error::BadConfig(m) => write!(f, "bad configuration: {m}"),
         }

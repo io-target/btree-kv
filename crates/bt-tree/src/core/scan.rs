@@ -1,0 +1,125 @@
+//! Ordered reads: one step of a forward scan, and the predecessor lookup.
+
+use super::{Core, Pos, Want};
+use crate::page;
+use bt_io::Device;
+use std::ops::ControlFlow;
+
+/// The position of a scan: the next key to deliver.
+///
+/// A cursor holds a key, not a place in a page. So a scan can stop at any point and go on later, and it stays correct
+/// when the tree changes in between: it then simply continues from that key in the tree as it is.
+#[derive(Clone, Debug)]
+pub struct Cursor {
+    next: Vec<u8>,
+    end: Option<Vec<u8>>,
+    done: bool,
+    /// Scratch: the lowest key of the leaf after the current one.
+    fence: Vec<u8>,
+}
+
+impl Cursor {
+    /// A scan of the keys from `start` (included) to `end` (excluded; `None`: to the last key).
+    pub fn new(start: &[u8], end: Option<&[u8]>) -> Cursor {
+        Cursor {
+            next: start.to_vec(),
+            end: end.map(<[u8]>::to_vec),
+            done: end.is_some_and(|end| end <= start),
+            fence: Vec::new(),
+        }
+    }
+
+    /// True once the scan has delivered its last key.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+impl<D: Device> Core<D> {
+    /// One step of a scan: deliver the entries of one leaf. `Break`: `f` asked to stop.
+    ///
+    /// A `Want` comes before anything is delivered, so running the step again delivers nothing twice.
+    pub fn scan_leaf(
+        &self,
+        cur: &mut Cursor,
+        f: &mut impl FnMut(&[u8], &[u8]) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Want> {
+        // descend, and note the lowest key of the next leaf on the way: the nearest separator to the right
+        let mut has_fence = false;
+        let mut frame = self.resident(self.root, self.height - 1)?;
+        for level in (1..self.height).rev() {
+            let p = self.buf(frame);
+            let i = page::route(p, &cur.next);
+            if i + 1 < page::nslots(p) {
+                cur.fence.clear();
+                cur.fence.extend_from_slice(page::key(p, i + 1));
+                has_fence = true;
+            }
+            frame = self.resident(page::child(p, i), level - 1)?;
+        }
+        let p = self.buf(frame);
+        let from = page::search(p, &cur.next).unwrap_or_else(|i| i);
+        for i in from..page::nslots(p) {
+            let k = page::key(p, i);
+            if cur.end.as_deref().is_some_and(|end| k >= end) {
+                cur.done = true;
+                return Ok(ControlFlow::Continue(()));
+            }
+            if f(k, page::value(p, i)).is_break() {
+                // go on after this key: the smallest key above it is the key plus a zero byte
+                cur.next.clear();
+                cur.next.extend_from_slice(k);
+                cur.next.push(0);
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        if has_fence
+            && cur
+                .end
+                .as_deref()
+                .is_none_or(|end| cur.fence.as_slice() < end)
+        {
+            std::mem::swap(&mut cur.next, &mut cur.fence);
+        } else {
+            cur.done = true;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Where the greatest entry with a key of at most `key` is. `None`: every key is greater.
+    pub fn find_le(&self, key: &[u8]) -> Result<Option<Pos>, Want> {
+        // descend, and note the nearest subtree to the left: the answer is its last key if this leaf has none
+        let mut left = None;
+        let mut frame = self.resident(self.root, self.height - 1)?;
+        for level in (1..self.height).rev() {
+            let p = self.buf(frame);
+            let i = page::route(p, key);
+            if i > 0 {
+                left = Some((page::child(p, i - 1), level - 1));
+            }
+            frame = self.resident(page::child(p, i), level - 1)?;
+        }
+        let at = match page::search(self.buf(frame), key) {
+            Ok(i) => Some(i),
+            Err(i) => i.checked_sub(1),
+        };
+        if let Some(index) = at {
+            return Ok(Some(Pos { frame, index }));
+        }
+        let Some((mut child, mut level)) = left else {
+            return Ok(None);
+        };
+        loop {
+            let frame = self.resident(child, level)?;
+            let p = self.buf(frame);
+            let Some(index) = page::nslots(p).checked_sub(1) else {
+                debug_assert!(false, "an empty page below the root");
+                return Ok(None);
+            };
+            if level == 0 {
+                return Ok(Some(Pos { frame, index }));
+            }
+            (child, level) = (page::child(p, index), level - 1);
+        }
+    }
+}

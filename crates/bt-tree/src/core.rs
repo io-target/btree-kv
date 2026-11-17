@@ -1,0 +1,687 @@
+//! The core of the tree: every step that needs no waiting.
+//!
+//! Nothing here awaits. A step works on the pages that are in memory. When it needs a page that is not, it returns a
+//! [`Want`] and has changed nothing. The async layer in `tree.rs` loads the page and runs the step again.
+//!
+//! Pages are linked by address: a parent holds the address of a child, and `map` finds the frame of a page in memory
+//! by that address.
+//!
+//! **Shadow addresses.** A page that was written is never written again in place. When a clean page is first changed
+//! it gets a new address at once, and its parent is changed to name that address; so the whole way from the root to a
+//! changed page is dirty. Writing the dirty pages then needs no address fix-ups, only the checksum of each child put
+//! into its parent, bottom-up.
+
+use crate::batch::{Op, Ops};
+use crate::page::{self, ChildRef, INTERIOR, LEAF};
+use crate::{Config, Error, Result, Root};
+use bt_io::Device;
+use std::collections::HashMap;
+
+mod scan;
+pub use scan::Cursor;
+
+/// A page that must be in memory before a step can go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Want {
+    pub child: ChildRef,
+    pub level: u8,
+}
+
+/// Why a step did not finish: it needs a page, or it failed.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    Want(Want),
+    Err(Error),
+}
+
+impl From<Want> for Stop {
+    fn from(w: Want) -> Self {
+        Stop::Want(w)
+    }
+}
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Self {
+        Stop::Err(e)
+    }
+}
+
+pub(crate) type Try<T> = std::result::Result<T, Stop>;
+
+#[derive(Debug)]
+struct Frame<B> {
+    /// `None` while the buffer is out for a device write.
+    buf: Option<B>,
+    addr: u64,
+    dirty: bool,
+}
+
+/// One step of a descent: the frame of an interior page and the entry that was followed.
+#[derive(Clone, Copy, Debug)]
+struct Hop {
+    frame: u32,
+    index: usize,
+}
+
+/// A dirty page to write, and where its parent names it (`None`: it is the root).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dirty {
+    frame: u32,
+    parent: Option<(u32, usize)>,
+}
+
+/// An entry of a leaf in memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pos {
+    frame: u32,
+    index: usize,
+}
+
+pub(crate) struct Core<D: Device> {
+    pub dev: D,
+    psz: usize,
+    /// Device blocks per page.
+    bpp: u64,
+    /// Pages the device holds.
+    pages: u64,
+    frames: Vec<Option<Frame<D::Buf>>>,
+    free_frames: Vec<u32>,
+    map: HashMap<u64, u32>,
+    root: ChildRef,
+    /// Levels of the tree: 1 when the root is a leaf.
+    height: u8,
+    /// The first address never used. Addresses 0 and 1 are kept for the root slots.
+    next_addr: u64,
+    /// The interior pages of the latest [`Core::locate`], root first.
+    path: Vec<Hop>,
+    /// Keys whose delete left an empty leaf; [`Core::finish`] removes those leaves.
+    emptied: Vec<Vec<u8>>,
+}
+
+impl<D: Device> std::fmt::Debug for Core<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core")
+            .field("root", &self.root)
+            .field("height", &self.height)
+            .field("pages_in_memory", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: Device> Core<D> {
+    fn with(dev: D, cfg: Config) -> Result<Self> {
+        let psz = cfg.page_size;
+        let geo = dev.geometry();
+        let bs = geo.block_size as usize;
+        if !psz.is_power_of_two() || !(page::MIN_PAGE..=page::MAX_PAGE).contains(&psz) {
+            return Err(Error::BadConfig(
+                "page size must be a power of two from 4 KiB to 32 KiB",
+            ));
+        }
+        if !psz.is_multiple_of(bs) || psz / bs > geo.max_transfer as usize {
+            return Err(Error::BadConfig(
+                "a page must be a whole number of blocks in one transfer",
+            ));
+        }
+        let bpp = (psz / bs) as u64;
+        Ok(Core {
+            dev,
+            psz,
+            bpp,
+            pages: geo.blocks / bpp,
+            frames: Vec::new(),
+            free_frames: Vec::new(),
+            map: HashMap::new(),
+            root: ChildRef::default(),
+            height: 1,
+            next_addr: 2,
+            path: Vec::new(),
+            emptied: Vec::new(),
+        })
+    }
+
+    /// A new, empty tree.
+    pub fn create(dev: D, cfg: Config) -> Result<Self> {
+        let mut t = Core::with(dev, cfg)?;
+        if t.pages < 3 {
+            return Err(Error::NoSpace);
+        }
+        let root = t.new_page(LEAF, 0);
+        t.root = t.child_ref(root);
+        Ok(t)
+    }
+
+    /// The tree that a flush left on the device. Its pages are loaded when they are needed.
+    pub fn open(dev: D, cfg: Config, root: Root) -> Result<Self> {
+        let mut t = Core::with(dev, cfg)?;
+        if root.height == 0 || root.end > t.pages || root.page.addr >= root.end {
+            return Err(Error::Corrupt("the root does not fit the device".into()));
+        }
+        (t.root, t.height, t.next_addr) = (root.page, root.height, root.end);
+        Ok(t)
+    }
+
+    pub fn root(&self) -> Root {
+        Root {
+            page: self.root,
+            height: self.height,
+            end: self.next_addr,
+        }
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.psz
+    }
+
+    /// The device block where the page at `addr` starts.
+    pub fn block_of(&self, addr: u64) -> u64 {
+        addr * self.bpp
+    }
+
+    /// Addresses of the leaves in memory.
+    #[cfg(test)]
+    pub fn loaded_leaves(&self) -> Vec<u64> {
+        let leaf = |&(_, &f): &(&u64, &u32)| page::is_leaf(self.buf(f));
+        self.map.iter().filter(leaf).map(|(&a, _)| a).collect()
+    }
+
+    pub fn pages_in_memory(&self) -> usize {
+        self.map.len()
+    }
+
+    // ------------------------------------------------------------ frames
+
+    fn frame(&self, f: u32) -> &Frame<D::Buf> {
+        self.frames[f as usize].as_ref().expect("a live frame")
+    }
+
+    fn frame_mut(&mut self, f: u32) -> &mut Frame<D::Buf> {
+        self.frames[f as usize].as_mut().expect("a live frame")
+    }
+
+    fn buf(&self, f: u32) -> &[u8] {
+        self.frame(f)
+            .buf
+            .as_ref()
+            .expect("the page is in memory")
+            .as_ref()
+    }
+
+    fn buf_mut(&mut self, f: u32) -> &mut [u8] {
+        self.frame_mut(f)
+            .buf
+            .as_mut()
+            .expect("the page is in memory")
+            .as_mut()
+    }
+
+    /// How a parent names the dirty page in frame `f`. The checksum is filled in when the page is written.
+    fn child_ref(&self, f: u32) -> ChildRef {
+        ChildRef {
+            addr: self.frame(f).addr,
+            crc: 0,
+        }
+    }
+
+    fn alloc_addr(&mut self) -> u64 {
+        assert!(
+            self.next_addr < self.pages,
+            "space was reserved before the change"
+        );
+        self.next_addr += 1;
+        self.next_addr - 1
+    }
+
+    fn add_frame(&mut self, frame: Frame<D::Buf>) -> u32 {
+        let addr = frame.addr;
+        let f = match self.free_frames.pop() {
+            Some(f) => {
+                self.frames[f as usize] = Some(frame);
+                f
+            }
+            None => {
+                self.frames.push(Some(frame));
+                (self.frames.len() - 1) as u32
+            }
+        };
+        self.map.insert(addr, f);
+        f
+    }
+
+    /// A new empty page in memory, dirty, at a fresh address.
+    fn new_page(&mut self, kind: u8, level: u8) -> u32 {
+        let mut buf = self.dev.alloc(self.psz);
+        page::init(buf.as_mut(), kind, level);
+        let addr = self.alloc_addr();
+        self.add_frame(Frame {
+            buf: Some(buf),
+            addr,
+            dirty: true,
+        })
+    }
+
+    fn drop_page(&mut self, f: u32) {
+        let frame = self.frames[f as usize].take().expect("a live frame");
+        self.map.remove(&frame.addr);
+        self.free_frames.push(f);
+    }
+
+    /// The frame of the page `child` names, if it is in memory.
+    fn resident(&self, child: ChildRef, level: u8) -> std::result::Result<u32, Want> {
+        self.map
+            .get(&child.addr)
+            .copied()
+            .ok_or(Want { child, level })
+    }
+
+    /// Take a page read from the device into memory, after checking it against what its parent says about it.
+    pub fn install(&mut self, want: Want, buf: D::Buf) -> Result<()> {
+        let addr = want.child.addr;
+        if self.map.contains_key(&addr) {
+            return Ok(());
+        }
+        let p = buf.as_ref();
+        let bad = |why: &str| Error::Corrupt(format!("page {addr}: {why}"));
+        if p.len() != self.psz {
+            return Err(bad("wrong buffer size"));
+        }
+        page::validate(p, addr).map_err(bad)?;
+        if page::stored_crc(p) != want.child.crc {
+            return Err(bad("not the version its parent names"));
+        }
+        if page::level(p) != want.level {
+            return Err(bad("not at the level its parent expects"));
+        }
+        self.add_frame(Frame {
+            buf: Some(buf),
+            addr,
+            dirty: false,
+        });
+        Ok(())
+    }
+
+    /// Forget every clean page, so that the next use loads it again.
+    pub fn evict_clean(&mut self) {
+        for f in 0..self.frames.len() as u32 {
+            if self.frames[f as usize].as_ref().is_some_and(|fr| !fr.dirty) {
+                self.drop_page(f);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ descent
+
+    /// The frame of the leaf that holds `key`.
+    fn find_leaf(&self, key: &[u8]) -> std::result::Result<u32, Want> {
+        let mut f = self.resident(self.root, self.height - 1)?;
+        for level in (1..self.height).rev() {
+            let p = self.buf(f);
+            f = self.resident(page::child(p, page::route(p, key)), level - 1)?;
+        }
+        Ok(f)
+    }
+
+    /// Like [`Core::find_leaf`], and remember the way in `self.path`.
+    fn locate(&mut self, key: &[u8]) -> std::result::Result<u32, Want> {
+        self.path.clear();
+        let mut f = self.resident(self.root, self.height - 1)?;
+        for level in (1..self.height).rev() {
+            let p = self.buf(f);
+            let index = page::route(p, key);
+            let child = page::child(p, index);
+            self.path.push(Hop { frame: f, index });
+            f = self.resident(child, level - 1)?;
+        }
+        Ok(f)
+    }
+
+    /// Make every page on the path, and `leaf`, dirty, root first. A page that was clean moves to a new address, and
+    /// its parent (dirty by then) is changed to name it.
+    fn touch_path(&mut self, leaf: u32) {
+        let mut parent: Option<(u32, usize)> = None;
+        for i in 0..=self.path.len() {
+            let f = self.path.get(i).map_or(leaf, |hop| hop.frame);
+            if !self.frame(f).dirty {
+                let new = self.alloc_addr();
+                let frame = self.frame_mut(f);
+                let old = std::mem::replace(&mut frame.addr, new);
+                frame.dirty = true;
+                self.map.remove(&old);
+                self.map.insert(new, f);
+                let named = self.child_ref(f);
+                match parent {
+                    None => self.root = named,
+                    Some((pf, index)) => page::set_child(self.buf_mut(pf), index, named),
+                }
+            }
+            parent = self.path.get(i).map(|hop| (hop.frame, hop.index));
+        }
+    }
+
+    // ------------------------------------------------------------ reads
+
+    /// Where the entry of `key` is. `None`: there is no such key.
+    pub fn find(&self, key: &[u8]) -> std::result::Result<Option<Pos>, Want> {
+        let frame = self.find_leaf(key)?;
+        let found = page::search(self.buf(frame), key).ok();
+        Ok(found.map(|index| Pos { frame, index }))
+    }
+
+    /// The key and value at `pos`, in place.
+    pub fn entry(&self, pos: Pos) -> (&[u8], &[u8]) {
+        let p = self.buf(pos.frame);
+        (page::key(p, pos.index), page::value(p, pos.index))
+    }
+
+    // ------------------------------------------------------------ writes
+
+    fn check_entry(&self, key: &[u8], val: &[u8]) -> Result<()> {
+        let max = page::max_key(self.psz);
+        if key.len() > max {
+            return Err(Error::KeyTooLong {
+                len: key.len(),
+                max,
+            });
+        }
+        let (len, max) = (key.len() + val.len(), page::max_entry(self.psz));
+        if len > max {
+            return Err(Error::EntryTooLarge { len, max });
+        }
+        Ok(())
+    }
+
+    /// Apply the operations of a batch in order, all or nothing.
+    ///
+    /// Two phases. *Prepare* checks every operation, that there is space, and that every page on the way to every key
+    /// is in memory; if anything is wrong or missing, nothing has changed. *Apply* then makes all the changes in one
+    /// step and cannot fail.
+    pub fn apply(&mut self, ops: Ops<'_>) -> Try<()> {
+        let mut count = 0u64;
+        for op in ops.clone() {
+            match op {
+                Op::Put { key, val } => self.check_entry(key, val)?,
+                Op::Del { key } => self.check_entry(key, &[])?,
+            }
+            count += 1;
+        }
+        // an operation dirties at most one page per level, and splits at most one page per level plus the root
+        if (self.pages - self.next_addr) < count * (2 * u64::from(self.height) + 1) {
+            return Err(Error::NoSpace.into());
+        }
+        for op in ops.clone() {
+            let (Op::Put { key, .. } | Op::Del { key }) = op;
+            self.find_leaf(key)?;
+        }
+        // Prepared. From here on no page can be missing: applying only splits pages that are in memory into pages
+        // that are in memory, and unlinks nothing before `finish`, so no key is routed to another page.
+        for op in ops {
+            match op {
+                Op::Put { key, val } => {
+                    let leaf = self.locate(key).expect("prepared");
+                    self.touch_path(leaf);
+                    self.put_in(leaf, key, val);
+                }
+                Op::Del { key } => {
+                    let leaf = self.locate(key).expect("prepared");
+                    if page::search(self.buf(leaf), key).is_ok() {
+                        self.touch_path(leaf);
+                        self.del_in(leaf, key);
+                    }
+                }
+            }
+        }
+        self.finish();
+        Ok(())
+    }
+
+    fn put_in(&mut self, leaf: u32, key: &[u8], val: &[u8]) {
+        let p = self.buf_mut(leaf);
+        let at = match page::search(p, key) {
+            Ok(i) => {
+                page::remove(p, i);
+                i
+            }
+            Err(i) => i,
+        };
+        if page::insert_leaf(p, at, key, val) {
+            return;
+        }
+        let right = self.split_page(leaf);
+        let sep = page::key(self.buf(right), 0).to_vec();
+        let into = if key < sep.as_slice() { leaf } else { right };
+        let p = self.buf_mut(into);
+        let at = page::search(p, key).expect_err("the key was removed");
+        assert!(
+            page::insert_leaf(p, at, key, val),
+            "an entry fits after one split"
+        );
+        self.add_child(self.path.len(), &sep, right);
+    }
+
+    /// Move the upper half of `left` to a new page and return that page.
+    fn split_page(&mut self, left: u32) -> u32 {
+        let (kind, level) = (page::kind(self.buf(left)), page::level(self.buf(left)));
+        let right = self.new_page(kind, level);
+        let [l, r] = self
+            .frames
+            .get_disjoint_mut([left as usize, right as usize])
+            .expect("two different frames");
+        let (l, r) = (l.as_mut().unwrap(), r.as_mut().unwrap());
+        page::split(
+            l.buf.as_mut().unwrap().as_mut(),
+            r.buf.as_mut().unwrap().as_mut(),
+        );
+        right
+    }
+
+    /// Link `right` into the tree as the next sibling of the page reached by the first `depth` hops of the path. `sep`
+    /// is the lowest key of `right`.
+    fn add_child(&mut self, depth: usize, sep: &[u8], right: u32) {
+        let right_ref = self.child_ref(right);
+        if depth == 0 {
+            // the root was split: a new root above both halves
+            let old = self.root;
+            let root = self.new_page(INTERIOR, self.height);
+            let p = self.buf_mut(root);
+            assert!(page::insert_child(p, 0, b"", old) && page::insert_child(p, 1, sep, right_ref));
+            self.root = self.child_ref(root);
+            self.height += 1;
+            return;
+        }
+        let Hop {
+            frame: parent,
+            index,
+        } = self.path[depth - 1];
+        if page::insert_child(self.buf_mut(parent), index + 1, sep, right_ref) {
+            return;
+        }
+        let uncle = self.split_page(parent);
+        let up = page::key(self.buf(uncle), 0).to_vec();
+        let into = if sep < up.as_slice() { parent } else { uncle };
+        let p = self.buf_mut(into);
+        let at = page::search(p, sep).expect_err("a new separator");
+        assert!(
+            page::insert_child(p, at, sep, right_ref),
+            "an entry fits after one split"
+        );
+        self.add_child(depth - 1, &up, uncle);
+    }
+
+    fn del_in(&mut self, leaf: u32, key: &[u8]) {
+        let p = self.buf_mut(leaf);
+        let i = page::search(p, key).expect("the key is there");
+        page::remove(p, i);
+        if page::nslots(p) == 0 && self.height > 1 {
+            self.emptied.push(key.to_vec());
+        }
+    }
+
+    /// Structural clean-up after a change: unlink the leaves a delete left empty.
+    ///
+    /// It runs after the change and not inside it, so that the way to a key does not move while a change is applied.
+    fn finish(&mut self) {
+        while let Some(key) = self.emptied.pop() {
+            let leaf = self.locate(&key).expect("prepared");
+            // another key of the same leaf may have unlinked it already, or a put may have filled it again
+            if page::nslots(self.buf(leaf)) == 0 && self.height > 1 {
+                self.unlink(leaf);
+            }
+        }
+    }
+
+    /// Remove the empty page `f`, which the path leads to, from its parent; and the parent too if that empties it.
+    /// The pages of the path are dirty: the delete that emptied the leaf touched them.
+    fn unlink(&mut self, mut f: u32) {
+        for depth in (0..self.path.len()).rev() {
+            self.drop_page(f);
+            let Hop {
+                frame: parent,
+                index,
+            } = self.path[depth];
+            let p = self.buf_mut(parent);
+            page::remove(p, index);
+            if page::nslots(p) > 0 {
+                break;
+            }
+            f = parent;
+            if depth == 0 {
+                // the last leaf is gone: the tree is one empty leaf again
+                self.drop_page(f);
+                let root = self.new_page(LEAF, 0);
+                self.root = self.child_ref(root);
+                self.height = 1;
+            }
+        }
+        // a root with one child is not needed
+        while self.height > 1 {
+            let Ok(root) = self.resident(self.root, self.height - 1) else {
+                break;
+            };
+            if page::nslots(self.buf(root)) != 1 {
+                break;
+            }
+            self.root = page::child(self.buf(root), 0);
+            self.drop_page(root);
+            self.height -= 1;
+        }
+    }
+
+    // ------------------------------------------------------------ writing pages
+
+    /// The dirty pages in the order to write them: every child before its parent, the root last.
+    pub fn dirty_order(&self) -> Vec<Dirty> {
+        let mut order = Vec::new();
+        if let Some(&root) = self.map.get(&self.root.addr)
+            && self.frame(root).dirty
+        {
+            self.dirty_below(root, None, &mut order);
+        }
+        order
+    }
+
+    fn dirty_below(&self, frame: u32, parent: Option<(u32, usize)>, order: &mut Vec<Dirty>) {
+        let p = self.buf(frame);
+        if !page::is_leaf(p) {
+            for i in 0..page::nslots(p) {
+                // the way from the root to a dirty page is dirty, so a clean or absent child has nothing dirty below
+                if let Some(&child) = self.map.get(&page::child(p, i).addr)
+                    && self.frame(child).dirty
+                {
+                    self.dirty_below(child, Some((frame, i)), order);
+                }
+            }
+        }
+        order.push(Dirty { frame, parent });
+    }
+
+    /// Seal the page of `d`, put its checksum where its parent names it, and hand out its buffer for the write.
+    /// Returns the address to write it at.
+    pub fn begin_write(&mut self, d: Dirty) -> (u64, D::Buf) {
+        let addr = self.frame(d.frame).addr;
+        let crc = page::seal(self.buf_mut(d.frame), addr, 0);
+        let named = ChildRef { addr, crc };
+        match d.parent {
+            None => self.root = named,
+            Some((pf, index)) => page::set_child(self.buf_mut(pf), index, named),
+        }
+        (
+            addr,
+            self.frame_mut(d.frame)
+                .buf
+                .take()
+                .expect("the page is in memory"),
+        )
+    }
+
+    /// Take the buffer back after the write; `written`: the page is clean now.
+    pub fn end_write(&mut self, d: Dirty, buf: D::Buf, written: bool) {
+        let frame = self.frame_mut(d.frame);
+        frame.buf = Some(buf);
+        frame.dirty = !written;
+    }
+
+    // ------------------------------------------------------------ checks
+
+    /// Walk the whole tree and check its shape. Returns the number of keys.
+    ///
+    /// Checked: levels count down to the leaves, keys are in order across the tree and inside the range their parent
+    /// gives them, only the root may be an empty leaf, a clean page has the checksum its parent names, and every page
+    /// in memory is reached exactly once.
+    pub fn check(&self) -> Try<usize> {
+        let mut seen = 0;
+        let mut last: Option<Vec<u8>> = None;
+        let keys = self.check_page(self.root, self.height - 1, None, &mut last, &mut seen)?;
+        if seen != self.map.len() {
+            let bad = format!("{} pages in memory, {seen} reached", self.map.len());
+            return Err(Error::Corrupt(bad).into());
+        }
+        Ok(keys)
+    }
+
+    fn check_page(
+        &self,
+        child: ChildRef,
+        level: u8,
+        low: Option<&[u8]>,
+        last: &mut Option<Vec<u8>>,
+        seen: &mut usize,
+    ) -> Try<usize> {
+        let f = self.resident(child, level)?;
+        *seen += 1;
+        let p = self.buf(f);
+        let n = page::nslots(p);
+        let bad = |why: &str| Stop::Err(Error::Corrupt(format!("page {}: {why}", child.addr)));
+        if page::level(p) != level || page::is_leaf(p) != (level == 0) {
+            return Err(bad("wrong level or kind"));
+        }
+        if n == 0 && (level > 0 || self.height > 1) {
+            return Err(bad("empty"));
+        }
+        if !self.frame(f).dirty && page::stored_crc(p) != child.crc {
+            return Err(bad("clean, but not the version its parent names"));
+        }
+        if level > 0 {
+            let mut keys = 0;
+            for i in 0..n {
+                // entry 0 also takes the keys below its own key, so its range starts where the parent's does
+                let from = if i == 0 { low } else { Some(page::key(p, i)) };
+                if i > 0 && low.is_some_and(|low| page::key(p, i) <= low) {
+                    return Err(bad("separator below its range"));
+                }
+                keys += self.check_page(page::child(p, i), level - 1, from, last, seen)?;
+            }
+            return Ok(keys);
+        }
+        for i in 0..n {
+            let k = page::key(p, i);
+            if low.is_some_and(|low| k < low) {
+                return Err(bad("key below its range"));
+            }
+            if last.as_deref().is_some_and(|last| last >= k) {
+                return Err(bad("keys out of order"));
+            }
+            *last = Some(k.to_vec());
+        }
+        Ok(n)
+    }
+}

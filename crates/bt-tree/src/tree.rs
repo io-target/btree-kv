@@ -1,16 +1,15 @@
-//! The tree: pages linked by address.
+//! The tree a caller uses: every call is `async` and loads the pages it needs.
 //!
-//! A parent names a child by its address. The pages that are in memory sit in `frames`, and `map` finds a frame by the
-//! address of its page. A call that needs a page which is not in memory reports it as a [`Want`] and changes nothing.
+//! Each call is a loop around a step of the core: run the step; if it wants a page, read that page from the device,
+//! hand it to the core, and run the step again. A step that wants a page has changed nothing, so running it again is
+//! safe.
 
-use crate::batch::{Op, Ops};
-use crate::page::{self, ChildRef, INTERIOR, LEAF};
+use crate::batch::Batch;
+use crate::core::{Core, Cursor, Stop, Want};
+use crate::page::ChildRef;
 use crate::{Error, Result};
 use bt_io::Device;
-use std::collections::HashMap;
-
-mod scan;
-pub use scan::Cursor;
+use std::ops::ControlFlow;
 
 /// How a tree is set up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,462 +24,234 @@ impl Default for Config {
     }
 }
 
-/// A page that must be in memory before a call can go on.
+/// Where a flushed tree starts: what [`Tree::open`] needs to find it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Want {
-    pub child: ChildRef,
-    pub level: u8,
-}
-
-#[derive(Debug)]
-struct Frame<B> {
-    buf: B,
-    addr: u64,
-}
-
-/// One step of a descent: the frame of an interior page and the entry that was followed.
-#[derive(Clone, Copy, Debug)]
-struct Hop {
-    frame: u32,
-    index: usize,
-}
-
-/// A B+tree. For now every page is in memory.
-#[derive(Debug)]
-pub struct Tree<D: Device> {
-    dev: D,
-    psz: usize,
-    frames: Vec<Option<Frame<D::Buf>>>,
-    free_frames: Vec<u32>,
-    map: HashMap<u64, u32>,
-    root: ChildRef,
+pub struct Root {
+    /// The root page.
+    pub page: ChildRef,
     /// Levels of the tree: 1 when the root is a leaf.
-    height: u8,
-    next_addr: u64,
-    /// The interior pages of the latest [`Tree::locate`], root first.
-    path: Vec<Hop>,
-    /// Keys whose delete left an empty leaf; [`Tree::finish`] removes those leaves.
-    emptied: Vec<Vec<u8>>,
+    pub height: u8,
+    /// The first page address that was never used.
+    pub end: u64,
+}
+
+/// A B+tree on a device.
+pub struct Tree<D: Device> {
+    core: Core<D>,
+}
+
+impl<D: Device> std::fmt::Debug for Tree<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.core.fmt(f)
+    }
 }
 
 impl<D: Device> Tree<D> {
-    /// A new, empty tree. `dev` supplies the page buffers.
-    pub fn new(dev: D, cfg: Config) -> Result<Self> {
-        let psz = cfg.page_size;
-        let bs = dev.geometry().block_size as usize;
-        if !psz.is_power_of_two() || !(page::MIN_PAGE..=page::MAX_PAGE).contains(&psz) {
-            return Err(Error::BadConfig(
-                "page size must be a power of two from 4 KiB to 32 KiB",
-            ));
-        }
-        if !psz.is_multiple_of(bs) {
-            return Err(Error::BadConfig(
-                "page size must be a whole number of device blocks",
-            ));
-        }
-        let mut t = Tree {
-            dev,
-            psz,
-            frames: Vec::new(),
-            free_frames: Vec::new(),
-            map: HashMap::new(),
-            root: ChildRef::default(),
-            height: 1,
-            next_addr: 1,
-            path: Vec::new(),
-            emptied: Vec::new(),
-        };
-        let root = t.new_page(LEAF, 0);
-        t.root.addr = t.frame(root).addr;
-        Ok(t)
+    /// A new, empty tree on `dev`. Nothing is written before [`Tree::flush`].
+    pub fn create(dev: D, cfg: Config) -> Result<Self> {
+        Ok(Tree {
+            core: Core::create(dev, cfg)?,
+        })
     }
 
-    // ------------------------------------------------------------ frames
-
-    fn frame(&self, f: u32) -> &Frame<D::Buf> {
-        self.frames[f as usize].as_ref().expect("a live frame")
+    /// The tree that [`Tree::flush`] left on `dev`.
+    pub fn open(dev: D, cfg: Config, root: Root) -> Result<Self> {
+        Ok(Tree {
+            core: Core::open(dev, cfg, root)?,
+        })
     }
 
-    fn buf(&self, f: u32) -> &[u8] {
-        self.frame(f).buf.as_ref()
+    /// Read the page a step wants and hand it to the core.
+    async fn load(&mut self, want: Want) -> Result<()> {
+        let buf = self.core.dev.alloc(self.core.page_size());
+        let block = self.core.block_of(want.child.addr);
+        let (r, buf) = self.core.dev.read_at(block, buf).await;
+        r.map_err(Error::Io)?;
+        self.core.install(want, buf)
     }
-
-    fn buf_mut(&mut self, f: u32) -> &mut [u8] {
-        self.frames[f as usize]
-            .as_mut()
-            .expect("a live frame")
-            .buf
-            .as_mut()
-    }
-
-    fn child_ref(&self, f: u32) -> ChildRef {
-        ChildRef {
-            addr: self.frame(f).addr,
-            crc: 0,
-        }
-    }
-
-    /// A new empty page in memory, at a fresh address.
-    fn new_page(&mut self, kind: u8, level: u8) -> u32 {
-        let mut buf = self.dev.alloc(self.psz);
-        page::init(buf.as_mut(), kind, level);
-        let addr = self.next_addr;
-        self.next_addr += 1;
-        let frame = Some(Frame { buf, addr });
-        let f = match self.free_frames.pop() {
-            Some(f) => {
-                self.frames[f as usize] = frame;
-                f
-            }
-            None => {
-                self.frames.push(frame);
-                (self.frames.len() - 1) as u32
-            }
-        };
-        self.map.insert(addr, f);
-        f
-    }
-
-    fn drop_page(&mut self, f: u32) {
-        let frame = self.frames[f as usize].take().expect("a live frame");
-        self.map.remove(&frame.addr);
-        self.free_frames.push(f);
-    }
-
-    /// The frame of the page `child` names, if it is in memory.
-    fn resident(&self, child: ChildRef, level: u8) -> std::result::Result<u32, Want> {
-        self.map
-            .get(&child.addr)
-            .copied()
-            .ok_or(Want { child, level })
-    }
-
-    // ------------------------------------------------------------ descent
-
-    /// The frame of the leaf that holds `key`.
-    fn find_leaf(&self, key: &[u8]) -> std::result::Result<u32, Want> {
-        let mut f = self.resident(self.root, self.height - 1)?;
-        for level in (1..self.height).rev() {
-            let p = self.buf(f);
-            f = self.resident(page::child(p, page::route(p, key)), level - 1)?;
-        }
-        Ok(f)
-    }
-
-    /// Like [`Tree::find_leaf`], and remember the way in `self.path`.
-    fn locate(&mut self, key: &[u8]) -> std::result::Result<u32, Want> {
-        self.path.clear();
-        let mut f = self.resident(self.root, self.height - 1)?;
-        for level in (1..self.height).rev() {
-            let p = self.buf(f);
-            let index = page::route(p, key);
-            let child = page::child(p, index);
-            self.path.push(Hop { frame: f, index });
-            f = self.resident(child, level - 1)?;
-        }
-        Ok(f)
-    }
-
-    // ------------------------------------------------------------ reads
 
     /// Call `f` with the value of `key`, which lies in a page of the tree. `None`: there is no such key.
-    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        let leaf = self.find_leaf(key).expect("every page is in memory");
-        let p = self.buf(leaf);
-        page::search(p, key).ok().map(|i| f(page::value(p, i)))
+    pub async fn get_with<R>(
+        &mut self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>> {
+        loop {
+            match self.core.find(key) {
+                Ok(pos) => return Ok(pos.map(|pos| f(self.core.entry(pos).1))),
+                Err(want) => self.load(want).await?,
+            }
+        }
     }
 
     /// A copy of the value of `key`.
-    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.get_with(key, <[u8]>::to_vec)
+    pub async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_with(key, <[u8]>::to_vec).await
     }
 
-    // ------------------------------------------------------------ writes
-
-    fn check_entry(&self, key: &[u8], val: &[u8]) -> Result<()> {
-        let max = page::max_key(self.psz);
-        if key.len() > max {
-            return Err(Error::KeyTooLong {
-                len: key.len(),
-                max,
-            });
-        }
-        let (len, max) = (key.len() + val.len(), page::max_entry(self.psz));
-        if len > max {
-            return Err(Error::EntryTooLarge { len, max });
-        }
-        Ok(())
-    }
-
-    /// Apply the operations of a batch in order, all or nothing.
-    ///
-    /// Two phases. *Prepare* checks every operation and that every page it needs is in memory; if anything is wrong or
-    /// missing, nothing has changed. *Apply* then makes all the changes in one step and cannot fail.
-    pub fn apply(&mut self, ops: Ops<'_>) -> Result<()> {
-        for op in ops.clone() {
-            match op {
-                Op::Put { key, val } => self.check_entry(key, val)?,
-                Op::Del { key } => self.check_entry(key, &[])?,
+    /// Call `f` with the greatest entry whose key is at most `key`. `None`: every key is greater.
+    pub async fn get_le_with<R>(
+        &mut self,
+        key: &[u8],
+        f: impl FnOnce(&[u8], &[u8]) -> R,
+    ) -> Result<Option<R>> {
+        loop {
+            match self.core.find_le(key) {
+                Ok(pos) => {
+                    return Ok(pos.map(|pos| {
+                        let (k, v) = self.core.entry(pos);
+                        f(k, v)
+                    }));
+                }
+                Err(want) => self.load(want).await?,
             }
         }
-        self.prepare(ops.clone()).expect("every page is in memory");
-        for op in ops {
-            match op {
-                Op::Put { key, val } => {
-                    let leaf = self.locate(key).expect("prepared");
-                    self.put_in(leaf, key, val);
-                }
-                Op::Del { key } => {
-                    let leaf = self.locate(key).expect("prepared");
-                    self.del_in(leaf, key);
-                }
+    }
+
+    /// Deliver the entries from the cursor on, in key order, until the range ends or `f` breaks. The slices lie in a
+    /// page of the tree. After a break the scan can go on with the same cursor.
+    pub async fn scan(
+        &mut self,
+        cur: &mut Cursor,
+        mut f: impl FnMut(&[u8], &[u8]) -> ControlFlow<()>,
+    ) -> Result<()> {
+        while !cur.is_done() {
+            match self.core.scan_leaf(cur, &mut f) {
+                Ok(ControlFlow::Break(())) => break,
+                Ok(ControlFlow::Continue(())) => {}
+                Err(want) => self.load(want).await?,
             }
         }
-        self.finish();
         Ok(())
     }
 
-    /// Check that the pages on the way to every key of `ops` are in memory.
-    ///
-    /// That is enough for the apply phase: applying only splits pages that are in memory into pages that are in
-    /// memory, and unlinks nothing before all operations are done, so no key is ever routed to another page.
-    fn prepare(&self, ops: Ops<'_>) -> std::result::Result<(), Want> {
-        for op in ops {
-            let (Op::Put { key, .. } | Op::Del { key }) = op;
-            self.find_leaf(key)?;
+    /// Apply the operations of `batch` in order, all or nothing.
+    pub async fn apply(&mut self, batch: &Batch) -> Result<()> {
+        loop {
+            match self.core.apply(batch.ops()) {
+                Ok(()) => return Ok(()),
+                Err(Stop::Err(e)) => return Err(e),
+                Err(Stop::Want(want)) => self.load(want).await?,
+            }
         }
-        Ok(())
     }
 
     /// Set `key` to `val`.
-    pub fn put(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
-        self.check_entry(key, val)?;
-        let leaf = self.locate(key).expect("every page is in memory");
-        self.put_in(leaf, key, val);
-        Ok(())
+    pub async fn put(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+        let mut b = Batch::new();
+        b.put(key, val);
+        self.apply(&b).await
     }
 
-    fn put_in(&mut self, leaf: u32, key: &[u8], val: &[u8]) {
-        let p = self.buf_mut(leaf);
-        let at = match page::search(p, key) {
-            Ok(i) => {
-                page::remove(p, i);
-                i
-            }
-            Err(i) => i,
-        };
-        if page::insert_leaf(p, at, key, val) {
-            return;
-        }
-        let right = self.split_page(leaf);
-        let sep = page::key(self.buf(right), 0).to_vec();
-        let into = if key < sep.as_slice() { leaf } else { right };
-        let p = self.buf_mut(into);
-        let at = page::search(p, key).expect_err("the key was removed");
-        assert!(
-            page::insert_leaf(p, at, key, val),
-            "an entry fits after one split"
-        );
-        self.add_child(self.path.len(), &sep, right);
+    /// Remove `key`.
+    pub async fn del(&mut self, key: &[u8]) -> Result<()> {
+        let mut b = Batch::new();
+        b.del(key);
+        self.apply(&b).await
     }
 
-    /// Move the upper half of `left` to a new page and return that page.
-    fn split_page(&mut self, left: u32) -> u32 {
-        let (kind, level) = (page::kind(self.buf(left)), page::level(self.buf(left)));
-        let right = self.new_page(kind, level);
-        let [l, r] = self
-            .frames
-            .get_disjoint_mut([left as usize, right as usize])
-            .expect("two different frames");
-        page::split(
-            l.as_mut().unwrap().buf.as_mut(),
-            r.as_mut().unwrap().buf.as_mut(),
-        );
-        right
-    }
-
-    /// Link `right` into the tree as the next sibling of the page reached by the first `depth` hops of the path. `sep`
-    /// is the lowest key of `right`.
-    fn add_child(&mut self, depth: usize, sep: &[u8], right: u32) {
-        let right_ref = self.child_ref(right);
-        if depth == 0 {
-            // the root was split: a new root above both halves
-            let old = self.root;
-            let root = self.new_page(INTERIOR, self.height);
-            let p = self.buf_mut(root);
-            assert!(page::insert_child(p, 0, b"", old) && page::insert_child(p, 1, sep, right_ref));
-            self.root = self.child_ref(root);
-            self.height += 1;
-            return;
-        }
-        let Hop {
-            frame: parent,
-            index,
-        } = self.path[depth - 1];
-        if page::insert_child(self.buf_mut(parent), index + 1, sep, right_ref) {
-            return;
-        }
-        let uncle = self.split_page(parent);
-        let up = page::key(self.buf(uncle), 0).to_vec();
-        let into = if sep < up.as_slice() { parent } else { uncle };
-        let p = self.buf_mut(into);
-        let at = page::search(p, sep).expect_err("a new separator");
-        assert!(
-            page::insert_child(p, at, sep, right_ref),
-            "an entry fits after one split"
-        );
-        self.add_child(depth - 1, &up, uncle);
-    }
-
-    /// Remove `key`. Returns whether it was there.
-    pub fn del(&mut self, key: &[u8]) -> bool {
-        let leaf = self.locate(key).expect("every page is in memory");
-        let found = self.del_in(leaf, key);
-        self.finish();
-        found
-    }
-
-    fn del_in(&mut self, leaf: u32, key: &[u8]) -> bool {
-        let p = self.buf_mut(leaf);
-        let Ok(i) = page::search(p, key) else {
-            return false;
-        };
-        page::remove(p, i);
-        if page::nslots(p) == 0 && self.height > 1 {
-            self.emptied.push(key.to_vec());
-        }
-        true
-    }
-
-    /// Structural clean-up after a change: unlink the leaves a delete left empty.
+    /// Write every changed page to the device and return where the tree now starts.
     ///
-    /// It runs after the change and not inside it, so that the way to a key does not move while a change is applied.
-    fn finish(&mut self) {
-        while let Some(key) = self.emptied.pop() {
-            let leaf = self.locate(&key).expect("every page is in memory");
-            // another key of the same leaf may have unlinked it already, or a put may have filled it again
-            if page::nslots(self.buf(leaf)) == 0 && self.height > 1 {
-                self.unlink(leaf);
-            }
+    /// Each page goes to an address that held no page of the previous flush, a child before its parent, the root
+    /// last. So until the caller stores the returned root, the tree of the previous flush is still whole.
+    pub async fn flush(&mut self) -> Result<Root> {
+        for d in self.core.dirty_order() {
+            let (addr, buf) = self.core.begin_write(d);
+            let (r, buf) = self.core.dev.write_at(self.core.block_of(addr), buf).await;
+            self.core.end_write(d, buf, r.is_ok());
+            r.map_err(Error::Io)?;
         }
+        self.core.dev.sync().await.map_err(Error::Io)?;
+        Ok(self.core.root())
     }
 
-    /// Remove the empty page `f`, which the path leads to, from its parent; and the parent too if that empties it.
-    fn unlink(&mut self, mut f: u32) {
-        for depth in (0..self.path.len()).rev() {
-            self.drop_page(f);
-            let Hop {
-                frame: parent,
-                index,
-            } = self.path[depth];
-            let p = self.buf_mut(parent);
-            page::remove(p, index);
-            if page::nslots(p) > 0 {
-                break;
-            }
-            f = parent;
-            if depth == 0 {
-                // the last leaf is gone: the tree is one empty leaf again
-                self.drop_page(f);
-                let root = self.new_page(LEAF, 0);
-                self.root = self.child_ref(root);
-                self.height = 1;
+    /// Walk the whole tree, loading what is not in memory, and check its shape. Returns the number of keys.
+    pub async fn check(&mut self) -> Result<usize> {
+        loop {
+            match self.core.check() {
+                Ok(keys) => return Ok(keys),
+                Err(Stop::Err(e)) => return Err(e),
+                Err(Stop::Want(want)) => self.load(want).await?,
             }
         }
-        // a root with one child is not needed
-        while self.height > 1 {
-            let Ok(root) = self.resident(self.root, self.height - 1) else {
-                break;
-            };
-            if page::nslots(self.buf(root)) != 1 {
-                break;
-            }
-            self.root = page::child(self.buf(root), 0);
-            self.drop_page(root);
-            self.height -= 1;
-        }
-    }
-
-    // ------------------------------------------------------------ checks
-
-    /// Walk the whole tree and check its shape. Returns the number of keys.
-    ///
-    /// Checked: levels count down to the leaves, keys are in order across the tree and inside the range their parent
-    /// gives them, only the root may be an empty leaf, and every page in memory is reached exactly once.
-    pub fn check(&self) -> std::result::Result<usize, String> {
-        let mut seen = 0;
-        let mut last: Option<Vec<u8>> = None;
-        let keys = self.check_page(self.root, self.height - 1, None, &mut last, &mut seen)?;
-        if seen != self.map.len() {
-            return Err(format!(
-                "{} pages in memory, {seen} reached",
-                self.map.len()
-            ));
-        }
-        Ok(keys)
-    }
-
-    fn check_page(
-        &self,
-        child: ChildRef,
-        level: u8,
-        low: Option<&[u8]>,
-        last: &mut Option<Vec<u8>>,
-        seen: &mut usize,
-    ) -> std::result::Result<usize, String> {
-        let f = self
-            .resident(child, level)
-            .map_err(|w| format!("page {} is not in memory", w.child.addr))?;
-        *seen += 1;
-        let p = self.buf(f);
-        let n = page::nslots(p);
-        if page::level(p) != level || page::is_leaf(p) != (level == 0) {
-            return Err(format!("page {}: wrong level or kind", child.addr));
-        }
-        if n == 0 && (level > 0 || self.height > 1) {
-            return Err(format!("page {}: empty", child.addr));
-        }
-        if level > 0 {
-            let mut keys = 0;
-            for i in 0..n {
-                // entry 0 also takes the keys below its own key, so its range starts where the parent's does
-                let from = if i == 0 { low } else { Some(page::key(p, i)) };
-                if i > 0 && low.is_some_and(|low| page::key(p, i) <= low) {
-                    return Err(format!("page {}: separator below its range", child.addr));
-                }
-                keys += self.check_page(page::child(p, i), level - 1, from, last, seen)?;
-            }
-            return Ok(keys);
-        }
-        for i in 0..n {
-            let k = page::key(p, i);
-            if low.is_some_and(|low| k < low) {
-                return Err(format!("page {}: key below its range", child.addr));
-            }
-            if last.as_deref().is_some_and(|last| last >= k) {
-                return Err(format!("page {}: keys out of order", child.addr));
-            }
-            *last = Some(k.to_vec());
-        }
-        Ok(n)
     }
 
     /// Levels of the tree: 1 when the root is a leaf.
     pub fn height(&self) -> u8 {
-        self.height
+        self.core.root().height
+    }
+
+    /// Number of pages in memory.
+    pub fn pages_in_memory(&self) -> usize {
+        self.core.pages_in_memory()
+    }
+
+    /// Forget every clean page, so that the next use loads it again.
+    pub fn evict_clean(&mut self) {
+        self.core.evict_clean();
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use bt_io::sim::{Rng, SimDevice};
+    use crate::page;
+    use bt_io::sim::{Rng, SimDevice, block_on};
     use std::collections::BTreeMap;
+    use std::rc::Rc;
 
     pub const PSZ: usize = 4096;
+    const CFG: Config = Config { page_size: PSZ };
 
-    pub fn tree() -> Tree<SimDevice> {
-        Tree::new(SimDevice::new(4096, 16, 0), Config { page_size: PSZ }).unwrap()
+    /// The tree with blocking calls, for tests.
+    pub struct T(pub Tree<Rc<SimDevice>>);
+
+    pub fn tree() -> T {
+        T(Tree::create(Rc::new(SimDevice::new(4096, 1 << 16, 0)), CFG).unwrap())
+    }
+
+    impl T {
+        pub fn put(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
+            block_on(self.0.put(k, v))
+        }
+        pub fn get(&mut self, k: &[u8]) -> Option<Vec<u8>> {
+            block_on(self.0.get(k)).unwrap()
+        }
+        pub fn get_with<R>(&mut self, k: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+            block_on(self.0.get_with(k, f)).unwrap()
+        }
+        pub fn get_le_with<R>(&mut self, k: &[u8], f: impl FnOnce(&[u8], &[u8]) -> R) -> Option<R> {
+            block_on(self.0.get_le_with(k, f)).unwrap()
+        }
+        /// Remove `k` and say whether it was there.
+        pub fn del(&mut self, k: &[u8]) -> bool {
+            let found = self.get(k).is_some();
+            block_on(self.0.del(k)).unwrap();
+            found
+        }
+        pub fn apply(&mut self, b: &Batch) -> Result<()> {
+            block_on(self.0.apply(b))
+        }
+        pub fn scan(&mut self, cur: &mut Cursor, f: impl FnMut(&[u8], &[u8]) -> ControlFlow<()>) {
+            block_on(self.0.scan(cur, f)).unwrap()
+        }
+        pub fn check(&mut self) -> Result<usize> {
+            block_on(self.0.check())
+        }
+        pub fn height(&self) -> u8 {
+            self.0.height()
+        }
+        pub fn flush(&mut self) -> Root {
+            block_on(self.0.flush()).unwrap()
+        }
+        fn dev(&self) -> Rc<SimDevice> {
+            self.0.core.dev.clone()
+        }
+        /// The tree as a restart finds it: a new tree on the same device, from the latest flush.
+        pub fn reopen(&mut self) -> T {
+            let root = self.flush();
+            T(Tree::open(self.dev(), CFG, root).unwrap())
+        }
     }
 
     /// A key that sorts like `n` and is `len` bytes long.
@@ -490,7 +261,7 @@ pub(crate) mod tests {
         k
     }
 
-    fn assert_same(t: &Tree<SimDevice>, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
+    fn assert_same(t: &mut T, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
         assert_eq!(t.check(), Ok(model.len()));
         for (k, v) in model {
             assert_eq!(t.get(k).as_deref(), Some(v.as_slice()));
@@ -499,7 +270,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_empty_tree_finds_nothing() {
-        let t = tree();
+        let mut t = tree();
         assert_eq!(t.get(b"k"), None);
         assert_eq!(t.check(), Ok(0));
         assert_eq!(t.height(), 1);
@@ -550,10 +321,10 @@ pub(crate) mod tests {
     #[test]
     fn a_bad_page_size_is_refused() {
         for page_size in [1000, 2048, 5000, 65536] {
-            let r = Tree::new(SimDevice::new(4096, 16, 0), Config { page_size });
+            let r = Tree::create(SimDevice::new(4096, 16, 0), Config { page_size });
             assert!(matches!(r, Err(Error::BadConfig(_))), "{page_size}");
         }
-        let r = Tree::new(SimDevice::new(8192, 16, 0), Config { page_size: 4096 });
+        let r = Tree::create(SimDevice::new(8192, 16, 0), Config { page_size: 4096 });
         assert!(
             matches!(r, Err(Error::BadConfig(_))),
             "smaller than a block"
@@ -577,7 +348,7 @@ pub(crate) mod tests {
             model.insert(k, v);
         }
         assert!(t.height() >= 3, "height {}", t.height());
-        assert_same(&t, &model);
+        assert_same(&mut t, &model);
     }
 
     #[test]
@@ -593,7 +364,7 @@ pub(crate) mod tests {
         }
         assert_eq!(t.check(), Ok(0));
         assert_eq!(t.height(), 1);
-        assert_eq!(t.map.len(), 1, "every other page was dropped");
+        assert_eq!(t.0.pages_in_memory(), 1, "every other page was dropped");
     }
 
     #[test]
@@ -615,7 +386,7 @@ pub(crate) mod tests {
                         model.insert(k, v);
                     }
                 }
-                assert_same(&t, &model);
+                assert_same(&mut t, &model);
             }
         }
     }
@@ -623,14 +394,14 @@ pub(crate) mod tests {
     fn a_batch_applies_its_operations_in_order() {
         let mut t = tree();
         t.put(b"old", b"1").unwrap();
-        let mut b = crate::Batch::new();
+        let mut b = Batch::new();
         b.put(b"a", b"1")
             .put(b"a", b"2")
             .del(b"old")
             .put(b"b", b"1")
             .del(b"b")
             .del(b"none");
-        t.apply(b.ops()).unwrap();
+        t.apply(&b).unwrap();
         assert_eq!(
             t.get(b"a").as_deref(),
             Some(&b"2"[..]),
@@ -645,14 +416,14 @@ pub(crate) mod tests {
     fn a_batch_with_a_bad_operation_changes_nothing() {
         let mut t = tree();
         t.put(b"keep", b"1").unwrap();
-        let mut b = crate::Batch::new();
+        let mut b = Batch::new();
         b.put(b"new", b"1").del(b"keep").put(b"big", &vec![0; PSZ]);
-        assert!(matches!(t.apply(b.ops()), Err(Error::EntryTooLarge { .. })));
+        assert!(matches!(t.apply(&b), Err(Error::EntryTooLarge { .. })));
         assert_eq!(t.get(b"new"), None);
         assert_eq!(t.get(b"keep").as_deref(), Some(&b"1"[..]));
-        let mut b = crate::Batch::new();
+        let mut b = Batch::new();
         b.put(b"new", b"1").del(&vec![0; PSZ]);
-        assert!(matches!(t.apply(b.ops()), Err(Error::KeyTooLong { .. })));
+        assert!(matches!(t.apply(&b), Err(Error::KeyTooLong { .. })));
         assert_eq!(t.check(), Ok(1));
     }
 
@@ -663,14 +434,14 @@ pub(crate) mod tests {
             t.put(&key(n, 8), &[0; 300]).unwrap();
         }
         // delete a run of keys that covers whole leaves, then put some of them back, all in one batch
-        let mut b = crate::Batch::new();
+        let mut b = Batch::new();
         for n in 500..900 {
             b.del(&key(n, 8));
         }
         for n in (500..900).step_by(7) {
             b.put(&key(n, 8), b"back");
         }
-        t.apply(b.ops()).unwrap();
+        t.apply(&b).unwrap();
         assert_eq!(t.check(), Ok(2000 - 400 + 58));
         assert_eq!(t.get(&key(507, 8)).as_deref(), Some(&b"back"[..]));
         assert_eq!(t.get(&key(508, 8)), None);
@@ -682,7 +453,7 @@ pub(crate) mod tests {
             let mut rng = Rng::new(seed);
             let mut t = tree();
             let mut model = BTreeMap::new();
-            let mut b = crate::Batch::new();
+            let mut b = Batch::new();
             for round in 0..1500 {
                 b.clear();
                 // some rounds mostly delete, so leaves empty inside a batch
@@ -698,11 +469,280 @@ pub(crate) mod tests {
                         model.insert(k, v);
                     }
                 }
-                t.apply(b.ops()).unwrap();
+                t.apply(&b).unwrap();
                 if round % 100 == 99 {
-                    assert_same(&t, &model);
+                    assert_same(&mut t, &model);
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------------- ordered reads
+
+    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    fn filled(n: u64, rng: &mut Rng) -> (T, Model) {
+        let mut t = tree();
+        let mut model = Model::new();
+        for _ in 0..n {
+            let (k, v) = (key(rng.below(5000), 8), rng.bytes_below(700));
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        (t, model)
+    }
+
+    fn collect(t: &mut T, cur: &mut Cursor, max: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        t.scan(cur, |k, v| {
+            out.push((k.to_vec(), v.to_vec()));
+            if out.len() == max {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        out
+    }
+
+    fn range(model: &Model, start: &[u8], end: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        model
+            .iter()
+            .filter(|(k, _)| k.as_slice() >= start && end.is_none_or(|e| k.as_slice() < e))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_scan_of_an_empty_tree_delivers_nothing() {
+        let mut t = tree();
+        let mut cur = Cursor::new(b"", None);
+        assert!(collect(&mut t, &mut cur, usize::MAX).is_empty());
+        assert!(cur.is_done());
+    }
+
+    #[test]
+    fn a_full_scan_delivers_every_entry_in_order() {
+        let (mut t, model) = filled(3000, &mut Rng::new(1));
+        assert!(t.height() >= 3);
+        let got = collect(&mut t, &mut Cursor::new(b"", None), usize::MAX);
+        assert_eq!(got, range(&model, b"", None));
+    }
+
+    #[test]
+    fn a_scan_respects_both_bounds() {
+        let mut rng = Rng::new(2);
+        let (mut t, model) = filled(3000, &mut rng);
+        for _ in 0..300 {
+            let (a, b) = (key(rng.below(5200), 8), key(rng.below(5200), 8));
+            let end = (rng.below(4) > 0).then_some(b.as_slice());
+            let mut cur = Cursor::new(&a, end);
+            assert_eq!(
+                collect(&mut t, &mut cur, usize::MAX),
+                range(&model, &a, end)
+            );
+            assert!(cur.is_done());
+        }
+    }
+
+    #[test]
+    fn a_stopped_scan_goes_on_where_it_stopped() {
+        let (mut t, model) = filled(2000, &mut Rng::new(3));
+        for chunk in [1, 2, 7, 100] {
+            let mut cur = Cursor::new(b"", None);
+            let mut got = Vec::new();
+            while !cur.is_done() {
+                let part = collect(&mut t, &mut cur, chunk);
+                assert!(part.len() <= chunk);
+                got.extend(part);
+            }
+            assert_eq!(got, range(&model, b"", None), "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn a_scan_stays_correct_when_the_tree_changes_between_steps() {
+        let mut rng = Rng::new(4);
+        let (mut t, mut model) = filled(2000, &mut rng);
+        let mut cur = Cursor::new(b"", None);
+        let mut got = Vec::new();
+        while !cur.is_done() {
+            let part = collect(&mut t, &mut cur, 50);
+            let Some((last, _)) = part.last().cloned() else {
+                break;
+            };
+            got.extend(part);
+            // change only keys above the last one delivered, so the model can say what the scan must still deliver
+            for _ in 0..40 {
+                let k = key(rng.below(5000), 8);
+                if k <= last {
+                    continue;
+                }
+                if rng.below(2) == 0 {
+                    t.del(&k);
+                    model.remove(&k);
+                } else {
+                    let v = rng.bytes_below(700);
+                    t.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+            }
+        }
+        assert_eq!(got, range(&model, b"", None));
+        assert_eq!(t.check(), Ok(model.len()));
+    }
+
+    #[test]
+    fn get_le_finds_the_greatest_entry_at_or_below_a_key() {
+        let mut rng = Rng::new(5);
+        let (mut t, model) = filled(3000, &mut rng);
+        let probes = (0..2000).map(|_| key(rng.below(5200), 8));
+        for k in probes.chain([Vec::new(), b"zzzz".to_vec()]) {
+            let want = model.range(..=k.clone()).next_back();
+            let got = t.get_le_with(&k, |k, v| (k.to_vec(), v.to_vec()));
+            assert_eq!(got.as_ref().map(|(k, v)| (k, v)), want);
+        }
+    }
+
+    #[test]
+    fn get_le_looks_into_the_leaf_before() {
+        let mut t = tree();
+        for n in 0..2000 {
+            t.put(&key(2 * n, 8), &[0; 300]).unwrap();
+        }
+        // every odd key lies between two entries; some of them just before the first key of a leaf
+        for n in 0..1999 {
+            let got = t.get_le_with(&key(2 * n + 1, 8), |k, _| k.to_vec());
+            assert_eq!(got, Some(key(2 * n, 8)));
+        }
+        assert_eq!(t.get_le_with(b"", |_, _| ()), None);
+    }
+
+    // ---------------------------------------------------------------- on the device
+
+    #[test]
+    fn a_flushed_tree_is_found_again_by_a_new_tree() {
+        let mut rng = Rng::new(9);
+        let (mut t, model) = filled(4000, &mut rng);
+        let mut again = t.reopen();
+        assert_eq!(
+            again.0.pages_in_memory(),
+            0,
+            "nothing is loaded before it is needed"
+        );
+        assert_same(&mut again, &model);
+        let got = collect(&mut again, &mut Cursor::new(b"", None), usize::MAX);
+        assert_eq!(got, range(&model, b"", None));
+    }
+
+    #[test]
+    fn a_point_read_loads_one_page_per_level() {
+        let (mut t, model) = filled(4000, &mut Rng::new(10));
+        let mut again = t.reopen();
+        let (k, v) = model.iter().next().unwrap();
+        assert_eq!(again.get(k).as_ref(), Some(v));
+        assert_eq!(again.0.pages_in_memory(), again.height() as usize);
+    }
+
+    #[test]
+    fn changes_after_a_flush_are_flushed_too() {
+        let mut rng = Rng::new(11);
+        let (mut t, mut model) = filled(3000, &mut rng);
+        for round in 0..5 {
+            t.flush();
+            if round % 2 == 0 {
+                t.0.evict_clean();
+            }
+            for _ in 0..400 {
+                let k = key(rng.below(5000), 8);
+                if rng.below(3) == 0 {
+                    t.del(&k);
+                    model.remove(&k);
+                } else {
+                    let v = rng.bytes_below(700);
+                    t.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+            }
+            assert_same(&mut t, &model);
+            assert_same(&mut t.reopen(), &model);
+        }
+    }
+
+    #[test]
+    fn a_flush_writes_only_what_changed_and_never_in_place() {
+        let (mut t, _) = filled(4000, &mut Rng::new(12));
+        let before = t.flush();
+        let dev = t.dev();
+        let writes = dev.stats().writes;
+        t.flush();
+        assert_eq!(
+            dev.stats().writes,
+            writes,
+            "nothing changed, nothing written"
+        );
+
+        t.put(&key(77, 8), b"new").unwrap();
+        let after = t.flush();
+        let written = dev.stats().writes - writes;
+        assert_eq!(
+            written,
+            u64::from(t.height()),
+            "one page per level: the path to the key"
+        );
+        assert_ne!(after.page.addr, before.page.addr, "the root moved");
+
+        // the tree of the earlier flush is still whole on the device
+        let mut old = T(Tree::open(dev, CFG, before).unwrap());
+        assert!(old.check().is_ok());
+        assert_ne!(old.get(&key(77, 8)).as_deref(), Some(&b"new"[..]));
+    }
+
+    #[test]
+    fn a_damaged_page_is_an_error_for_the_reads_that_need_it() {
+        let (mut t, model) = filled(4000, &mut Rng::new(13));
+        let root = t.flush();
+        let dev = t.dev();
+        // damage one leaf: the page that holds the first key
+        let mut probe = T(Tree::open(dev.clone(), CFG, root).unwrap());
+        let (first, _) = model.iter().next().unwrap();
+        probe.get(first);
+        let leaf = probe.0.core.loaded_leaves()[0];
+        dev.flip_byte(leaf * (PSZ as u64 / 4096), 100);
+
+        let mut t = T(Tree::open(dev, CFG, root).unwrap());
+        let bad = block_on(t.0.get(first));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        let (last, v) = model.iter().next_back().unwrap();
+        assert_eq!(t.get(last).as_ref(), Some(v), "other pages still work");
+    }
+
+    #[test]
+    fn a_lost_write_is_found_by_the_checksum_in_the_parent() {
+        let (mut t, model) = filled(4000, &mut Rng::new(14));
+        t.flush();
+        let (k, _) = model.iter().next().unwrap();
+        t.put(k, b"changed").unwrap();
+        // the first page of the next flush is the leaf: lose that write
+        t.dev().lose_write(1);
+        let mut again = t.reopen();
+        let got = block_on(again.0.get(k));
+        assert!(matches!(got, Err(Error::Corrupt(_))), "{got:?}");
+    }
+
+    #[test]
+    fn a_full_device_refuses_a_batch_and_changes_nothing() {
+        let dev = Rc::new(SimDevice::new(4096, 40, 0));
+        let mut t = T(Tree::create(dev, CFG).unwrap());
+        let mut n = 0;
+        let full = loop {
+            match t.put(&key(n, 8), &[0; 900]) {
+                Ok(()) => n += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(full, Error::NoSpace);
+        assert_eq!(t.check(), Ok(n as usize));
+        assert_eq!(t.get(&key(n, 8)), None);
     }
 }

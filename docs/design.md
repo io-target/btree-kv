@@ -220,3 +220,82 @@ changes shape only by splitting pages that are in memory into pages that
 are in memory. Nothing is unlinked before the last operation is done. So
 a key is never routed to a page that was not prepared, and the apply
 phase never meets a missing page.
+
+## 6. The tree on a device
+
+### 6.1 Two layers: a core that never waits, and an async tree
+
+```
+ caller
+   |  tree.get(key).await
+   v
+ Tree   (tree.rs, async)          loop {
+   |                                 step = core.find(key)
+   |  run a step                     done?          -> return
+   v                                 wants a page?  -> read it, core.install(page)
+ Core   (core.rs, no await)       }
+        works on pages in memory;
+        a step that wants a page has changed nothing
+```
+
+| Layer | May it await? | Its job |
+|---|---|---|
+| `Core` | No | Every step of the tree on the pages in memory. A step either finishes or returns a `Want` |
+| `Tree` | Yes | Run a step; on a `Want`, read the page, `install` it, run the step again |
+
+Running a step again is safe because a step that wants a page has changed
+nothing. For a batch this is the prepare phase of section 5.
+
+So far `Tree` takes `&mut self`: one call at a time. The next step lets
+many calls be in flight.
+
+### 6.2 Loading a page
+
+`Core::install` checks a page against what its parent says about it,
+before it enters memory:
+
+| Check | Catches |
+|---|---|
+| `page::validate`: checksum, format, own address, key order, ... | Bit rot, a torn write, a misdirected write |
+| The checksum equals the one in the parent's entry | A lost write: an old but valid image at that address |
+| The level equals the one the parent expects | A reference into the wrong part of the tree |
+
+A page that fails gives `Error::Corrupt` for the call that needed it.
+Other pages keep working.
+
+### 6.3 Shadow addresses
+
+A page that was written is never written again in place.
+
+```
+ change a key in leaf L (clean, at address 12), under parent P (clean, at 7):
+
+   before:   root@3 -> P@7 -> L@12
+   touch:    root moves to @40, P to @41, L to @42      (root first)
+             root@40 names P@41, P@41 names L@42        all three dirty
+   flush:    write L@42, then P@41 with L's checksum, then root@40 with P's
+```
+
+| Rule | Why |
+|---|---|
+| A clean page gets a new address when it is first changed | The image at the old address stays valid |
+| Its parent is changed to name the new address | So the parent is dirty too, and so on up to the root |
+| The way from the root to any dirty page is dirty | A flush finds all dirty pages by walking down from the root |
+| A flush writes a child before its parent | The parent's entry needs the child's checksum |
+
+Because addresses are fixed when a page becomes dirty, a flush moves no
+page: it only seals each page, puts its checksum into its parent, and
+writes it.
+
+`Tree::flush` returns a `Root` (root page, height, first unused address).
+Until the caller stores that root somewhere durable, the tree of the
+previous flush is still whole on the device: a test opens it and checks
+it after a later flush. Addresses come from a simple counter for now, and
+old pages are not reused; the page allocator comes with the checkpoint.
+
+### 6.4 A plain file as a device
+
+`bt_io::file::FileDevice` implements `Device` with ordinary positional
+reads and writes. Its `sync` is `fdatasync`, which is where a write that
+sits in the page cache reaches the media. Its calls block, so it is for
+tests, tools and small stores.
