@@ -96,7 +96,7 @@ its way to being freed.
 | Why a page is dirty | Two flags: *own change* (its content changed in a way a delta cannot or may not carry) and *structural* (split, merge, range delete, a new page). Set in `add_child`, `split_page`, `unlink`, `merge`, `del_range_in`, `collapse_root`. A put or delete in a leaf sets neither: it only adds to the touch log |
 | The freeze | One step, memory only, as today, but no longer free of work: it walks the dirty pages and builds the delta entries of the leaves that settle. Its cost grows with the number of dirty leaves. ceph-rust slices this; here it is measured first (17d) |
 | Copy-before-write | After the freeze a settled leaf is clean, so a later change treats it like any clean page. A page that is **copied aside** for a running checkpoint (it was dirty at the freeze and is changed before the checkpoint wrote it) loses its base: its copy is written at the old address, and the page in memory is no longer "that version plus a few changes". Its touch log and both flags are cleared with it |
-| No base | A page without a base is always written whole. That covers new pages and pages that were copied aside |
+| No base | A page without a base is always written whole; this test comes before the flag tests. That covers new pages and pages that were copied aside. A page gets its base when a checkpoint writes it from memory, and its touch log and flags are cleared then, so the new base starts with an empty log |
 | Nothing to write | A dirty leaf with an empty touch log and no flag (a range delete that removed nothing from it) goes back to its base without an entry |
 | The checkpoint writes | The pages that did not settle, then the delta pages and the delta directory, then the bitmap, then the root slot |
 | A checkpoint with only settled leaves | Still writes delta pages, directory, bitmap and slot: "nothing changed" now also needs "no entry was built" |
@@ -106,7 +106,7 @@ its way to being freed.
 | Part | Rule |
 |---|---|
 | Delta page | A new page kind: checksum, own address, then entries: base address, base checksum, length, the changes (put key value, delete key). A delta page is written once and never appended to |
-| A checksum never repeats at an address | Every page is sealed with the number of the checkpoint that writes it (today the field is 0). So a page written later at a reused address cannot have the checksum of an older page there, even with the same content, and an old entry left in a delta page can never bind to it |
+| A checksum never repeats at an address | Every page is sealed with the number of the checkpoint that writes it (today the field is 0). So a durable page written later at a reused address does not repeat the checksum of an older page there, even with the same content. An entry also holds the checkpoint number of its base and applies only to a page sealed with exactly that number, so an old entry left in a delta page can never bind to a later page |
 | Applying an entry | Deletes first, then puts, so the page cannot overflow on the way. A page that still overflows, or an entry that does not parse, is `Corrupt`, never a panic |
 | Delta directory | A chain of pages like the bitmap chain: the address and checksum of every live delta page. Each checkpoint that changes it writes a new chain; the old one is retired like the old bitmap chain |
 | Root slot | Version 2: it also names the first directory page and its checksum. A version 1 slot is read as "no delta pages" |

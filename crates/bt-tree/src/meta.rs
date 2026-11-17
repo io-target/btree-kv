@@ -4,7 +4,8 @@
 //! root slot (page 0 or 1):
 //! 0 crc u32 | 4 magic u32 | 8 version u32 | 12 page_size u32 | 16 seq u64 | 24 root addr u64 | 32 root crc u32
 //! 36 height u32 | 40 pages u64 | 48 bitmap addr u64 | 56 bitmap crc u32 | 60 bitmap pages u32 | 64 meta_len u32
-//! 68 meta
+//! 68 delta directory addr u64 | 76 delta directory crc u32 | 80 delta directory pages u32 | 84 meta
+//! (version 1: the meta starts at 68 and there is no delta directory)
 //!
 //! bitmap page:
 //! 0 crc u32 | 4 magic u32 | 8 self addr u64 | 16 next addr u64 | 24 next crc u32 | 28 len u32 | 32 bits
@@ -18,8 +19,9 @@ use bt_io::crc32c;
 
 const SLOT_MAGIC: u32 = 0x5352_5442; // "BTRS"
 const BITS_MAGIC: u32 = 0x4d42_5442; // "BTBM"
-const VERSION: u32 = 1;
-const SLOT_HDR: usize = 68;
+/// Version 2 adds the delta directory. A version 1 slot has none.
+const VERSION: u32 = 2;
+const SLOT_HDR: usize = 84;
 const BITS_HDR: usize = 32;
 /// Longest caller meta a root slot carries.
 pub const MAX_META: usize = 256;
@@ -50,6 +52,9 @@ pub(crate) struct Slot {
     /// The first bitmap page, and how many there are.
     pub bitmap: ChildRef,
     pub bitmap_pages: u32,
+    /// The first page of the delta directory, and how many there are. None in a version 1 slot.
+    pub deltas: ChildRef,
+    pub delta_pages: u32,
     /// Opaque bytes of the caller.
     pub meta: Vec<u8>,
 }
@@ -71,15 +76,29 @@ impl Slot {
         p[56..60].copy_from_slice(&self.bitmap.crc.to_le_bytes());
         p[60..64].copy_from_slice(&self.bitmap_pages.to_le_bytes());
         p[64..68].copy_from_slice(&(self.meta.len() as u32).to_le_bytes());
+        p[68..76].copy_from_slice(&self.deltas.addr.to_le_bytes());
+        p[76..80].copy_from_slice(&self.deltas.crc.to_le_bytes());
+        p[80..84].copy_from_slice(&self.delta_pages.to_le_bytes());
         p[SLOT_HDR..SLOT_HDR + self.meta.len()].copy_from_slice(&self.meta);
         seal(p);
     }
 
     /// Read a slot. `None`: the page is not a whole, valid slot of a store with this page size.
     pub fn decode(p: &[u8]) -> Option<Slot> {
-        if u32_at(p, 0) != crc32c(0, &p[4..]) || u32_at(p, 4) != SLOT_MAGIC || u32_at(p, 8) != VERSION {
+        let version = u32_at(p, 8);
+        if u32_at(p, 0) != crc32c(0, &p[4..]) || u32_at(p, 4) != SLOT_MAGIC || !(1..=VERSION).contains(&version) {
             return None;
         }
+        // a version 1 slot has no delta directory: its meta starts where the directory is now
+        let (hdr, deltas, delta_pages) = if version == 1 {
+            (68, ChildRef::default(), 0)
+        } else {
+            let deltas = ChildRef {
+                addr: u64_at(p, 68),
+                crc: u32_at(p, 76),
+            };
+            (SLOT_HDR, deltas, u32_at(p, 80))
+        };
         let meta_len = u32_at(p, 64) as usize;
         let height = u8::try_from(u32_at(p, 36)).ok()?;
         if u32_at(p, 12) as usize != p.len() || meta_len > MAX_META || height == 0 {
@@ -98,7 +117,9 @@ impl Slot {
                 crc: u32_at(p, 56),
             },
             bitmap_pages: u32_at(p, 60),
-            meta: p[SLOT_HDR..SLOT_HDR + meta_len].to_vec(),
+            deltas,
+            delta_pages,
+            meta: p[hdr..hdr + meta_len].to_vec(),
         })
     }
 }
@@ -148,6 +169,8 @@ mod tests {
             pages: 1000,
             bitmap: ChildRef { addr: 6, crc: 88 },
             bitmap_pages: 1,
+            deltas: ChildRef { addr: 9, crc: 99 },
+            delta_pages: 2,
             meta: b"caller meta".to_vec(),
         }
     }
@@ -194,5 +217,23 @@ mod tests {
         );
         p[40] ^= 1;
         assert_eq!(decode_bits(&p, named), None, "damaged");
+    }
+
+    #[test]
+    fn a_version_1_slot_is_read_as_a_slot_without_delta_pages() {
+        // a version 1 slot, written as version 1 wrote it: the meta right after the header of 68 bytes
+        let mut p = vec![0; 4096];
+        let s = slot();
+        s.encode(&mut p);
+        p[8..12].copy_from_slice(&1u32.to_le_bytes());
+        p[68..100].fill(0);
+        p[68..68 + s.meta.len()].copy_from_slice(&s.meta);
+        seal(&mut p);
+        let old = Slot::decode(&p).unwrap();
+        assert_eq!((old.deltas, old.delta_pages), (ChildRef::default(), 0));
+        assert_eq!((old.meta, old.root, old.seq), (s.meta, s.root, s.seq));
+        p[8..12].copy_from_slice(&3u32.to_le_bytes());
+        seal(&mut p);
+        assert_eq!(Slot::decode(&p), None, "a slot of a later version is refused");
     }
 }

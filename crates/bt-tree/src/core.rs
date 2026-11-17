@@ -1074,7 +1074,8 @@ impl<D: Device> Core<D> {
         };
         let named = ChildRef {
             addr,
-            crc: page::seal(buf.as_mut(), addr, 0),
+            // the number of this checkpoint: a page written later at this address never repeats the checksum
+            crc: page::seal(buf.as_mut(), addr, self.seq + 1),
         };
         match parent {
             None => ck.root = named,
@@ -1176,6 +1177,8 @@ impl<D: Device> Core<D> {
             pages: self.pages,
             bitmap: self.bitmap_head,
             bitmap_pages: self.chain.len() as u32,
+            deltas: ChildRef::default(),
+            delta_pages: 0,
             meta: meta.to_vec(),
         };
         let mut buf = self.dev.alloc(self.psz);

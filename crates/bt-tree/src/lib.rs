@@ -5,6 +5,7 @@
 mod alloc;
 mod batch;
 mod core;
+mod delta;
 mod error;
 mod meta;
 pub mod page;

@@ -914,3 +914,29 @@ What the numbers say:
   (16 to 21 times, 2.2 reads).
 - **The log writes 2.2 to 2.8 times the payload.** A unit is padded to
   whole 4 KiB blocks, and with eight tasks few records share a unit.
+
+## 19. Leaf deltas: the formats (17a)
+
+The first step of leaf deltas ([`plan-next.md`](plan-next.md) item 17).
+The tree does not use them yet.
+
+```
+ changes of one leaf:   put: 1 | klen u16 | vlen u16 | key | value      delete: 2 | klen u16 | key
+
+ delta page:   crc | magic | own address | number of entries | bytes in use | entries
+ entry:        base address | base checksum | base checkpoint number | length | changes
+```
+
+| Rule | Why |
+|---|---|
+| An entry names its base by address, checksum **and** the number of the checkpoint that wrote it | It can never be applied to another version of that leaf, or to a later page at a reused address |
+| Every page is now sealed with the number of its checkpoint (the field was 0) | The same content written later at the same address gets another checksum |
+| `apply` does the deletes first, then the puts | A full page can swap entries without overflowing on the way |
+| Changes that do not parse or do not fit are an error, never a panic | A delta page is device content |
+| A delta page is written once | An entry is never added to a page that is on the device |
+| Root slot version 2 names a delta directory (address, checksum, page count) | The directory will be a chain of pages in the format of the bitmap chain. A version 1 slot is read as "no delta pages"; a later version is refused |
+
+Tests: applying random net changes to a leaf equals a model; a full page
+swaps an entry; fuzzed changes and fuzzed delta pages never panic; a
+delta page is accepted only as the page that was named; a version 1 slot
+opens.
