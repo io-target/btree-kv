@@ -7,4 +7,4 @@ pub mod page;
 mod tree;
 
 pub use error::{Error, Result};
-pub use tree::{Config, Tree};
+pub use tree::{Config, Cursor, Tree};

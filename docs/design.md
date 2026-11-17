@@ -159,3 +159,36 @@ them, only the root may be an empty leaf, and every page in memory is
 reached exactly once. The model test runs random puts and deletes against
 a `BTreeMap` in phases that grow and shrink the tree, and calls `check`
 after each phase.
+
+## 4. Ordered reads: scan and predecessor
+
+### 4.1 Scan
+
+A scan is driven by a `Cursor`. The cursor holds **the next key to
+deliver**, not a place in a page.
+
+```
+ one step of a scan = one leaf
+
+ descend with cursor.next             remember the nearest separator to the
+        |                             right on the way down: it is the lowest
+        v                             key of the next leaf (the "fence")
+   [ leaf ]  deliver entries >= next, until the end of the range or a break
+        |
+        +-- leaf done:  cursor.next = fence      (no fence: the scan is done)
+        +-- break:      cursor.next = last key + one zero byte
+```
+
+| Property | Why it holds |
+|---|---|
+| A scan can stop and go on later | The cursor is a key; going on is a normal descent |
+| It stays correct when the tree changes between steps | It continues from that key in the tree as it is then. There are no snapshots: it may or may not see a change made behind or ahead of it |
+| No sibling links are needed | The fence comes from the parents on the way down |
+| Zero copy | The callback gets slices that lie in the page |
+
+### 4.2 Predecessor
+
+`get_le_with(key, f)` finds the greatest entry at or below `key`. The
+descent notes the nearest subtree to the left. If the leaf has no entry
+at or below the key, the answer is the last key of that subtree, found by
+walking down its right edge.

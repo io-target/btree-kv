@@ -8,6 +8,9 @@ use crate::{Error, Result};
 use bt_io::Device;
 use std::collections::HashMap;
 
+mod scan;
+pub use scan::Cursor;
+
 /// How a tree is set up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
