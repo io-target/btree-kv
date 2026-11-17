@@ -6,8 +6,8 @@ Status: plan only. Nothing here is built.
 is left. The order follows the benchmark in
 [`design.md`](design.md) section 18: the largest measured cost first.
 
-Where there was a choice, this plan **follows croit/ceph-rust** (snapshot
-`c272006`). Each item says what ceph-rust does and where, so the choice
+Where there was a choice, this plan **follows croit/ceph-rust** (the local
+snapshot; line numbers are from it). Each item says what ceph-rust does and where, so the choice
 can be checked. Three items of the first draft are dropped for that
 reason; they are listed at the end.
 
@@ -58,72 +58,84 @@ the device is then *base page + its chain of entries*.
 | Part | Rule | ceph-rust |
 |---|---|---|
 | When it is decided | At the freeze, page by page: a dirty leaf *settles* as a delta entry or is written whole | `Tree::settle`, `tree.rs:4255` |
-| A leaf settles when | It is not new, it had no structural change (split, merge), its entry and chain are within the limits, and the delta budget has room | The same checks in `settle` |
-| Touch log | Per dirty leaf: the keys changed since its last freeze | `touch_key` |
+| A leaf settles when | It has a version on the device (its *base*), it had no structural change, its entry and chain are within the limits, and the delta budget has room | The same checks in `settle` |
+| Touch log | Per dirty leaf: the keys a put or delete changed since its last freeze | `touch_key` (ceph-rust also logs spans for range deletes, `touch_span`; here a leaf changed by a range delete, a split or a merge is simply written whole) |
 | Limits | One entry up to a quarter page; a chain up to half a page | `tree.rs:1206-1208` |
-| Chains in memory | **All chains are kept in memory**, under a cap (16 MiB per tree, scaled with the memory target), and loaded when the store opens | `set_delta`, `load_delta_page` |
-| Delta pages on the device | At most 4 times the cap, and at most 1/16 of the tree's pages | `delta_max_pages`, `tree.rs:1274` |
-| Loading a leaf | Read the base, check it, apply its chain from memory. No extra read | `install` |
-| Binding | An entry applies only to the exact base: address **and** checksum | `delta.rs` |
+| Chains in memory | **All chains are kept in memory**, under a cap (16 MiB per tree by default), and loaded when the tree opens | `set_delta`, `load_delta_page` |
+| Delta pages on the device | At most 4 times the cap, and at most 1/16 of the tree's pages | `delta_max_pages`, `tree.rs:1272` |
+| Loading a leaf | Read the base, check it against its parent, then apply its chain from memory. No extra read | `install`, `tree.rs:1558` |
+| Binding | An entry applies only to the exact base: address **and** checksum | `delta.rs:13-16` |
 | Folding | When the cap or the page bound is passed, the oldest chains are folded back: their leaves are loaded and written whole, at most 64 per checkpoint | `MAX_FOLD`, `tree.rs:43` |
 | Cleaning | Old delta pages are cleaned by copying their live chains forward | "relog" |
-| Interior pages | No deltas. An interior page is written only if a child moved or its own content changed | `ckpt_fz_clean` |
+| Interior pages | No deltas. An interior page is not written if it has no change of its own and none of its children was written | the end of `settle`, `tree.rs:4306-4311` |
 
-**How this fits our tree.** A changed page here gets its new address when
-it is first changed, and its parents are changed to name it. To settle a
-leaf at the freeze:
+### 17.4 How this fits our tree
+
+Our tree gives a changed page its new address at the first change, and
+retires the old one. ceph-rust instead gives a page its address at the
+freeze. So settling here means **undoing the move**, and it must happen
+**inside the freeze step**, before the checkpoint copies the bitmap and
+takes the retired list. Done later, the old address would already be on
+its way to being freed.
 
 ```
- leaf L was clean at address 12; a put moved it to 42 and made P name 42
+ leaf L was clean at address 12 (its base); a put moved it to 42, retired 12, and made P name 42
 
- at the freeze, L settles:
-   write a delta entry for (12, crc of the base)
-   L goes back to address 12; P names 12 again; address 42 is free (it was never written)
-   P: was naming a child its only change?  then P is not written either
+ inside freeze(), bottom-up, L settles:
+   build its delta entry from the touch log:   (base 12, crc of the base, the changed keys)
+   L goes back to address 12 and is clean;     12 leaves the retired list;  42 is free again
+   P names (12, crc of the base) again
+
+ then P, with no change of its own and no child that will be written:
+   P goes back to its own base address in the same way, and is clean
 ```
 
-So each dirty page remembers **why** it is dirty: its own content
-changed, or only the name of a child. The path stays in memory from the
-change to the freeze, as today, so the parent is always there.
+| What | Rule |
+|---|---|
+| `base` of a frame | The address and checksum of its version on the device. Set when a page is installed and when a checkpoint has written it. A clean page with a chain has an image that is *base plus chain*: checks compare the base checksum kept in the frame, not the buffer's |
+| Why a page is dirty | Two flags: *own change* (its content changed in a way a delta cannot or may not carry) and *structural* (split, merge, range delete, a new page). Set in `add_child`, `split_page`, `unlink`, `merge`, `del_range_in`, `collapse_root`. A put or delete in a leaf sets neither: it only adds to the touch log |
+| The freeze | One step, memory only, as today, but no longer free of work: it walks the dirty pages and builds the delta entries of the leaves that settle. Its cost grows with the number of dirty leaves. ceph-rust slices this; here it is measured first (17d) |
+| Copy-before-write | Unchanged. After the freeze a settled leaf is clean, so a later change treats it like any clean page |
+| The checkpoint writes | The pages that did not settle, then the delta pages and the delta directory, then the bitmap, then the root slot |
+| A checkpoint with only settled leaves | Still writes delta pages, directory, bitmap and slot: "nothing changed" now also needs "no entry was built" |
 
-**A known limit, taken over with the design.** Chains live in memory
-under a cap. When the working set is far wider than the cap, deltas are
-refused and leaves are written whole again; ceph-rust's own counters
-show it (2.9 million refused in 90 seconds on a tree four times its
-cache). Keeping only an index in memory would lift that at the price of
-one more read per leaf load. It is not planned now; the cap is a
-configuration value so the effect can be measured first.
+### 17.5 On the device
 
-### 17.4 Checkpoints beside changes
+| Part | Rule |
+|---|---|
+| Delta page | A new page kind: checksum, own address, then entries: base address, base checksum, length, the changes (put key value, delete key) |
+| Delta directory | A chain of pages like the bitmap chain: the address and checksum of every live delta page |
+| Root slot | Version 2: it also names the first directory page and its checksum. A version 1 slot is read as "no delta pages" |
+| Order | Delta pages and directory are written and synced before the root slot. A crash before the slot leaves the old tree, old chains and old directory, all untouched |
+| Space | Delta and directory pages are in the bitmap. `check` counts them. The checkpoint reserve covers the delta budget and the directory |
 
-ceph-rust freezes in slices, and a change that meets a page waiting for
-the freeze makes it settle first. Our freeze is one step and copies
-nothing, so the same effect comes from copy-before-write:
+### 17.6 The life of a chain
 
-| Leaf at the freeze | Changed again before the checkpoint settled it? | What the checkpoint writes |
-|---|---|---|
-| Dirty | No | It settles when the checkpoint reaches it |
-| Dirty | Yes | It is settled in the step of that change, before the change is applied |
+| Event | What happens |
+|---|---|
+| A leaf settles | Its entry joins the chain of its base address in memory; the delta page that holds it counts one more live entry |
+| The leaf is written whole, dropped, or reaped | Its base address is retired as today. The chain stays: the running or previous checkpoint may still need it |
+| The base address is freed (a checkpoint is durable) | The chain dies. Each delta page that held one of its entries counts one less; a delta page with no live entry is retired |
+| Open | Every delta page of the directory is read. Entries whose base address is free in the bitmap are skipped |
 
-### 17.5 Commits
+### 17.7 Commits
 
 | Commit | Adds | Tested by |
 |---|---|---|
-| 17a | Why a page is dirty (own content, or only a child's name), so that a parent whose child settled is not written. Then delta entry and delta page formats: encode, apply to a page, validate | Unit tests; a fuzz test that damages entries and applies whatever validates |
-| 17b | The touch log; at the freeze a leaf settles as an entry or is written whole; the directory of delta pages; open loads the chains; a loaded leaf gets its chain applied | Model test; reload and compare; crash at every write of a checkpoint |
-| 17c | Copy-before-write for touch logs | The "changes during 40 checkpoints" test: every checkpoint opens to the model at its freeze |
-| 17d | The cap and the page bound; folding the oldest chains (64 per checkpoint); cleaning old delta pages | A long overwrite run on a small device: delta pages stay under their budget and no page leaks |
-| 17e | The cap as configuration; benchmark numbers in `design.md`, with a cache larger and smaller than the tree | The benchmark: tree bytes per uniform overwrite fall from about 10 KiB toward 1 to 2 KiB |
+| 17a | Formats only: the changes of an entry (encode, apply to a page), the delta page, the directory page, root slot version 2 that still reads version 1 | Unit tests; a fuzz test that damages entries and applies whatever validates; a version 1 slot opens |
+| 17b | `base` and the two dirty flags; the touch log; settling inside the freeze; delta pages and directory in a checkpoint; chains in memory and their life; `install` applies a chain; `check` covers chains and space; a simple budget (refuse when the bounds are passed) | Tree model test with a small cache; reload and compare; crash at every write of a checkpoint; in `bt-kv`: the crash-at-every-write run and log replay over leaves that have chains |
+| 17c | Folding the oldest chains (64 per checkpoint) and cleaning old delta pages | A long overwrite run on a small device: delta pages stay under their bound and no page leaks |
+| 17d | The cap as configuration; the cost of the freeze step measured; benchmark numbers in `design.md` | The benchmark with a cache larger and smaller than the tree. Criterion: tree bytes per uniform overwrite, **bitmap included**, fall from about 10 KiB to under 3 KiB when the tree is in the cache |
 
-### 17.6 Decisions
+### 17.8 Decisions
 
 | Question | Decision | Why |
 |---|---|---|
-| Entries in memory, or only an index? | Entries in memory, under a cap | As ceph-rust. The limit is noted in 17.3 |
-| When is a leaf's form decided? | At the freeze | As ceph-rust (`settle`) |
+| Entries in memory, or only an index? | Entries in memory, under a cap | As ceph-rust. With a working set far wider than the cap, deltas are refused and leaves are written whole again; ceph-rust's counters show that too. The cap is configurable so it can be measured |
+| When is a leaf's form decided? | Inside the freeze step | As ceph-rust decides at its freeze. In our tree it cannot be later (17.4) |
 | May an interior page have deltas? | No | As ceph-rust |
 | An extra read for a leaf with a chain? | No: the chain is in memory | Follows from the first row |
-| Does `Tree::check` verify chains? | Yes | ceph-rust's `fsck.rs` applies chains and checks delta pages against the bitmap |
+| Does `Tree::check` verify chains? | Yes | ceph-rust's `fsck.rs:187` applies chains and checks delta pages against the bitmap |
 
 ---
 
@@ -134,7 +146,7 @@ such as a block allocator, as keys in the tree, without logging them.
 
 **ceph-rust.** Its allocator bitmap lives in memory. Before a freeze,
 `State::flush_chunks` puts the changed bitmap chunks into the tree as `f`
-keys (`state.rs:1006-1047`). It first probes the path of every key; on a
+keys (`state.rs:1018`). It first probes the path of every key; on a
 miss it changes nothing, the pages are loaded, and it runs again. No log
 record is written for these keys.
 
@@ -163,6 +175,9 @@ entries and 5-byte child addresses, about 13 bytes per child instead of
 |---|---|---|
 | 19a | Prefix compression | Page version 2: the prefix after the header, entries hold suffixes. Version 1 pages stay readable; a page is written in version 2 when it is next written whole. `max_key` and `max_entry` keep counting the full key |
 | 19b | Compact interior pages | A second interior format, chosen when a page is rebuilt. Only after 19a is measured |
+
+A delta entry holds whole keys, so it applies to a base page of either
+version.
 
 Tests: the page model and fuzz tests for every format; a store written
 with version 1 pages opens and converts as it is used.
