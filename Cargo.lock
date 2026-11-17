@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "bt-alloc-test"
+version = "0.1.0"
+dependencies = [
+ "bt-io",
+ "bt-kv",
+ "bt-tree",
+]
+
+[[package]]
 name = "bt-io"
 version = "0.1.0"
 

@@ -830,3 +830,19 @@ while a unit is being written go out together in the next unit.
 
 A simulated sleep with auto-advance gives the other tasks one turn before
 time jumps: without that, a loop of sleeps would never let them run.
+
+## 16. The allocation budget, counted
+
+`crates/bt-alloc-test` installs a counting global allocator and measures
+the store. It is a crate of its own because a global allocator needs
+`unsafe`, which the engine crates forbid.
+
+| Path | Allocations |
+|---|---|
+| `get_with` and `get_le_with` on pages in memory | 0 |
+| A scan of 20,000 entries | at most 8 (its cursor) |
+| A commit of one put | at most 12, the same for a store of 2,000 and of 40,000 keys |
+
+A written key or value is copied three times: into the batch, from the
+batch into its page, and from the batch into the device buffer of its log
+unit. Reads copy nothing: the closure gets slices that lie in the page.
