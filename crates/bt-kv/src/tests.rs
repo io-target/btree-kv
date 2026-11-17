@@ -284,3 +284,62 @@ fn a_new_store_on_an_old_device_does_not_replay_the_old_log() {
     let new = block_on(Store::open(d, cfg, |_, _| panic!("nothing to replay"))).unwrap();
     assert_eq!(block_on(new.get(b"old")), Ok(None));
 }
+
+/// Tasks commit while checkpoints run, and the device dies at the `nth` write. Each task owns its keys and puts
+/// number 0, 1, 2, ... in order, so after a restart its keys must be a run from 0 with every acknowledged one in it.
+#[test]
+fn a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commit() {
+    let mut crashes = 0;
+    for nth in (1..2000).step_by(7) {
+        let d = dev(nth);
+        let s = create(&d);
+        d.crash_at_write(nth);
+        let acked = RefCell::new([0u64; 4]);
+        let mut ex = Executor::new(nth);
+        for w in 0..4usize {
+            let (s, acked) = (&s, &acked);
+            ex.spawn(async move {
+                for i in 0..60u64 {
+                    let mut b = s.batch(&[]);
+                    b.put(format!("task{w}-{i:04}").as_bytes(), &[w as u8; 300]);
+                    if s.commit(b).await.is_err() {
+                        return;
+                    }
+                    acked.borrow_mut()[w] = i + 1;
+                }
+            });
+        }
+        let s2 = &s;
+        ex.spawn(async move {
+            while s2.checkpoint().await.is_ok() && s2.last_lsn() < 240 {
+                bt_io::sim::yield_now().await;
+            }
+        });
+        ex.run();
+        drop(ex);
+        if !d.is_dead() {
+            break;
+        }
+        crashes += 1;
+        let after = open(&Rc::new(d.restart()));
+        let mut found = [0u64; 4];
+        let count = |k: &[u8], _: &[u8]| {
+            let (w, i) = (
+                usize::from(k[4] - b'0'),
+                std::str::from_utf8(&k[6..]).unwrap().parse::<u64>().unwrap(),
+            );
+            assert_eq!(i, found[w], "write {nth}: the keys of task {w} are a run from 0");
+            found[w] += 1;
+            ControlFlow::Continue(())
+        };
+        block_on(after.scan(&mut Cursor::new(b"", None), count)).unwrap();
+        for (w, (found, acked)) in found.iter().zip(acked.borrow().iter()).enumerate() {
+            assert!(
+                found >= acked,
+                "write {nth}: task {w}: {found} found, {acked} acknowledged"
+            );
+        }
+        assert!(block_on(after.check()).is_ok());
+    }
+    assert!(crashes > 30, "{crashes} crash points");
+}

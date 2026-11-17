@@ -39,7 +39,7 @@ pub struct Tree<D: Device> {
     core: RefCell<Core<D>>,
     /// Addresses being read from the device, so that no page is read twice at the same time.
     loading: RefCell<HashSet<u64>>,
-    /// True while a checkpoint is written. Changes wait, so that it holds the tree of one moment.
+    /// True while a checkpoint is written: one at a time.
     flushing: Cell<bool>,
     /// True after a device write failed: the tree in memory and the device may no longer agree.
     poisoned: Cell<bool>,
@@ -224,10 +224,6 @@ impl<D: Device + Clone> Tree<D> {
     pub async fn apply_if(&self, ops: Ops<'_>, mut gate: impl FnMut() -> bool) -> Result<bool> {
         self.usable()?;
         loop {
-            if self.flushing.get() {
-                self.changed.wait().await;
-                continue;
-            }
             if !gate() {
                 return Ok(false);
             }
@@ -257,23 +253,31 @@ impl<D: Device + Clone> Tree<D> {
     /// Make the tree as it is now the durable one. `meta`: bytes of the caller that [`Tree::meta`] returns after the
     /// next open.
     ///
-    /// The checkpoint holds the tree of the moment it starts: changes wait until it is done, reads go on. A crash at
-    /// any point leaves either the previous checkpoint or this one.
+    /// The checkpoint holds the tree of the moment it starts. Reads and changes go on while it is written: a change
+    /// that meets a page the checkpoint has not written yet sets a copy aside for it first. A crash at any point
+    /// leaves either the previous checkpoint or this one.
     pub async fn checkpoint(&self, meta: &[u8]) -> Result<()> {
-        self.checkpoint_begin().await?;
+        if meta.len() > meta::MAX_META {
+            return Err(Error::BadConfig("checkpoint meta is too long"));
+        }
+        self.checkpoint_begin(|| ()).await?;
         self.checkpoint_end(meta).await
     }
 
-    /// The first half of a checkpoint: write the changed pages and the bitmap, and make them durable. Changes wait
-    /// from here until [`Tree::checkpoint_end`].
+    /// The first half of a checkpoint: write the pages and the bitmap, and make them durable.
+    ///
+    /// `at_freeze` runs in the step that starts the checkpoint: the tree it writes is the tree of that step. A caller
+    /// with a log notes there which record is the last one in that tree.
     ///
     /// Every page goes to an address the previous checkpoint does not use, so that checkpoint stays whole.
-    pub async fn checkpoint_begin(&self) -> Result<()> {
+    pub async fn checkpoint_begin(&self, at_freeze: impl FnOnce()) -> Result<()> {
         self.usable()?;
         while self.flushing.replace(true) {
             self.changed.wait().await;
         }
-        let r = self.write_pages().await;
+        let pages = self.core.borrow_mut().freeze();
+        at_freeze();
+        let r = self.write_pages(pages).await;
         if r.is_err() {
             self.poisoned.set(true);
             self.flushing.set(false);
@@ -289,10 +293,10 @@ impl<D: Device + Clone> Tree<D> {
         let r = if meta.len() > meta::MAX_META {
             Err(Error::BadConfig("checkpoint meta is too long"))
         } else {
-            let r = self.write_slot(meta).await;
-            self.poisoned.set(r.is_err());
-            r
+            self.write_slot(meta).await
         };
+        // a checkpoint that began and did not end leaves the tree unusable
+        self.poisoned.set(r.is_err());
         self.flushing.set(false);
         self.changed.notify();
         r
@@ -312,20 +316,16 @@ impl<D: Device + Clone> Tree<D> {
         (r.map_err(Error::Io), buf)
     }
 
-    async fn write_pages(&self) -> Result<()> {
-        if self.core.borrow().is_clean() {
-            return Ok(());
-        }
+    async fn write_pages(&self, pages: usize) -> Result<()> {
         // children before parents, the root last
-        let order = self.core.borrow().dirty_order();
-        for d in order {
-            let (addr, buf) = self.core.borrow_mut().begin_write(d);
+        for i in 0..pages {
+            let (addr, buf, live) = self.core.borrow_mut().ckpt_take(i);
             let (r, buf) = self.write(addr, buf).await;
-            self.core.borrow_mut().end_write(d, buf, r.is_ok());
+            self.core.borrow_mut().ckpt_wrote(addr, buf, live, r.is_ok());
             self.changed.notify();
             r?;
         }
-        let bitmap = self.core.borrow_mut().bitmap_pages();
+        let bitmap = self.core.borrow_mut().ckpt_bitmap_pages();
         for (addr, buf) in bitmap {
             self.write(addr, buf).await.0?;
         }
@@ -333,10 +333,10 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     async fn write_slot(&self, meta: &[u8]) -> Result<()> {
-        let (addr, buf) = self.core.borrow_mut().slot_page(meta);
+        let (addr, buf) = self.core.borrow_mut().ckpt_slot_page(meta);
         self.write(addr, buf).await.0?;
         self.dev.sync().await.map_err(Error::Io)?;
-        self.core.borrow_mut().checkpoint_done(meta);
+        self.core.borrow_mut().ckpt_done(meta);
         Ok(())
     }
 
@@ -917,7 +917,7 @@ pub(crate) mod tests {
     // ---------------------------------------------------------------- many calls in flight
 
     use bt_io::sim::Executor;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     #[test]
     fn readers_in_flight_read_each_page_from_the_device_once() {
@@ -1177,5 +1177,109 @@ pub(crate) mod tests {
         assert!(matches!(block_on(Tree::open(empty, CFG)), Err(Error::Corrupt(_))));
         let t = tree();
         assert!(matches!(block_on(Tree::open(t.dev(), CFG8)), Err(Error::Corrupt(_))));
+    }
+
+    // ---------------------------------------------------------------- checkpoints beside changes
+
+    use bt_io::sim::yield_now;
+
+    #[test]
+    fn a_change_made_during_a_checkpoint_is_applied_at_once_and_is_not_part_of_it() {
+        for seed in 0..8 {
+            let (t, model) = filled(2000, &mut Rng::new(60));
+            let dev = t.dev();
+            let tree = &t.0;
+            let (k, old) = model.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
+            let frozen = Cell::new(false);
+            let done = Cell::new(false);
+            let mut ex = Executor::new(seed);
+            ex.spawn(async {
+                tree.checkpoint_begin(|| frozen.set(true)).await.unwrap();
+                tree.checkpoint_end(b"frozen").await.unwrap();
+                done.set(true);
+            });
+            ex.spawn(async {
+                while !frozen.get() {
+                    yield_now().await;
+                }
+                tree.put(&k, b"changed during the checkpoint").await.unwrap();
+                tree.put(b"new key", b"1").await.unwrap();
+                tree.del(&key(1, 8)).await.unwrap();
+                let now = tree.get(&k).await.unwrap();
+                assert_eq!(now.as_deref(), Some(&b"changed during the checkpoint"[..]));
+            });
+            ex.run();
+            drop(ex);
+            assert!(done.get());
+            let mut then = open(Rc::new(dev.restart()));
+            assert_eq!(then.0.meta(), b"frozen");
+            assert_eq!(then.get(&k), Some(old));
+            assert_same(&mut then, &model);
+            // the next checkpoint has the changes
+            block_on(tree.checkpoint(&[])).unwrap();
+            let mut next = open(dev);
+            assert_eq!(next.get(b"new key").as_deref(), Some(&b"1"[..]));
+            assert_eq!(next.get(&k).as_deref(), Some(&b"changed during the checkpoint"[..]));
+            assert!(next.check().is_ok());
+        }
+    }
+
+    #[test]
+    fn heavy_changes_during_checkpoints_keep_every_checkpoint_whole_and_leak_no_page() {
+        for seed in 0..6 {
+            let dev = Rc::new(SimDevice::new(4096, 3000, seed));
+            let t = on(dev.clone());
+            let tree = &t.0;
+            let model = RefCell::new(Model::new());
+            // a copy of the device after each checkpoint, with the model at its freeze
+            let snapshots = RefCell::new(Vec::new());
+            let stop = Cell::new(false);
+            let mut ex = Executor::new(seed);
+            ex.spawn(async {
+                for round in 0..40u8 {
+                    let at_freeze = RefCell::new(None);
+                    tree.checkpoint_begin(|| *at_freeze.borrow_mut() = Some(model.borrow().clone()))
+                        .await
+                        .unwrap();
+                    tree.checkpoint_end(&[round]).await.unwrap();
+                    snapshots
+                        .borrow_mut()
+                        .push((Rc::new(dev.restart()), at_freeze.into_inner().unwrap()));
+                }
+                stop.set(true);
+            });
+            for w in 0..3 {
+                let (model, stop) = (&model, &stop);
+                ex.spawn(async move {
+                    let mut rng = Rng::new(70 + 10 * seed + w);
+                    while !stop.get() {
+                        let k = key(rng.below(400), 8);
+                        if rng.below(3) == 0 {
+                            tree.del(&k).await.unwrap();
+                            // no await since the change was applied: the model is in step with the tree
+                            model.borrow_mut().remove(&k);
+                        } else {
+                            let v = rng.bytes_below(900);
+                            tree.put(&k, &v).await.unwrap();
+                            model.borrow_mut().insert(k, v);
+                        }
+                        yield_now().await;
+                    }
+                });
+            }
+            ex.run();
+            drop(ex);
+            let snapshots = snapshots.into_inner();
+            assert_eq!(snapshots.len(), 40);
+            for (i, (snapshot, at_freeze)) in snapshots.into_iter().enumerate().skip(25) {
+                let mut then = open(snapshot);
+                assert_eq!(then.0.meta(), [i as u8]);
+                assert_same(&mut then, &at_freeze);
+            }
+            let mut t = t;
+            assert_same(&mut t, &model.borrow());
+            // nothing leaked: most of the 3000 pages are still free
+            assert!(t.0.free_pages() > 1500, "free pages: {}", t.0.free_pages());
+        }
     }
 }

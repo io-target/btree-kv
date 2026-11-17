@@ -127,6 +127,11 @@ impl Rng {
     }
 }
 
+/// Give the other tasks a turn.
+pub async fn yield_now() {
+    YieldNow(false).await
+}
+
 /// Counters of a [`SimDevice`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SimStats {

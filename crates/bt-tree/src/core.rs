@@ -56,6 +56,8 @@ struct Frame<B> {
     buf: Option<B>,
     addr: u64,
     dirty: bool,
+    /// The generation in which the page became dirty.
+    generation: u64,
 }
 
 /// Where a page is right now.
@@ -76,11 +78,29 @@ struct Hop {
     index: usize,
 }
 
-/// A dirty page to write, and where its parent names it (`None`: it is the root).
+/// A page of a checkpoint, by its address at the freeze, and where its parent names it (`None`: it is the root).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Dirty {
-    frame: u32,
-    parent: Option<(u32, usize)>,
+struct Frozen {
+    addr: u64,
+    parent: Option<(u64, usize)>,
+}
+
+/// A checkpoint that is being written. It owns the tree as it was at the freeze.
+struct Ckpt<B> {
+    /// Pages that became dirty in this generation or before belong to the checkpoint.
+    generation: u64,
+    /// Its pages, every child before its parent, the root last.
+    order: Vec<Frozen>,
+    /// Copies of pages that changed or were dropped after the freeze, before the checkpoint wrote them.
+    images: HashMap<u64, B>,
+    /// The pages in use at the freeze.
+    bitmap: Bitmap,
+    /// Pages its tree had given up before the freeze: free once it is durable.
+    retired: Vec<u64>,
+    root: ChildRef,
+    height: u8,
+    /// Nothing changed since the checkpoint before: only the root slot is written.
+    clean: bool,
 }
 
 /// An entry of a leaf in memory.
@@ -114,8 +134,12 @@ pub(crate) struct Core<D: Device> {
     seq: u64,
     /// The caller's bytes of the latest checkpoint.
     meta: Vec<u8>,
-    /// The first bitmap page of the checkpoint being written.
+    /// The first bitmap page of the latest bitmap written.
     bitmap_head: ChildRef,
+    /// Counts checkpoints started. A page remembers the generation in which it became dirty.
+    generation: u64,
+    /// The checkpoint that is being written.
+    ckpt: Option<Ckpt<D::Buf>>,
     /// The interior pages of the latest [`Core::locate`], root first.
     path: Vec<Hop>,
     /// Keys whose delete left an empty leaf; [`Core::finish`] removes those leaves.
@@ -152,6 +176,8 @@ impl<D: Device> Core<D> {
             seq: 0,
             meta: Vec::new(),
             bitmap_head: ChildRef::default(),
+            generation: 1,
+            ckpt: None,
             path: Vec::new(),
             emptied: Vec::new(),
         })
@@ -288,15 +314,23 @@ impl<D: Device> Core<D> {
             buf: Some(buf),
             addr,
             dirty: true,
+            generation: self.generation,
         })
     }
 
+    /// Remove the page in frame `f` from the tree.
     fn drop_page(&mut self, f: u32) {
+        let frozen = self.is_frozen(f);
         let frame = self.frames[f as usize].take().expect("a live frame");
         self.map.remove(&frame.addr);
         self.free_frames.push(f);
-        if frame.dirty {
-            // it got this address after the latest checkpoint and was never written there
+        if frozen {
+            // the running checkpoint still writes it: it keeps the image, and the next checkpoint frees the page
+            let ck = self.ckpt.as_mut().expect("a checkpoint is running");
+            ck.images.insert(frame.addr, frame.buf.expect("the page is in memory"));
+            self.retired.push(frame.addr);
+        } else if frame.dirty {
+            // it got this address after the latest freeze and was never written there
             self.alloc.clear(frame.addr);
         } else {
             self.retired.push(frame.addr);
@@ -350,6 +384,7 @@ impl<D: Device> Core<D> {
             buf: Some(buf),
             addr,
             dirty: false,
+            generation: 0,
         });
         Ok(())
     }
@@ -389,27 +424,51 @@ impl<D: Device> Core<D> {
         Ok(f)
     }
 
-    /// Make every page on the path, and `leaf`, dirty, root first. A page that was clean moves to a new address, and
-    /// its parent (dirty by then) is changed to name it.
+    /// Make every page on the path, and `leaf`, changeable, root first. See [`Core::touch`].
     fn touch_path(&mut self, leaf: u32) {
         let mut parent: Option<(u32, usize)> = None;
         for i in 0..=self.path.len() {
             let f = self.path.get(i).map_or(leaf, |hop| hop.frame);
-            if !self.frame(f).dirty {
-                let new = self.alloc_addr();
-                let frame = self.frame_mut(f);
-                let old = std::mem::replace(&mut frame.addr, new);
-                frame.dirty = true;
-                self.map.remove(&old);
-                self.map.insert(new, f);
-                self.retired.push(old);
-                let named = self.child_ref(f);
-                match parent {
-                    None => self.root = named,
-                    Some((pf, index)) => page::set_child(self.buf_mut(pf), index, named),
-                }
-            }
+            self.touch(f, parent);
             parent = self.path.get(i).map(|hop| (hop.frame, hop.index));
+        }
+    }
+
+    /// Make the page in frame `f` changeable. `parent`: where it is named (`None`: by the root), already changeable.
+    ///
+    /// * A page that is dirty since the latest freeze is changeable as it is.
+    /// * A clean page is on the device at its address. It moves to a new address, so the image on the device stays
+    ///   valid.
+    /// * A dirty page of the running checkpoint will be written at its address as it was at the freeze. A copy is set
+    ///   aside for the checkpoint, and the page moves to a new address too. This is the copy-before-write.
+    ///
+    /// The old address stays in use until the next checkpoint is durable.
+    fn touch(&mut self, f: u32, parent: Option<(u32, usize)>) {
+        let frozen = self.is_frozen(f);
+        if self.frame(f).dirty && !frozen {
+            return;
+        }
+        let old = self.frame(f).addr;
+        if frozen {
+            let mut copy = self.dev.alloc(self.psz);
+            copy.as_mut().copy_from_slice(self.buf(f));
+            self.ckpt
+                .as_mut()
+                .expect("a checkpoint is running")
+                .images
+                .insert(old, copy);
+        }
+        let new = self.alloc_addr();
+        let generation = self.generation;
+        let frame = self.frame_mut(f);
+        (frame.addr, frame.dirty, frame.generation) = (new, true, generation);
+        self.map.remove(&old);
+        self.map.insert(new, f);
+        self.retired.push(old);
+        let named = self.child_ref(f);
+        match parent {
+            None => self.root = named,
+            Some((pf, index)) => page::set_child(self.buf_mut(pf), index, named),
         }
     }
 
@@ -606,54 +665,6 @@ impl<D: Device> Core<D> {
         }
     }
 
-    // ------------------------------------------------------------ writing pages
-
-    /// The dirty pages in the order to write them: every child before its parent, the root last.
-    pub fn dirty_order(&self) -> Vec<Dirty> {
-        let mut order = Vec::new();
-        if let Some(&root) = self.map.get(&self.root.addr)
-            && self.frame(root).dirty
-        {
-            self.dirty_below(root, None, &mut order);
-        }
-        order
-    }
-
-    fn dirty_below(&self, frame: u32, parent: Option<(u32, usize)>, order: &mut Vec<Dirty>) {
-        let p = self.buf(frame);
-        if !page::is_leaf(p) {
-            for i in 0..page::nslots(p) {
-                // the way from the root to a dirty page is dirty, so a clean or absent child has nothing dirty below
-                if let Some(&child) = self.map.get(&page::child(p, i).addr)
-                    && self.frame(child).dirty
-                {
-                    self.dirty_below(child, Some((frame, i)), order);
-                }
-            }
-        }
-        order.push(Dirty { frame, parent });
-    }
-
-    /// Seal the page of `d`, put its checksum where its parent names it, and hand out its buffer for the write.
-    /// Returns the address to write it at.
-    pub fn begin_write(&mut self, d: Dirty) -> (u64, D::Buf) {
-        let addr = self.frame(d.frame).addr;
-        let crc = page::seal(self.buf_mut(d.frame), addr, 0);
-        let named = ChildRef { addr, crc };
-        match d.parent {
-            None => self.root = named,
-            Some((pf, index)) => page::set_child(self.buf_mut(pf), index, named),
-        }
-        (addr, self.frame_mut(d.frame).buf.take().expect("the page is in memory"))
-    }
-
-    /// Take the buffer back after the write; `written`: the page is clean now.
-    pub fn end_write(&mut self, d: Dirty, buf: D::Buf, written: bool) {
-        let frame = self.frame_mut(d.frame);
-        frame.buf = Some(buf);
-        frame.dirty = !written;
-    }
-
     // ------------------------------------------------------------ checkpoint
 
     /// Pages kept back so that a checkpoint can always write its bitmap.
@@ -661,46 +672,176 @@ impl<D: Device> Core<D> {
         2 * self.alloc.to_bytes().len().div_ceil(meta::bits_per_page(self.psz)) as u64
     }
 
-    /// True if nothing changed since the latest checkpoint.
-    pub fn is_clean(&self) -> bool {
-        self.retired.is_empty() && self.dirty_order().is_empty() && self.seq > 0
+    /// Start a checkpoint: from this step on it owns the tree as it is now. Returns how many pages it will write.
+    ///
+    /// Nothing is copied here. A change that comes later and meets a page of the checkpoint that is not written yet
+    /// sets a copy aside first ([`Core::touch`]).
+    pub fn freeze(&mut self) -> usize {
+        assert!(self.ckpt.is_none(), "one checkpoint at a time");
+        // the dirty pages, every child before its parent, the root last
+        let mut order = Vec::new();
+        if let Some(&root) = self.map.get(&self.root.addr)
+            && self.frame(root).dirty
+        {
+            self.dirty_below(root, None, &mut order);
+        }
+        let mut retired = std::mem::take(&mut self.retired);
+        let clean = order.is_empty() && retired.is_empty() && self.seq > 0;
+        if !clean {
+            // a new bitmap will be written: the pages of the old one are free once this checkpoint is durable
+            retired.extend(std::mem::take(&mut self.chain));
+        }
+        let ckpt = Ckpt {
+            generation: self.generation,
+            order,
+            images: HashMap::new(),
+            bitmap: self.alloc.clone(),
+            retired,
+            root: self.root,
+            height: self.height,
+            clean,
+        };
+        self.generation += 1;
+        let pages = ckpt.order.len();
+        self.ckpt = Some(ckpt);
+        pages
     }
 
-    /// After the dirty pages are written: the bitmap pages of this checkpoint, ready to write.
+    fn dirty_below(&self, frame: u32, parent: Option<(u64, usize)>, order: &mut Vec<Frozen>) {
+        let (p, addr) = (self.buf(frame), self.frame(frame).addr);
+        if !page::is_leaf(p) {
+            for i in 0..page::nslots(p) {
+                // the way from the root to a dirty page is dirty, so a clean or absent child has nothing dirty below
+                if let Some(&child) = self.map.get(&page::child(p, i).addr)
+                    && self.frame(child).dirty
+                {
+                    self.dirty_below(child, Some((addr, i)), order);
+                }
+            }
+        }
+        order.push(Frozen { addr, parent });
+    }
+
+    /// True if the page in frame `f` belongs to the running checkpoint and is not written yet.
+    fn is_frozen(&self, f: u32) -> bool {
+        let frame = self.frame(f);
+        frame.dirty && self.ckpt.as_ref().is_some_and(|ck| frame.generation <= ck.generation)
+    }
+
+    /// Take the `i`-th page of the checkpoint for writing: seal it and put its checksum where its parent, as the
+    /// checkpoint sees it, names it. Returns its address, its image, and whether the image is the page in memory.
+    pub fn ckpt_take(&mut self, i: usize) -> (u64, D::Buf, bool) {
+        let mut ck = self.ckpt.take().expect("a checkpoint is running");
+        let Frozen { addr, parent } = ck.order[i];
+        // the copy that was set aside, or the page in memory if nothing changed it since the freeze
+        let (mut buf, live) = match ck.images.remove(&addr) {
+            Some(buf) => (buf, false),
+            None => {
+                let f = self.map[&addr];
+                (self.frame_mut(f).buf.take().expect("the page is in memory"), true)
+            }
+        };
+        let named = ChildRef {
+            addr,
+            crc: page::seal(buf.as_mut(), addr, 0),
+        };
+        match parent {
+            None => ck.root = named,
+            Some((pa, index)) => match ck.images.get_mut(&pa) {
+                Some(image) => page::set_child(image.as_mut(), index, named),
+                None => page::set_child(self.buf_mut(self.map[&pa]), index, named),
+            },
+        }
+        if live {
+            // the tree in memory still uses this page: its parent there must name the written version too
+            let p = buf.as_ref();
+            let key = if page::nslots(p) > 0 {
+                page::key(p, 0).to_vec()
+            } else {
+                Vec::new()
+            };
+            self.name_in_parent(&key, page::level(p), named);
+        }
+        self.ckpt = Some(ck);
+        (addr, buf, live)
+    }
+
+    /// Put `named` where the tree in memory names the page with that address, found on the way to `key`.
+    fn name_in_parent(&mut self, key: &[u8], level: u8, named: ChildRef) {
+        if self.root.addr == named.addr {
+            self.root = named;
+            return;
+        }
+        let Ok(mut f) = self.resident(self.root, self.height - 1) else {
+            return;
+        };
+        for lv in (level + 1..self.height).rev() {
+            let p = self.buf(f);
+            let i = page::route(p, key);
+            let child = page::child(p, i);
+            if lv == level + 1 {
+                if child.addr == named.addr {
+                    page::set_child(self.buf_mut(f), i, named);
+                }
+                return;
+            }
+            match self.resident(child, lv - 1) {
+                Ok(next) => f = next,
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// After the write of a page from [`Core::ckpt_take`]: give the buffer back; `written`: the page is clean now.
+    pub fn ckpt_wrote(&mut self, addr: u64, buf: D::Buf, live: bool, written: bool) {
+        if live {
+            let f = self.map[&addr];
+            let frame = self.frame_mut(f);
+            frame.buf = Some(buf);
+            frame.dirty = !written;
+        }
+    }
+
+    /// After the pages are written: the bitmap pages of this checkpoint, ready to write.
     ///
-    /// The bitmap shows the device as it will be once this checkpoint is durable: the pages the tree gave up since the
-    /// latest checkpoint are free in it, and so are the bitmap pages of that checkpoint.
-    pub fn bitmap_pages(&mut self) -> Vec<(u64, D::Buf)> {
-        let old_chain = std::mem::take(&mut self.chain);
-        self.retired.extend(old_chain);
-        let per_page = meta::bits_per_page(self.psz);
-        let count = self.alloc.to_bytes().len().div_ceil(per_page);
-        self.chain = (0..count).map(|_| self.alloc_addr()).collect();
-        let mut image = self.alloc.clone();
-        for &addr in &self.retired {
-            image.clear(addr);
+    /// The bitmap shows the device as it will be once this checkpoint is durable: the pages in use when it started,
+    /// without those its tree had already given up, and with its own bitmap pages.
+    pub fn ckpt_bitmap_pages(&mut self) -> Vec<(u64, D::Buf)> {
+        let mut ck = self.ckpt.take().expect("a checkpoint is running");
+        let mut out = Vec::new();
+        if !ck.clean {
+            let per_page = meta::bits_per_page(self.psz);
+            let count = ck.bitmap.to_bytes().len().div_ceil(per_page);
+            self.chain = (0..count).map(|_| self.alloc_addr()).collect();
+            for &addr in &ck.retired {
+                ck.bitmap.clear(addr);
+            }
+            for &addr in &self.chain {
+                ck.bitmap.set(addr);
+            }
+            let bits = ck.bitmap.to_bytes();
+            // last page first: each page names the next one and its checksum
+            let mut next = ChildRef::default();
+            for (i, part) in bits.chunks(per_page).enumerate().rev() {
+                let addr = self.chain[i];
+                let mut buf = self.dev.alloc(self.psz);
+                let crc = meta::encode_bits(buf.as_mut(), addr, next, part);
+                next = ChildRef { addr, crc };
+                out.push((addr, buf));
+            }
+            self.bitmap_head = next;
         }
-        let bits = image.to_bytes();
-        // last page first: each page names the next one and its checksum
-        let mut out = Vec::with_capacity(count);
-        let mut next = ChildRef::default();
-        for (i, part) in bits.chunks(per_page).enumerate().rev() {
-            let addr = self.chain[i];
-            let mut buf = self.dev.alloc(self.psz);
-            let crc = meta::encode_bits(buf.as_mut(), addr, next, part);
-            next = ChildRef { addr, crc };
-            out.push((addr, buf));
-        }
-        self.bitmap_head = next;
+        self.ckpt = Some(ck);
         out
     }
 
     /// After the bitmap pages are durable: the root slot of this checkpoint, and the page to write it to.
-    pub fn slot_page(&mut self, meta: &[u8]) -> (u64, D::Buf) {
+    pub fn ckpt_slot_page(&mut self, meta: &[u8]) -> (u64, D::Buf) {
+        let ck = self.ckpt.as_ref().expect("a checkpoint is running");
         let slot = Slot {
             seq: self.seq + 1,
-            root: self.root,
-            height: self.height,
+            root: ck.root,
+            height: ck.height,
             pages: self.pages,
             bitmap: self.bitmap_head,
             bitmap_pages: self.chain.len() as u32,
@@ -712,10 +853,11 @@ impl<D: Device> Core<D> {
     }
 
     /// After the root slot is durable: the checkpoint is the current one, and what it replaced is free.
-    pub fn checkpoint_done(&mut self, meta: &[u8]) {
+    pub fn ckpt_done(&mut self, meta: &[u8]) {
+        let ck = self.ckpt.take().expect("a checkpoint is running");
         self.seq += 1;
         self.meta = meta.to_vec();
-        for addr in std::mem::take(&mut self.retired) {
+        for addr in ck.retired {
             self.alloc.clear(addr);
         }
     }
@@ -737,11 +879,9 @@ impl<D: Device> Core<D> {
         }
         // every page in use is accounted for: a root slot, a tree page, a bitmap page, or one waiting to be freed
         let mut used = Bitmap::new(self.pages);
-        let all = [0, 1]
-            .into_iter()
-            .chain(seen)
-            .chain(self.chain.iter().copied())
-            .chain(self.retired.iter().copied());
+        let waiting = self.ckpt.iter().flat_map(|ck| ck.retired.iter().copied());
+        let known = [0, 1].into_iter().chain(seen).chain(self.chain.iter().copied());
+        let all = known.chain(self.retired.iter().copied()).chain(waiting);
         for addr in all {
             if used.is_set(addr) {
                 return Err(Error::Corrupt(format!("page {addr} is used twice")).into());

@@ -294,12 +294,14 @@ impl<D: Device + Clone> Store<D> {
 
     /// Make the tree durable up to the latest batch, and let the log forget everything up to it.
     ///
-    /// While a checkpoint runs, commits wait; reads go on.
+    /// Reads and commits go on while a checkpoint runs.
     pub async fn checkpoint(&self) -> Result<()> {
         self.usable()?;
-        self.or_poison(self.tree.checkpoint_begin().await.map_err(Error::from))?;
-        // commits wait since the checkpoint began: this is the last batch in the tree it wrote
-        let lsn = self.wal.last_lsn();
+        // the last batch in the tree the checkpoint writes: noted in the step that freezes the tree
+        let frozen = Cell::new(0);
+        let begin = self.tree.checkpoint_begin(|| frozen.set(self.wal.last_lsn())).await;
+        self.or_poison(begin.map_err(Error::from))?;
+        let lsn = frozen.get();
         // the log first: the checkpoint must never be ahead of the log
         if let Err(e) = self.wal.durable(lsn).await {
             self.tree.checkpoint_abort();

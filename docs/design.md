@@ -572,3 +572,74 @@ replayed.
   the batches in LSN order.
 - A full log refuses a commit and changes nothing; after a checkpoint the
   commit fits.
+
+## 11. Checkpoints beside changes
+
+A checkpoint no longer makes changes wait. It owns the tree as it was at
+one step, the **freeze**, and writes that tree while commits go on.
+
+### 11.1 Copy-before-write
+
+Every page remembers the *generation* in which it became dirty. A freeze
+notes the current generation and starts the next one. Nothing is copied at
+the freeze.
+
+```
+ touch(page), before a change:
+
+   dirty since the latest freeze?          -> change it as it is
+   clean (on the device at address A)?     -> move it to a new address;
+                                              A stays valid on the device
+   dirty, of the running checkpoint,       -> set a copy aside for the checkpoint (it is
+   and not written yet?                       written at A); move the page to a new address
+```
+
+| Page at the freeze | Changed afterwards? | The checkpoint writes | The tree in memory has |
+|---|---|---|---|
+| Dirty | No | The page in memory, at its address; it is clean afterwards | The same page |
+| Dirty | Yes, before the checkpoint wrote it | The copy, at the old address | The page at a new address, dirty in the new generation |
+| Dirty | Dropped | The image the drop handed over | Nothing |
+| Clean | Yes | Nothing (it is on the device) | The page at a new address |
+
+The checkpoint knows its pages by their address at the freeze, each with
+the place where its parent names it. It writes a child before its parent
+and puts the child's checksum into the parent *as the checkpoint sees
+it*: the copy if there is one, otherwise the page in memory. When the
+written page is still part of the tree in memory, its parent there gets
+the checksum too.
+
+### 11.2 Space
+
+| Pages | Free when |
+|---|---|
+| Given up before the freeze | This checkpoint is durable |
+| Given up after the freeze (they belong to this checkpoint's tree) | The next checkpoint is durable |
+| Got an address after the freeze and dropped before being written | At once |
+
+The bitmap a checkpoint writes is a copy of the bitmap at its freeze,
+without the first row and with its own bitmap pages. So after a crash the
+bitmap on the device is exactly the pages of that checkpoint's tree.
+
+### 11.3 What still waits
+
+- A change to a page whose buffer is out for the checkpoint's write waits
+  for that one write.
+- A second checkpoint waits for the first.
+
+### 11.4 The store
+
+`Store::checkpoint` notes the latest LSN in the freeze step itself. That
+LSN is exactly the last batch in the tree the checkpoint writes, whatever
+commits follow while it is written.
+
+### 11.5 Tests
+
+- A change made right after a freeze is readable at once, is not in that
+  checkpoint (a copy of the device taken after it opens to the old
+  model), and is in the next one.
+- Three tasks change the tree while another makes 40 checkpoints, for
+  several seeds: a copy of the device after each checkpoint opens to the
+  model at its freeze; no page leaks.
+- In the store: four tasks commit, another makes checkpoints, and the
+  device dies at one write (dozens of crash points): after a restart each
+  task's keys are a run from 0 that holds every acknowledged commit.
