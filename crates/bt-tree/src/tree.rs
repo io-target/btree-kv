@@ -1,13 +1,16 @@
 //! The tree a caller uses: every call is `async` and loads the pages it needs.
 //!
+//! A checkpoint makes the tree durable: see [`Tree::checkpoint`].
+//!
 //! Each call is a loop around a step of the core: run the step; if it wants a page, read that page from the device,
 //! hand it to the core, and run the step again. A step that wants a page has changed nothing, so running it again is
 //! safe.
 
+use crate::alloc::Bitmap;
 use crate::batch::Batch;
 use crate::core::{Core, Cursor, PageState, Stop, Want};
 use crate::event::Event;
-use crate::page::ChildRef;
+use crate::meta::{self, Slot};
 use crate::{Error, Result};
 use bt_io::Device;
 use std::cell::{Cell, RefCell};
@@ -27,17 +30,6 @@ impl Default for Config {
     }
 }
 
-/// Where a flushed tree starts: what [`Tree::open`] needs to find it again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Root {
-    /// The root page.
-    pub page: ChildRef,
-    /// Levels of the tree: 1 when the root is a leaf.
-    pub height: u8,
-    /// The first page address that was never used.
-    pub end: u64,
-}
-
 /// A B+tree on a device.
 ///
 /// Every call takes `&self`, and many calls may be in flight: while one waits for the device, others run. The rule
@@ -48,8 +40,10 @@ pub struct Tree<D: Device> {
     core: RefCell<Core<D>>,
     /// Addresses being read from the device, so that no page is read twice at the same time.
     loading: RefCell<HashSet<u64>>,
-    /// True while a flush writes pages. Changes wait, so that the flushed tree is the tree of one moment.
+    /// True while a checkpoint is written. Changes wait, so that it holds the tree of one moment.
     flushing: Cell<bool>,
+    /// True after a device write failed: the tree in memory and the device may no longer agree.
+    poisoned: Cell<bool>,
     /// Notified when a page arrived, a write ended or a flush ended.
     changed: Event,
 }
@@ -67,18 +61,58 @@ impl<D: Device + Clone> Tree<D> {
             core: RefCell::new(core),
             loading: RefCell::default(),
             flushing: Cell::new(false),
+            poisoned: Cell::new(false),
             changed: Event::default(),
         }
     }
 
-    /// A new, empty tree on `dev`. Nothing is written before [`Tree::flush`].
-    pub fn create(dev: D, cfg: Config) -> Result<Self> {
-        Ok(Tree::with(dev.clone(), Core::create(dev, cfg)?))
+    /// Format `dev` and return the new, empty tree. The first checkpoint is written here.
+    pub async fn create(dev: D, cfg: Config) -> Result<Self> {
+        let t = Tree::with(dev.clone(), Core::format(dev, cfg)?);
+        t.checkpoint(&[]).await?;
+        Ok(t)
     }
 
-    /// The tree that [`Tree::flush`] left on `dev`.
-    pub fn open(dev: D, cfg: Config, root: Root) -> Result<Self> {
-        Ok(Tree::with(dev.clone(), Core::open(dev, cfg, root)?))
+    /// The tree of the latest checkpoint on `dev`.
+    pub async fn open(dev: D, cfg: Config) -> Result<Self> {
+        let bpp = Core::blocks_per_page(&dev, cfg)?;
+        let read = async |addr: u64| {
+            let (r, buf) = dev.read_at(addr * bpp, dev.alloc(cfg.page_size)).await;
+            r.map(|()| buf).map_err(Error::Io)
+        };
+        // the valid root slot with the greater number is the latest checkpoint
+        let mut slot: Option<Slot> = None;
+        for addr in 0..2 {
+            let found = Slot::decode(read(addr).await?.as_ref());
+            if let Some(found) = found
+                && slot.as_ref().is_none_or(|s| found.seq > s.seq)
+            {
+                slot = Some(found);
+            }
+        }
+        let slot = slot.ok_or_else(|| Error::Corrupt("no valid root slot".into()))?;
+        let bad = || Error::Corrupt("the bitmap of the checkpoint is damaged".into());
+        let (mut bits, mut chain, mut next) = (Vec::new(), Vec::new(), slot.bitmap);
+        for _ in 0..slot.bitmap_pages {
+            if next.addr < 2 || next.addr >= slot.pages {
+                return Err(bad());
+            }
+            let buf = read(next.addr).await?;
+            let (part, after) = meta::decode_bits(buf.as_ref(), next).ok_or_else(bad)?;
+            bits.extend_from_slice(part);
+            chain.push(next.addr);
+            next = after;
+        }
+        let alloc = Bitmap::from_bytes(&bits, slot.pages).ok_or_else(bad)?;
+        Ok(Tree::with(dev.clone(), Core::load(dev, cfg, slot, alloc, chain)?))
+    }
+
+    fn usable(&self) -> Result<()> {
+        if self.poisoned.get() {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
     }
 
     /// Wait until the page a step wants may be usable: read it, or wait for the task that reads or writes it.
@@ -116,6 +150,7 @@ impl<D: Device + Clone> Tree<D> {
     ///
     /// `f` runs while the tree is borrowed: it must not call the tree.
     pub async fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>> {
+        self.usable()?;
         loop {
             let want = {
                 let core = self.core.borrow();
@@ -137,6 +172,7 @@ impl<D: Device + Clone> Tree<D> {
     ///
     /// `f` runs while the tree is borrowed: it must not call the tree.
     pub async fn get_le_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8], &[u8]) -> R) -> Result<Option<R>> {
+        self.usable()?;
         loop {
             let want = {
                 let core = self.core.borrow();
@@ -160,6 +196,7 @@ impl<D: Device + Clone> Tree<D> {
     /// There are no snapshots: other calls run between the leaves of a scan, and the scan sees the tree as it is when
     /// it reaches each leaf. `f` runs while the tree is borrowed: it must not call the tree.
     pub async fn scan(&self, cur: &mut Cursor, mut f: impl FnMut(&[u8], &[u8]) -> ControlFlow<()>) -> Result<()> {
+        self.usable()?;
         while !cur.is_done() {
             let step = self.core.borrow().scan_leaf(cur, &mut f);
             match step {
@@ -175,6 +212,7 @@ impl<D: Device + Clone> Tree<D> {
     ///
     /// Other calls see either none or all of the batch: it is applied in one step that does not wait.
     pub async fn apply(&self, batch: &Batch) -> Result<()> {
+        self.usable()?;
         loop {
             if self.flushing.get() {
                 self.changed.wait().await;
@@ -203,40 +241,97 @@ impl<D: Device + Clone> Tree<D> {
         self.apply(&b).await
     }
 
-    /// Write every changed page to the device and return where the tree now starts.
+    /// Make the tree as it is now the durable one. `meta`: bytes of the caller that [`Tree::meta`] returns after the
+    /// next open.
     ///
-    /// The flushed tree is the tree at the moment the flush starts: changes wait until it is done, reads go on. Each
-    /// page goes to an address that held no page of the previous flush, a child before its parent, the root last. So
-    /// until the caller stores the returned root, the tree of the previous flush is still whole.
-    pub async fn flush(&self) -> Result<Root> {
+    /// The checkpoint holds the tree of the moment it starts: changes wait until it is done, reads go on. A crash at
+    /// any point leaves either the previous checkpoint or this one.
+    pub async fn checkpoint(&self, meta: &[u8]) -> Result<()> {
+        self.checkpoint_begin().await?;
+        self.checkpoint_end(meta).await
+    }
+
+    /// The first half of a checkpoint: write the changed pages and the bitmap, and make them durable. Changes wait
+    /// from here until [`Tree::checkpoint_end`].
+    ///
+    /// Every page goes to an address the previous checkpoint does not use, so that checkpoint stays whole.
+    pub async fn checkpoint_begin(&self) -> Result<()> {
+        self.usable()?;
         while self.flushing.replace(true) {
             self.changed.wait().await;
         }
-        let r = self.write_dirty().await;
+        let r = self.write_pages().await;
+        if r.is_err() {
+            self.poisoned.set(true);
+            self.flushing.set(false);
+            self.changed.notify();
+        }
+        r
+    }
+
+    /// The second half: write the root slot. When it is durable, this checkpoint is the current one and the pages
+    /// only the previous one used are free.
+    pub async fn checkpoint_end(&self, meta: &[u8]) -> Result<()> {
+        assert!(self.flushing.get(), "checkpoint_end without checkpoint_begin");
+        let r = if meta.len() > meta::MAX_META {
+            Err(Error::BadConfig("checkpoint meta is too long"))
+        } else {
+            let r = self.write_slot(meta).await;
+            self.poisoned.set(r.is_err());
+            r
+        };
         self.flushing.set(false);
         self.changed.notify();
         r
     }
 
-    async fn write_dirty(&self) -> Result<Root> {
+    async fn write(&self, addr: u64, buf: D::Buf) -> (Result<()>, D::Buf) {
+        let block = self.core.borrow().block_of(addr);
+        let (r, buf) = self.dev.write_at(block, buf).await;
+        (r.map_err(Error::Io), buf)
+    }
+
+    async fn write_pages(&self) -> Result<()> {
+        if self.core.borrow().is_clean() {
+            return Ok(());
+        }
+        // children before parents, the root last
         let order = self.core.borrow().dirty_order();
         for d in order {
-            let (block, buf) = {
-                let mut core = self.core.borrow_mut();
-                let (addr, buf) = core.begin_write(d);
-                (core.block_of(addr), buf)
-            };
-            let (r, buf) = self.dev.write_at(block, buf).await;
+            let (addr, buf) = self.core.borrow_mut().begin_write(d);
+            let (r, buf) = self.write(addr, buf).await;
             self.core.borrow_mut().end_write(d, buf, r.is_ok());
             self.changed.notify();
-            r.map_err(Error::Io)?;
+            r?;
         }
+        let bitmap = self.core.borrow_mut().bitmap_pages();
+        for (addr, buf) in bitmap {
+            self.write(addr, buf).await.0?;
+        }
+        self.dev.sync().await.map_err(Error::Io)
+    }
+
+    async fn write_slot(&self, meta: &[u8]) -> Result<()> {
+        let (addr, buf) = self.core.borrow_mut().slot_page(meta);
+        self.write(addr, buf).await.0?;
         self.dev.sync().await.map_err(Error::Io)?;
-        Ok(self.core.borrow().root())
+        self.core.borrow_mut().checkpoint_done(meta);
+        Ok(())
+    }
+
+    /// The caller's bytes of the latest checkpoint.
+    pub fn meta(&self) -> Vec<u8> {
+        self.core.borrow().meta().to_vec()
+    }
+
+    /// Pages of the device that are free.
+    pub fn free_pages(&self) -> u64 {
+        self.core.borrow().free_pages()
     }
 
     /// Walk the whole tree, loading what is not in memory, and check its shape. Returns the number of keys.
     pub async fn check(&self) -> Result<usize> {
+        self.usable()?;
         loop {
             let step = self.core.borrow().check();
             match step {
@@ -249,7 +344,7 @@ impl<D: Device + Clone> Tree<D> {
 
     /// Levels of the tree: 1 when the root is a leaf.
     pub fn height(&self) -> u8 {
-        self.core.borrow().root().height
+        self.core.borrow().height()
     }
 
     /// Number of pages in memory.
@@ -277,8 +372,18 @@ pub(crate) mod tests {
     /// The tree with blocking calls, for tests.
     pub struct T(pub Tree<Rc<SimDevice>>);
 
+    /// A new tree on `dev`.
+    pub fn on(dev: Rc<SimDevice>) -> T {
+        T(block_on(Tree::create(dev, CFG)).unwrap())
+    }
+
+    /// The tree of the latest checkpoint on `dev`.
+    pub fn open(dev: Rc<SimDevice>) -> T {
+        T(block_on(Tree::open(dev, CFG)).unwrap())
+    }
+
     pub fn tree() -> T {
-        T(Tree::create(Rc::new(SimDevice::new(4096, 1 << 16, 0)), CFG).unwrap())
+        on(Rc::new(SimDevice::new(4096, 1 << 16, 0)))
     }
 
     impl T {
@@ -312,16 +417,16 @@ pub(crate) mod tests {
         pub fn height(&self) -> u8 {
             self.0.height()
         }
-        pub fn flush(&mut self) -> Root {
-            block_on(self.0.flush()).unwrap()
+        pub fn flush(&mut self) {
+            block_on(self.0.checkpoint(&[])).unwrap()
         }
         fn dev(&self) -> Rc<SimDevice> {
             self.0.dev.clone()
         }
-        /// The tree as a restart finds it: a new tree on the same device, from the latest flush.
+        /// The tree as a restart finds it: a new tree on the same device, from a checkpoint made now.
         pub fn reopen(&mut self) -> T {
-            let root = self.flush();
-            T(Tree::open(self.dev(), CFG, root).unwrap())
+            self.flush();
+            open(self.dev())
         }
     }
 
@@ -386,10 +491,13 @@ pub(crate) mod tests {
     #[test]
     fn a_bad_page_size_is_refused() {
         for page_size in [1000, 2048, 5000, 65536] {
-            let r = Tree::create(Rc::new(SimDevice::new(4096, 16, 0)), Config { page_size });
+            let r = block_on(Tree::create(Rc::new(SimDevice::new(4096, 16, 0)), Config { page_size }));
             assert!(matches!(r, Err(Error::BadConfig(_))), "{page_size}");
         }
-        let r = Tree::create(Rc::new(SimDevice::new(8192, 16, 0)), Config { page_size: 4096 });
+        let r = block_on(Tree::create(
+            Rc::new(SimDevice::new(8192, 16, 0)),
+            Config { page_size: 4096 },
+        ));
         assert!(matches!(r, Err(Error::BadConfig(_))), "smaller than a block");
     }
 
@@ -721,43 +829,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_flush_writes_only_what_changed_and_never_in_place() {
+    fn a_checkpoint_writes_only_what_changed() {
         let (mut t, _) = filled(4000, &mut Rng::new(12));
-        let before = t.flush();
+        t.flush();
         let dev = t.dev();
         let writes = dev.stats().writes;
         t.flush();
-        assert_eq!(dev.stats().writes, writes, "nothing changed, nothing written");
+        assert_eq!(dev.stats().writes - writes, 1, "nothing changed: only the root slot");
 
+        let writes = dev.stats().writes;
         t.put(&key(77, 8), b"new").unwrap();
-        let after = t.flush();
-        let written = dev.stats().writes - writes;
-        assert_eq!(
-            written,
-            u64::from(t.height()),
-            "one page per level: the path to the key"
-        );
-        assert_ne!(after.page.addr, before.page.addr, "the root moved");
-
-        // the tree of the earlier flush is still whole on the device
-        let mut old = T(Tree::open(dev, CFG, before).unwrap());
-        assert!(old.check().is_ok());
-        assert_ne!(old.get(&key(77, 8)).as_deref(), Some(&b"new"[..]));
+        t.flush();
+        // the path to the key, the whole bitmap, and the root slot
+        let bitmap_pages = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64);
+        assert_eq!(dev.stats().writes - writes, u64::from(t.height()) + bitmap_pages + 1);
     }
 
     #[test]
     fn a_damaged_page_is_an_error_for_the_reads_that_need_it() {
         let (mut t, model) = filled(4000, &mut Rng::new(13));
-        let root = t.flush();
+        t.flush();
         let dev = t.dev();
         // damage one leaf: the page that holds the first key
-        let mut probe = T(Tree::open(dev.clone(), CFG, root).unwrap());
+        let mut probe = open(dev.clone());
         let (first, _) = model.iter().next().unwrap();
         probe.get(first);
         let leaf = probe.0.core.borrow().loaded_leaves()[0];
         dev.flip_byte(leaf * (PSZ as u64 / 4096), 100);
 
-        let mut t = T(Tree::open(dev, CFG, root).unwrap());
+        let mut t = open(dev);
         let bad = block_on(t.0.get(first));
         assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
         let (last, v) = model.iter().next_back().unwrap();
@@ -780,7 +880,7 @@ pub(crate) mod tests {
     #[test]
     fn a_full_device_refuses_a_batch_and_changes_nothing() {
         let dev = Rc::new(SimDevice::new(4096, 40, 0));
-        let mut t = T(Tree::create(dev, CFG).unwrap());
+        let mut t = on(dev);
         let mut n = 0;
         let full = loop {
             match t.put(&key(n, 8), &[0; 900]) {
@@ -849,9 +949,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Writers, readers and a flusher in flight. Every flush leaves the tree of one moment on the device.
+    /// Writers, readers and a checkpointer in flight. Every checkpoint holds the tree of one moment.
     #[test]
-    fn calls_in_flight_keep_the_tree_and_every_flush_whole() {
+    fn calls_in_flight_keep_the_tree_and_every_checkpoint_whole() {
         for seed in 0..12 {
             let (mut t, model) = filled(1500, &mut Rng::new(30 + seed));
             // start cold, so that calls wait for pages while others run
@@ -860,7 +960,7 @@ pub(crate) mod tests {
             let tree = &t.0;
             // the batches in the order they were applied, and after how many of them each flush started
             let applied = RefCell::new(Vec::<Batch>::new());
-            let flushes = RefCell::new(Vec::<(Root, usize)>::new());
+            let flushes = RefCell::new(Vec::<(Rc<SimDevice>, usize)>::new());
             let mut ex = Executor::new(seed);
             for w in 0..6u64 {
                 let applied = &applied;
@@ -890,13 +990,14 @@ pub(crate) mod tests {
                     }
                 });
             }
-            let (applied_ref, flushes_ref) = (&applied, &flushes);
+            let (applied_ref, flushes_ref, dev_ref) = (&applied, &flushes, &dev);
             ex.spawn(async move {
                 for _ in 0..6 {
                     // one flusher, so the flush starts in this step: after exactly these batches
                     let before = applied_ref.borrow().len();
-                    let root = tree.flush().await.unwrap();
-                    flushes_ref.borrow_mut().push((root, before));
+                    tree.checkpoint(&[]).await.unwrap();
+                    // what a crash right now would leave: a copy of the device
+                    flushes_ref.borrow_mut().push((Rc::new(dev_ref.restart()), before));
                     for _ in 0..30 {
                         tree.get(b"x").await.unwrap();
                     }
@@ -919,14 +1020,141 @@ pub(crate) mod tests {
             };
             let total = applied.borrow().len();
             assert_eq!(total, 240);
-            assert_same(
-                &mut T(Tree::open(dev.clone(), CFG, block_on(tree.flush()).unwrap()).unwrap()),
-                &state_after(total),
-            );
-            for &(root, n) in flushes.borrow().iter() {
-                let mut old = T(Tree::open(dev.clone(), CFG, root).unwrap());
-                assert_same(&mut old, &state_after(n));
+            block_on(tree.checkpoint(&[])).unwrap();
+            assert_same(&mut open(dev.clone()), &state_after(total));
+            for (snapshot, n) in flushes.borrow().iter() {
+                assert_same(&mut open(snapshot.clone()), &state_after(*n));
             }
         }
+    }
+
+    // ---------------------------------------------------------------- checkpoints
+
+    /// Pages of 8 KiB on blocks of 4 KiB: a page is two blocks, so a crash can tear a page and a root slot.
+    const CFG8: Config = Config { page_size: 8192 };
+
+    /// A tree with one checkpoint (meta "one") and changes on top of it. Returns the model at the checkpoint and
+    /// the model with the changes.
+    fn two_states(seed: u64) -> (Tree<Rc<SimDevice>>, Model, Model) {
+        let dev = Rc::new(SimDevice::new(4096, 4096, seed));
+        let t = block_on(Tree::create(dev, CFG8)).unwrap();
+        let mut rng = Rng::new(40);
+        let mut model = Model::new();
+        let change = |t: &Tree<_>, model: &mut Model, rng: &mut Rng, n: u64| {
+            for _ in 0..n {
+                let k = key(rng.below(900), 8);
+                if rng.below(4) == 0 {
+                    block_on(t.del(&k)).unwrap();
+                    model.remove(&k);
+                } else {
+                    let v = rng.bytes_below(1500);
+                    block_on(t.put(&k, &v)).unwrap();
+                    model.insert(k, v);
+                }
+            }
+        };
+        change(&t, &mut model, &mut rng, 1200);
+        block_on(t.checkpoint(b"one")).unwrap();
+        let old = model.clone();
+        change(&t, &mut model, &mut rng, 300);
+        (t, old, model)
+    }
+
+    #[test]
+    fn a_crash_at_any_write_of_a_checkpoint_leaves_the_old_or_the_new_tree() {
+        let (mut olds, mut news) = (0, 0);
+        for nth in 1.. {
+            let (t, old, new) = two_states(nth);
+            t.dev.crash_at_write(nth);
+            if block_on(t.checkpoint(b"two")).is_ok() {
+                assert!(nth > 10, "the checkpoint has many writes");
+                break;
+            }
+            assert_eq!(
+                block_on(t.get(b"k")),
+                Err(Error::Poisoned),
+                "after a failed write the tree is unusable"
+            );
+
+            let mut after = T(block_on(Tree::open(Rc::new(t.dev.restart()), CFG8)).unwrap());
+            let want = match after.0.meta().as_slice() {
+                b"one" => {
+                    olds += 1;
+                    &old
+                }
+                b"two" => {
+                    news += 1;
+                    &new
+                }
+                other => panic!("meta {other:?}"),
+            };
+            assert_same(&mut after, want);
+            // and the tree works on from there
+            after.put(b"after", b"crash").unwrap();
+            block_on(after.0.checkpoint(b"three")).unwrap();
+            let mut again = T(block_on(Tree::open(after.dev(), CFG8)).unwrap());
+            assert_eq!(again.get(b"after").as_deref(), Some(&b"crash"[..]));
+            assert_eq!(again.check(), Ok(want.len() + 1));
+        }
+        assert!(olds > 10, "crashes before the root slot: {olds}");
+        // the new tree shows only when the torn root slot happens to land whole
+        assert!(news <= 1, "at most the crash in the root slot write: {news}");
+    }
+
+    #[test]
+    fn a_damaged_root_slot_falls_back_to_the_other_slot() {
+        let (t, old, _) = two_states(1);
+        block_on(t.checkpoint(b"two")).unwrap();
+        // checkpoints so far: create (1), "one" (2), "two" (3). A checkpoint writes slot (number & 1): "two" is in
+        // page 1, which is blocks 2 and 3
+        t.dev.flip_byte(2, 50);
+        let mut back = T(block_on(Tree::open(t.dev.clone(), CFG8)).unwrap());
+        assert_eq!(back.0.meta(), b"one");
+        assert_same(&mut back, &old);
+    }
+
+    #[test]
+    fn pages_of_old_checkpoints_are_used_again() {
+        let dev = Rc::new(SimDevice::new(4096, 400, 0));
+        let mut t = on(dev);
+        let mut rng = Rng::new(50);
+        let mut model = Model::new();
+        let mut low = u64::MAX;
+        for round in 0..300 {
+            for _ in 0..20 {
+                let (k, v) = (key(rng.below(150), 8), rng.bytes_below(600));
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            t.flush();
+            if round > 20 {
+                low = low.min(t.0.free_pages());
+            }
+        }
+        // thousands of changed pages went through a device of 400: they were freed and used again
+        assert!(low > 100, "free pages fell to {low}");
+        assert_same(&mut t, &model);
+        assert_same(&mut t.reopen(), &model);
+    }
+
+    #[test]
+    fn meta_comes_back_after_open_and_a_long_meta_is_refused() {
+        let mut t = tree();
+        assert_eq!(t.0.meta(), b"");
+        block_on(t.0.checkpoint(b"hello")).unwrap();
+        assert_eq!(t.0.meta(), b"hello");
+        assert_eq!(open(t.dev()).0.meta(), b"hello");
+        let long = [0; meta::MAX_META + 1];
+        assert!(matches!(block_on(t.0.checkpoint(&long)), Err(Error::BadConfig(_))));
+        t.put(b"k", b"v").unwrap();
+        assert_eq!(t.reopen().get(b"k").as_deref(), Some(&b"v"[..]), "the tree still works");
+    }
+
+    #[test]
+    fn open_refuses_a_device_without_a_tree_and_another_page_size() {
+        let empty = Rc::new(SimDevice::new(4096, 64, 0));
+        assert!(matches!(block_on(Tree::open(empty, CFG)), Err(Error::Corrupt(_))));
+        let t = tree();
+        assert!(matches!(block_on(Tree::open(t.dev(), CFG8)), Err(Error::Corrupt(_))));
     }
 }

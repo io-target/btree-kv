@@ -11,9 +11,11 @@
 //! changed page is dirty. Writing the dirty pages then needs no address fix-ups, only the checksum of each child put
 //! into its parent, bottom-up.
 
+use crate::alloc::Bitmap;
 use crate::batch::{Op, Ops};
+use crate::meta::{self, Slot};
 use crate::page::{self, ChildRef, INTERIOR, LEAF};
-use crate::{Config, Error, Result, Root};
+use crate::{Config, Error, Result};
 use bt_io::Device;
 use std::collections::HashMap;
 
@@ -101,8 +103,19 @@ pub(crate) struct Core<D: Device> {
     root: ChildRef,
     /// Levels of the tree: 1 when the root is a leaf.
     height: u8,
-    /// The first address never used. Addresses 0 and 1 are kept for the root slots.
-    next_addr: u64,
+    /// The pages in use. Pages 0 and 1 are the root slots.
+    alloc: Bitmap,
+    /// Pages the tree no longer uses but the latest checkpoint still does. They are free once the next checkpoint is
+    /// durable.
+    retired: Vec<u64>,
+    /// The bitmap pages of the latest checkpoint.
+    chain: Vec<u64>,
+    /// The number of the latest checkpoint.
+    seq: u64,
+    /// The caller's bytes of the latest checkpoint.
+    meta: Vec<u8>,
+    /// The first bitmap page of the checkpoint being written.
+    bitmap_head: ChildRef,
     /// The interior pages of the latest [`Core::locate`], root first.
     path: Vec<Hop>,
     /// Keys whose delete left an empty leaf; [`Core::finish`] removes those leaves.
@@ -121,20 +134,8 @@ impl<D: Device> std::fmt::Debug for Core<D> {
 
 impl<D: Device> Core<D> {
     fn with(dev: D, cfg: Config) -> Result<Self> {
-        let psz = cfg.page_size;
-        let geo = dev.geometry();
-        let bs = geo.block_size as usize;
-        if !psz.is_power_of_two() || !(page::MIN_PAGE..=page::MAX_PAGE).contains(&psz) {
-            return Err(Error::BadConfig(
-                "page size must be a power of two from 4 KiB to 32 KiB",
-            ));
-        }
-        if !psz.is_multiple_of(bs) || psz / bs > geo.max_transfer as usize {
-            return Err(Error::BadConfig(
-                "a page must be a whole number of blocks in one transfer",
-            ));
-        }
-        let bpp = (psz / bs) as u64;
+        let bpp = Core::blocks_per_page(&dev, cfg)?;
+        let (psz, geo) = (cfg.page_size, dev.geometry());
         Ok(Core {
             dev,
             psz,
@@ -145,39 +146,71 @@ impl<D: Device> Core<D> {
             map: HashMap::new(),
             root: ChildRef::default(),
             height: 1,
-            next_addr: 2,
+            alloc: Bitmap::new(geo.blocks / bpp),
+            retired: Vec::new(),
+            chain: Vec::new(),
+            seq: 0,
+            meta: Vec::new(),
+            bitmap_head: ChildRef::default(),
             path: Vec::new(),
             emptied: Vec::new(),
         })
     }
 
-    /// A new, empty tree.
-    pub fn create(dev: D, cfg: Config) -> Result<Self> {
+    /// Device blocks per page for this configuration, after checking it.
+    pub fn blocks_per_page(dev: &D, cfg: Config) -> Result<u64> {
+        let geo = dev.geometry();
+        let (psz, bs) = (cfg.page_size, geo.block_size as usize);
+        if !psz.is_power_of_two() || !(page::MIN_PAGE..=page::MAX_PAGE).contains(&psz) {
+            return Err(Error::BadConfig(
+                "page size must be a power of two from 4 KiB to 32 KiB",
+            ));
+        }
+        if !psz.is_multiple_of(bs) || psz / bs > geo.max_transfer as usize {
+            return Err(Error::BadConfig(
+                "a page must be a whole number of blocks in one transfer",
+            ));
+        }
+        Ok((psz / bs) as u64)
+    }
+
+    /// A new, empty tree. Nothing is on the device before the first checkpoint.
+    pub fn format(dev: D, cfg: Config) -> Result<Self> {
         let mut t = Core::with(dev, cfg)?;
-        if t.pages < 3 {
+        if t.pages < 8 {
             return Err(Error::NoSpace);
         }
+        t.alloc.set(0);
+        t.alloc.set(1);
         let root = t.new_page(LEAF, 0);
         t.root = t.child_ref(root);
         Ok(t)
     }
 
-    /// The tree that a flush left on the device. Its pages are loaded when they are needed.
-    pub fn open(dev: D, cfg: Config, root: Root) -> Result<Self> {
+    /// The tree of the checkpoint that `slot` describes. Its pages are loaded when they are needed.
+    pub fn load(dev: D, cfg: Config, slot: Slot, alloc: Bitmap, chain: Vec<u64>) -> Result<Self> {
         let mut t = Core::with(dev, cfg)?;
-        if root.height == 0 || root.end > t.pages || root.page.addr >= root.end {
-            return Err(Error::Corrupt("the root does not fit the device".into()));
+        let used = |a: u64| alloc.is_set(a);
+        if slot.pages != t.pages || alloc.pages() != t.pages || !used(0) || !used(1) || !used(slot.root.addr) {
+            return Err(Error::Corrupt("the root slot does not fit the device".into()));
         }
-        (t.root, t.height, t.next_addr) = (root.page, root.height, root.end);
+        (t.root, t.height, t.seq, t.bitmap_head) = (slot.root, slot.height, slot.seq, slot.bitmap);
+        (t.alloc, t.chain, t.meta) = (alloc, chain, slot.meta);
         Ok(t)
     }
 
-    pub fn root(&self) -> Root {
-        Root {
-            page: self.root,
-            height: self.height,
-            end: self.next_addr,
-        }
+    pub fn height(&self) -> u8 {
+        self.height
+    }
+
+    /// The caller's bytes of the latest checkpoint.
+    pub fn meta(&self) -> &[u8] {
+        &self.meta
+    }
+
+    /// Pages of the device that are free.
+    pub fn free_pages(&self) -> u64 {
+        self.alloc.free()
     }
 
     pub fn page_size(&self) -> usize {
@@ -227,9 +260,7 @@ impl<D: Device> Core<D> {
     }
 
     fn alloc_addr(&mut self) -> u64 {
-        assert!(self.next_addr < self.pages, "space was reserved before the change");
-        self.next_addr += 1;
-        self.next_addr - 1
+        self.alloc.alloc().expect("space was reserved before the change")
     }
 
     fn add_frame(&mut self, frame: Frame<D::Buf>) -> u32 {
@@ -262,6 +293,20 @@ impl<D: Device> Core<D> {
 
     fn drop_page(&mut self, f: u32) {
         let frame = self.frames[f as usize].take().expect("a live frame");
+        self.map.remove(&frame.addr);
+        self.free_frames.push(f);
+        if frame.dirty {
+            // it got this address after the latest checkpoint and was never written there
+            self.alloc.clear(frame.addr);
+        } else {
+            self.retired.push(frame.addr);
+        }
+    }
+
+    /// Forget a clean page; it stays on the device.
+    fn evict(&mut self, f: u32) {
+        let frame = self.frames[f as usize].take().expect("a live frame");
+        debug_assert!(!frame.dirty);
         self.map.remove(&frame.addr);
         self.free_frames.push(f);
     }
@@ -313,7 +358,7 @@ impl<D: Device> Core<D> {
     pub fn evict_clean(&mut self) {
         for f in 0..self.frames.len() as u32 {
             if self.frames[f as usize].as_ref().is_some_and(|fr| !fr.dirty) {
-                self.drop_page(f);
+                self.evict(f);
             }
         }
     }
@@ -357,6 +402,7 @@ impl<D: Device> Core<D> {
                 frame.dirty = true;
                 self.map.remove(&old);
                 self.map.insert(new, f);
+                self.retired.push(old);
                 let named = self.child_ref(f);
                 match parent {
                     None => self.root = named,
@@ -411,7 +457,7 @@ impl<D: Device> Core<D> {
             count += 1;
         }
         // an operation dirties at most one page per level, and splits at most one page per level plus the root
-        if (self.pages - self.next_addr) < count * (2 * u64::from(self.height) + 1) {
+        if self.alloc.free() < count * (2 * u64::from(self.height) + 1) + self.ckpt_reserve() {
             return Err(Error::NoSpace.into());
         }
         for op in ops.clone() {
@@ -608,22 +654,113 @@ impl<D: Device> Core<D> {
         frame.dirty = !written;
     }
 
+    // ------------------------------------------------------------ checkpoint
+
+    /// Pages kept back so that a checkpoint can always write its bitmap.
+    fn ckpt_reserve(&self) -> u64 {
+        2 * self.alloc.to_bytes().len().div_ceil(meta::bits_per_page(self.psz)) as u64
+    }
+
+    /// True if nothing changed since the latest checkpoint.
+    pub fn is_clean(&self) -> bool {
+        self.retired.is_empty() && self.dirty_order().is_empty() && self.seq > 0
+    }
+
+    /// After the dirty pages are written: the bitmap pages of this checkpoint, ready to write.
+    ///
+    /// The bitmap shows the device as it will be once this checkpoint is durable: the pages the tree gave up since the
+    /// latest checkpoint are free in it, and so are the bitmap pages of that checkpoint.
+    pub fn bitmap_pages(&mut self) -> Vec<(u64, D::Buf)> {
+        let old_chain = std::mem::take(&mut self.chain);
+        self.retired.extend(old_chain);
+        let per_page = meta::bits_per_page(self.psz);
+        let count = self.alloc.to_bytes().len().div_ceil(per_page);
+        self.chain = (0..count).map(|_| self.alloc_addr()).collect();
+        let mut image = self.alloc.clone();
+        for &addr in &self.retired {
+            image.clear(addr);
+        }
+        let bits = image.to_bytes();
+        // last page first: each page names the next one and its checksum
+        let mut out = Vec::with_capacity(count);
+        let mut next = ChildRef::default();
+        for (i, part) in bits.chunks(per_page).enumerate().rev() {
+            let addr = self.chain[i];
+            let mut buf = self.dev.alloc(self.psz);
+            let crc = meta::encode_bits(buf.as_mut(), addr, next, part);
+            next = ChildRef { addr, crc };
+            out.push((addr, buf));
+        }
+        self.bitmap_head = next;
+        out
+    }
+
+    /// After the bitmap pages are durable: the root slot of this checkpoint, and the page to write it to.
+    pub fn slot_page(&mut self, meta: &[u8]) -> (u64, D::Buf) {
+        let slot = Slot {
+            seq: self.seq + 1,
+            root: self.root,
+            height: self.height,
+            pages: self.pages,
+            bitmap: self.bitmap_head,
+            bitmap_pages: self.chain.len() as u32,
+            meta: meta.to_vec(),
+        };
+        let mut buf = self.dev.alloc(self.psz);
+        slot.encode(buf.as_mut());
+        ((self.seq + 1) & 1, buf)
+    }
+
+    /// After the root slot is durable: the checkpoint is the current one, and what it replaced is free.
+    pub fn checkpoint_done(&mut self, meta: &[u8]) {
+        self.seq += 1;
+        self.meta = meta.to_vec();
+        for addr in std::mem::take(&mut self.retired) {
+            self.alloc.clear(addr);
+        }
+    }
+
     // ------------------------------------------------------------ checks
 
     /// Walk the whole tree and check its shape. Returns the number of keys.
     ///
     /// Checked: levels count down to the leaves, keys are in order across the tree and inside the range their parent
-    /// gives them, only the root may be an empty leaf, a clean page has the checksum its parent names, and every page
-    /// in memory is reached exactly once.
+    /// gives them, only the root may be an empty leaf, a clean page has the checksum its parent names, every page in
+    /// memory is reached exactly once, and the pages in use are exactly the pages that are accounted for.
     pub fn check(&self) -> Try<usize> {
-        let mut seen = 0;
+        let mut seen = Vec::new();
         let mut last: Option<Vec<u8>> = None;
         let keys = self.check_page(self.root, self.height - 1, None, &mut last, &mut seen)?;
-        if seen != self.map.len() {
-            let bad = format!("{} pages in memory, {seen} reached", self.map.len());
+        if seen.len() != self.map.len() {
+            let bad = format!("{} pages in memory, {} reached", self.map.len(), seen.len());
+            return Err(Error::Corrupt(bad).into());
+        }
+        // every page in use is accounted for: a root slot, a tree page, a bitmap page, or one waiting to be freed
+        let mut used = Bitmap::new(self.pages);
+        let all = [0, 1]
+            .into_iter()
+            .chain(seen)
+            .chain(self.chain.iter().copied())
+            .chain(self.retired.iter().copied());
+        for addr in all {
+            if used.is_set(addr) {
+                return Err(Error::Corrupt(format!("page {addr} is used twice")).into());
+            }
+            used.set(addr);
+        }
+        if used != self.alloc_without_hint() {
+            let bad = format!(
+                "{} pages in use, {} accounted for",
+                self.pages - self.alloc.free(),
+                self.pages - used.free()
+            );
             return Err(Error::Corrupt(bad).into());
         }
         Ok(keys)
+    }
+
+    fn alloc_without_hint(&self) -> Bitmap {
+        Bitmap::from_bytes(&self.alloc.to_bytes(), self.pages).expect("its own bytes")
     }
 
     fn check_page(
@@ -632,10 +769,10 @@ impl<D: Device> Core<D> {
         level: u8,
         low: Option<&[u8]>,
         last: &mut Option<Vec<u8>>,
-        seen: &mut usize,
+        seen: &mut Vec<u64>,
     ) -> Try<usize> {
         let f = self.resident(child, level)?;
-        *seen += 1;
+        seen.push(child.addr);
         let p = self.buf(f);
         let n = page::nslots(p);
         let bad = |why: &str| Stop::Err(Error::Corrupt(format!("page {}: {why}", child.addr)));

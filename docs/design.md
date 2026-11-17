@@ -340,3 +340,81 @@ I/O call pending once. A test with writers, readers and a flusher in
 flight records the order in which batches were applied and checks, for
 many seeds, that the final tree and the tree of every flush equal a model
 that applied the same batches in that order.
+
+## 8. Checkpoints
+
+A checkpoint makes the tree as it is now the durable one.
+
+### 8.1 What is on the device
+
+```
+ page:   0        1        2 ...
+       +--------+--------+----------------------------------------------+
+       | slot A | slot B | tree pages and bitmap pages, in any order    |
+       +--------+--------+----------------------------------------------+
+
+ root slot:    checkpoint number, root page (address, checksum), height,
+               first bitmap page (address, checksum), caller meta
+
+ bitmap page:  own address, next bitmap page (address, checksum), bits
+```
+
+- **Root slot.** Checkpoint number `n` is written to slot `n & 1`. On open,
+  the valid slot with the greater number wins. A torn or damaged slot
+  fails its checksum, and the other slot is used.
+- **Bitmap.** One bit per page: in use or free. It lives in memory and is
+  written whole with each checkpoint, as a chain of pages. The slot names
+  the first page and its checksum; each page names the next. (Writing it
+  whole is simple. For a very large device it should become incremental.)
+- **Caller meta.** Up to 256 opaque bytes in the root slot. A log uses it
+  to say where replay starts.
+
+### 8.2 The order of a checkpoint
+
+| Step | What is written | If a crash happens here |
+|---|---|---|
+| 1 | Dirty tree pages, children first, to addresses the previous checkpoint does not use | The previous checkpoint is whole |
+| 2 | The bitmap pages, also to free addresses | The same |
+| 3 | `sync` | The same |
+| 4 | The root slot | Torn: the previous slot wins. Whole: this checkpoint |
+| 5 | `sync`, then free the retired pages in memory | This checkpoint |
+
+`checkpoint_begin` does steps 1 to 3 and `checkpoint_end` does 4 and 5,
+so that a caller with a log can make the log durable in between.
+
+### 8.3 When a page may be used again
+
+```
+ a page of the tree is replaced or dropped
+        |
+        +-- it was dirty (never written at this address): free at once
+        +-- it was clean (the latest checkpoint uses it):  "retired"
+                 |
+                 +-- the bitmap of the next checkpoint already shows it free
+                 +-- in memory it is freed only when that checkpoint's root slot is durable
+```
+
+So a page the durable tree uses is never overwritten, and after a crash
+the bitmap on the device is exactly the pages its tree uses.
+
+`Tree::check` verifies that too: every page marked in use is a root slot,
+a reachable tree page, a bitmap page, or a retired page, each exactly
+once.
+
+### 8.4 Failure
+
+A failed device write poisons the tree: every later call returns
+`Error::Poisoned`. The tree in memory and the device may no longer
+agree, and the safe move is to open the tree again from its latest
+checkpoint.
+
+### 8.5 Tests
+
+- A crash at every write of a checkpoint (pages of two blocks, so pages
+  and the root slot can tear): after a restart the tree is exactly the old
+  or the new one, passes `check`, and works on.
+- A damaged newest slot falls back to the other slot.
+- Thousands of rewritten pages go through a device of 400 pages: old
+  pages are freed and used again.
+- With writers, readers and a checkpointer in flight, a copy of the
+  device taken after each checkpoint opens to the model of that moment.
