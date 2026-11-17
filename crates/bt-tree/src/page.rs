@@ -41,10 +41,12 @@ pub const fn max_key(psz: usize) -> usize {
     psz / 8
 }
 
-/// Longest key plus value a leaf of `psz` bytes takes. Four such entries always fit in one page, so a split never
-/// fails.
+/// Longest key plus value a leaf of `psz` bytes takes.
+///
+/// It is a little under a quarter page so that an insert always fits after one split: the fuller half then holds at
+/// most half a page plus one entry, which leaves room for another one.
 pub const fn max_entry(psz: usize) -> usize {
-    psz / 4 - 8
+    psz / 4 - 32
 }
 
 fn u16_at(p: &[u8], at: usize) -> usize {

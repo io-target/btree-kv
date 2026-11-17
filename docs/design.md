@@ -100,7 +100,7 @@ the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
 | Order | Slots are sorted by key. Search is a binary search over the slots |
 | Interior entry `i` | Leads to the child that holds every key from its own key up to the key of entry `i + 1`. Entry 0 also takes every smaller key |
 | Child reference | The child's address and the checksum its image must have |
-| Limits | Key up to 1/8 of a page. Key plus value up to a quarter page minus 8 bytes, so four entries always fit and a split never fails |
+| Limits | Key up to 1/8 of a page. Key plus value up to a quarter page minus 32 bytes, so an insert always fits after one split |
 | Free space | A removed entry leaves a hole (`frag`). An insert that needs the hole first moves the entries together |
 | Split | The upper half, by bytes, moves to an empty page. Both sides keep at least one entry |
 | Seal | Before a page is written: stamp its address and LSN, then set the checksum over bytes 4 to the end |
@@ -116,3 +116,46 @@ passes.
 The checksum is CRC-32C, implemented in `bt-io` with a table (no
 dependency). It is the simple byte-at-a-time form; a faster one can
 replace it without a format change.
+
+## 3. `bt-tree`: the tree in memory
+
+```
+ Tree
+ |- root: address of the root page, height
+ |- map:    page address -> frame        pages that are in memory
+ |- frames: the page images
+ `- path:   the interior pages of the latest descent, root first
+
+            root (interior, level 2)
+            | "" -> 7 | "k" -> 9 |
+               /            \
+        page 7 (level 1)   page 9 (level 1)
+        | "" -> 3 | "d" -> 4 |   ...
+          /          \
+     leaf 3         leaf 4
+```
+
+- **Pages are linked by address.** A parent holds the address of a child,
+  never a pointer. A descent looks each address up in `map`. A page that
+  is not in memory is reported as a `Want`, and the call changes nothing.
+  (Until pages can be loaded from a device, every page is in memory.)
+- **No sibling links.** A page can move without touching its neighbours.
+
+| Operation | How |
+|---|---|
+| `get_with(key, f)` | Descend to the leaf, binary search, call `f` with the value in place. `get` returns a copy |
+| `put` | Descend and remember the path. Replace or insert in the leaf. If it does not fit: split the leaf, insert, and add the new page to the parent, which may split too. A split root gets a new root above it |
+| `del` | Remove the entry. If the leaf is now empty it is unlinked afterwards, in `finish` |
+| `finish` | Unlink empty leaves from their parents, and parents that become empty. A root with one child is dropped. A tree with no keys is one empty leaf |
+
+Why unlinking waits for `finish`: removing a page changes where keys are
+routed. Doing it after the change, not inside it, means the way to a key
+does not move while a change is applied. This matters once a batch
+applies several operations in one step.
+
+`Tree::check` walks the whole tree: levels count down to the leaves, keys
+are in order across the tree and inside the range their parent gives
+them, only the root may be an empty leaf, and every page in memory is
+reached exactly once. The model test runs random puts and deletes against
+a `BTreeMap` in phases that grow and shrink the tree, and calls `check`
+after each phase.
