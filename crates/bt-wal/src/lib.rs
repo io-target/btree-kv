@@ -284,42 +284,51 @@ impl<D: Device> Wal<D> {
         self.blocks - self.st.borrow().units.iter().map(|u| u.blocks).sum::<u64>()
     }
 
+    /// Blocks the waiting records need in the worst case (a pad before each unit), if a record of `len` bytes joins.
+    fn needed(&self, st: &State, len: usize) -> u64 {
+        let blocks = |bytes: usize| 2 * (HDR + bytes).div_ceil(self.bs) as u64;
+        let joins = st.groups.back().is_some_and(|g| g.bytes + len <= self.max_unit);
+        let mut need: u64 = st.groups.iter().map(|g| blocks(g.bytes)).sum();
+        match st.groups.back() {
+            Some(g) if joins => need += blocks(g.bytes + len) - blocks(g.bytes),
+            _ => need += blocks(len),
+        }
+        need
+    }
+
+    /// Would [`Wal::append`] take a record of `len` bytes right now?
+    pub fn check_room(&self, len: usize) -> Result<()> {
+        let st = self.st.borrow();
+        if let Some(e) = &st.failed {
+            return Err(e.clone());
+        }
+        if 4 + len > self.max_unit {
+            return Err(Error::TooLarge {
+                len,
+                max: self.max_record(),
+            });
+        }
+        let used: u64 = st.units.iter().map(|u| u.blocks).sum();
+        if used + self.needed(&st, 4 + len) > self.blocks {
+            Err(Error::Full)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Add a record and return its LSN. Nothing waits: the record goes to the device when [`Wal::durable`] is called.
     ///
     /// The log takes the buffer as it is and copies it once, into the device buffer of its unit.
     pub fn append(&self, record: Vec<u8>) -> Result<Lsn> {
+        self.check_room(record.len())?;
         let mut st = self.st.borrow_mut();
-        if let Some(e) = &st.failed {
-            return Err(e.clone());
-        }
         let len = 4 + record.len();
-        if len > self.max_unit {
-            return Err(Error::TooLarge {
-                len: record.len(),
-                max: self.max_record(),
-            });
-        }
         let lsn = st.next_lsn;
         if st.groups.back().is_none_or(|g| g.bytes + len > self.max_unit) {
             st.groups.push_back(Group {
                 first: lsn,
                 ..Group::default()
             });
-        }
-        // room for every waiting group, and for a pad before each in the worst case
-        let waiting: u64 = st
-            .groups
-            .iter()
-            .map(|g| 2 * (HDR + g.bytes).div_ceil(self.bs) as u64)
-            .sum();
-        let grown = 2 * (HDR + st.groups.back().unwrap().bytes + len).div_ceil(self.bs) as u64;
-        let last = 2 * (HDR + st.groups.back().unwrap().bytes).div_ceil(self.bs) as u64;
-        let used: u64 = st.units.iter().map(|u| u.blocks).sum();
-        if used + waiting - last + grown > self.blocks {
-            if st.groups.back().unwrap().records.is_empty() {
-                st.groups.pop_back();
-            }
-            return Err(Error::Full);
         }
         let group = st.groups.back_mut().unwrap();
         group.bytes += len;

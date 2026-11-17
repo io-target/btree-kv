@@ -7,7 +7,7 @@
 //! safe.
 
 use crate::alloc::Bitmap;
-use crate::batch::Batch;
+use crate::batch::{Batch, Ops};
 use crate::core::{Core, Cursor, PageState, Stop, Want};
 use crate::meta::{self, Slot};
 use crate::{Error, Result};
@@ -209,17 +209,31 @@ impl<D: Device + Clone> Tree<D> {
 
     /// Apply the operations of `batch` in order, all or nothing.
     ///
-    /// Other calls see either none or all of the batch: it is applied in one step that does not wait.
+    /// Other calls see either none or all of the batch: it is applied in one step that does not wait. The call
+    /// returns in that same step.
     pub async fn apply(&self, batch: &Batch) -> Result<()> {
+        self.apply_if(batch.ops(), || true).await.map(|_| ())
+    }
+
+    /// Like [`Tree::apply`], for operations from any buffer, and only if `gate` agrees. Returns whether the
+    /// operations were applied.
+    ///
+    /// `gate` runs in the step that applies, right before the change. If it returns `false`, nothing is applied. The
+    /// call returns in the step that applied, so what the caller does next (give the batch to a log, say) happens
+    /// before any other task can run.
+    pub async fn apply_if(&self, ops: Ops<'_>, mut gate: impl FnMut() -> bool) -> Result<bool> {
         self.usable()?;
         loop {
             if self.flushing.get() {
                 self.changed.wait().await;
                 continue;
             }
-            let step = self.core.borrow_mut().apply(batch.ops());
+            if !gate() {
+                return Ok(false);
+            }
+            let step = self.core.borrow_mut().apply(ops.clone());
             match step {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(true),
                 Err(Stop::Err(e)) => return Err(e),
                 Err(Stop::Want(want)) => self.make_available(want).await?,
             }
@@ -282,6 +296,14 @@ impl<D: Device + Clone> Tree<D> {
         self.flushing.set(false);
         self.changed.notify();
         r
+    }
+
+    /// Give up a checkpoint after [`Tree::checkpoint_begin`]: the tree is poisoned, and changes no longer wait.
+    pub fn checkpoint_abort(&self) {
+        assert!(self.flushing.get(), "checkpoint_abort without checkpoint_begin");
+        self.poisoned.set(true);
+        self.flushing.set(false);
+        self.changed.notify();
     }
 
     async fn write(&self, addr: u64, buf: D::Buf) -> (Result<()>, D::Buf) {

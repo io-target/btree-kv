@@ -7,6 +7,15 @@ name = "bt-io"
 version = "0.1.0"
 
 [[package]]
+name = "bt-kv"
+version = "0.1.0"
+dependencies = [
+ "bt-io",
+ "bt-tree",
+ "bt-wal",
+]
+
+[[package]]
 name = "bt-tree"
 version = "0.1.0"
 dependencies = [

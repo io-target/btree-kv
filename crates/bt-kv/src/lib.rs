@@ -1,0 +1,363 @@
+//! A key-value store: a B+tree, a log, and the rules that join them.
+//!
+//! ```text
+//! one device:   | superblock | log ring ............ | tree: slot A | slot B | pages ... |
+//! ```
+//!
+//! * A **commit** applies a batch to the tree in memory and appends it to the log in one step, then waits until the
+//!   log record is durable. Apply order = LSN order = log order = replay order.
+//! * A **checkpoint** makes the tree durable up to an LSN and lets the log forget everything up to it.
+//! * **Recovery** opens the tree of the latest checkpoint and applies the log records after it, with the same code
+//!   that applied them the first time.
+//!
+//! **Visible before durable.** A batch can be read by other tasks as soon as it is applied, which is before
+//! [`Store::commit`] returns. A crash in between loses it. A later commit can never be durable without it, but a
+//! reader that shows a value to the outside world should first wait with [`Store::durable`].
+
+use bt_io::{Device, Slice, crc32c};
+use bt_tree::{Batch, Cursor, Tree};
+use bt_wal::{Lsn, Position, Wal};
+use std::cell::Cell;
+use std::fmt;
+use std::ops::ControlFlow;
+
+pub use bt_tree::{Batch as WriteBatch, Cursor as ScanCursor};
+
+/// Why a store call failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The tree failed. See [`bt_tree::Error`].
+    Tree(bt_tree::Error),
+    /// The log failed. See [`bt_wal::Error`].
+    Log(bt_wal::Error),
+    /// The device failed.
+    Io(bt_io::Error),
+    /// The device does not hold a store of this configuration.
+    NotAStore(&'static str),
+    /// The configuration is not usable.
+    BadConfig(&'static str),
+    /// A write failed earlier. The store must be opened again.
+    Poisoned,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Tree(e) => write!(f, "{e}"),
+            Error::Log(e) => write!(f, "{e}"),
+            Error::Io(e) => write!(f, "{e}"),
+            Error::NotAStore(m) => write!(f, "not a store: {m}"),
+            Error::BadConfig(m) => write!(f, "bad configuration: {m}"),
+            Error::Poisoned => f.write_str("a write failed earlier; open the store again"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<bt_tree::Error> for Error {
+    fn from(e: bt_tree::Error) -> Self {
+        match e {
+            bt_tree::Error::Poisoned => Error::Poisoned,
+            e => Error::Tree(e),
+        }
+    }
+}
+
+impl From<bt_wal::Error> for Error {
+    fn from(e: bt_wal::Error) -> Self {
+        Error::Log(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// How a store is set up. It must be the same at every open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Bytes per tree page.
+    pub page_size: usize,
+    /// Device blocks of the log ring.
+    pub log_blocks: u64,
+    /// A number that is new for every format of the device. It keeps a log of an earlier store from being replayed.
+    pub id: u64,
+}
+
+const SB_MAGIC: u32 = 0x564b_5442; // "BTKV"
+const SB_VERSION: u32 = 1;
+const SB_LEN: usize = 40;
+
+/// Where the log ring and the tree lie on the device, in blocks.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    log: (u64, u64),
+    tree: (u64, u64),
+}
+
+impl Layout {
+    fn of<D: Device>(dev: &D, cfg: Config) -> Result<Layout> {
+        let geo = dev.geometry();
+        let bs = geo.block_size as usize;
+        if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
+            return Err(Error::BadConfig("a page must be a whole number of device blocks"));
+        }
+        let tree_start = 1 + cfg.log_blocks;
+        let Some(tree_blocks) = geo.blocks.checked_sub(tree_start).filter(|&b| b > 0) else {
+            return Err(Error::BadConfig("the log does not leave room for the tree"));
+        };
+        Ok(Layout {
+            log: (1, cfg.log_blocks),
+            tree: (tree_start, tree_blocks),
+        })
+    }
+}
+
+fn superblock(b: &mut [u8], cfg: Config) {
+    b.fill(0);
+    b[4..8].copy_from_slice(&SB_MAGIC.to_le_bytes());
+    b[8..12].copy_from_slice(&SB_VERSION.to_le_bytes());
+    b[12..16].copy_from_slice(&(cfg.page_size as u32).to_le_bytes());
+    b[16..24].copy_from_slice(&cfg.log_blocks.to_le_bytes());
+    b[24..32].copy_from_slice(&cfg.id.to_le_bytes());
+    let crc = crc32c(0, &b[4..SB_LEN]);
+    b[0..4].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// What a checkpoint stores in the tree's root slot: the LSN it covers and where replay starts.
+fn encode_meta(lsn: Lsn, pos: Position) -> [u8; 28] {
+    let mut m = [0; 28];
+    m[0..8].copy_from_slice(&lsn.to_le_bytes());
+    m[8..16].copy_from_slice(&pos.block.to_le_bytes());
+    m[16..24].copy_from_slice(&pos.lsn.to_le_bytes());
+    m[24..28].copy_from_slice(&pos.prev_crc.to_le_bytes());
+    m
+}
+
+fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
+    let m: &[u8; 28] = m.try_into().ok()?;
+    let pos = Position {
+        block: u64::from_le_bytes(m[8..16].try_into().unwrap()),
+        lsn: u64::from_le_bytes(m[16..24].try_into().unwrap()),
+        prev_crc: u32::from_le_bytes(m[24..28].try_into().unwrap()),
+    };
+    Some((u64::from_le_bytes(m[0..8].try_into().unwrap()), pos))
+}
+
+/// A key-value store on the device `D`.
+pub struct Store<D: Device + Clone> {
+    tree: Tree<Slice<D>>,
+    wal: Wal<Slice<D>>,
+    /// The LSN the latest checkpoint covers.
+    checkpointed: Cell<Lsn>,
+    poisoned: Cell<bool>,
+}
+
+impl<D: Device + Clone> fmt::Debug for Store<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("tree", &self.tree)
+            .field("wal", &self.wal)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: Device + Clone> Store<D> {
+    /// Format `dev` and return the new, empty store.
+    pub async fn create(dev: D, cfg: Config) -> Result<Self> {
+        let lay = Layout::of(&dev, cfg)?;
+        let tcfg = bt_tree::Config {
+            page_size: cfg.page_size,
+        };
+        let wal = Wal::create(
+            Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?,
+            cfg.id,
+        )?;
+        let tree = Tree::create(
+            Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?,
+            tcfg,
+        )
+        .await?;
+        // the first checkpoint says: nothing to replay
+        tree.checkpoint(&encode_meta(0, Position::START)).await?;
+        // the superblock last: a device is a store only once everything else is in place
+        let mut sb = dev.alloc(dev.geometry().block_size as usize);
+        superblock(sb.as_mut(), cfg);
+        dev.write_at(0, sb).await.0.map_err(Error::Io)?;
+        dev.sync().await.map_err(Error::Io)?;
+        Ok(Store {
+            tree,
+            wal,
+            checkpointed: Cell::new(0),
+            poisoned: Cell::new(false),
+        })
+    }
+
+    /// Open the store on `dev` and recover it: the tree of the latest checkpoint, plus every log record after it.
+    ///
+    /// `replay` is called for each record that is applied again, in LSN order, with the payload its batch carried.
+    pub async fn open(dev: D, cfg: Config, mut replay: impl FnMut(Lsn, &[u8])) -> Result<Self> {
+        let lay = Layout::of(&dev, cfg)?;
+        let bs = dev.geometry().block_size as usize;
+        let (r, got) = dev.read_at(0, dev.alloc(bs)).await;
+        r.map_err(Error::Io)?;
+        let mut want = vec![0; bs];
+        superblock(&mut want, cfg);
+        if got.as_ref()[..SB_LEN] != want[..SB_LEN] {
+            return Err(Error::NotAStore("no superblock of this configuration"));
+        }
+        let tcfg = bt_tree::Config {
+            page_size: cfg.page_size,
+        };
+        let tree = Tree::open(
+            Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?,
+            tcfg,
+        )
+        .await?;
+        let Some((ckpt, start)) = decode_meta(&tree.meta()) else {
+            return Err(Error::NotAStore("the checkpoint does not say where the log starts"));
+        };
+        // the records after the checkpoint, oldest first
+        let mut records = Vec::new();
+        let log_dev = Slice::new(dev, lay.log.0, lay.log.1).map_err(Error::Io)?;
+        let keep = |lsn, rec: &[u8]| {
+            if lsn > ckpt {
+                records.push((lsn, rec.to_vec()));
+            }
+        };
+        let wal = Wal::open(log_dev, cfg.id, start, keep).await?;
+        for (lsn, rec) in &records {
+            let (payload, ops) = bt_tree::decode(rec)?;
+            replay(*lsn, payload);
+            tree.apply_if(ops, || true).await?;
+        }
+        Ok(Store {
+            tree,
+            wal,
+            checkpointed: Cell::new(ckpt),
+            poisoned: Cell::new(false),
+        })
+    }
+
+    fn usable(&self) -> Result<()> {
+        if self.poisoned.get() {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Run `r` through: an error from a write poisons the store.
+    fn or_poison<T>(&self, r: Result<T>) -> Result<T> {
+        if r.is_err() {
+            self.poisoned.set(true);
+        }
+        r
+    }
+
+    // ------------------------------------------------------------ writes
+
+    /// A new, empty batch. `payload`: opaque bytes that come back in the replay hook if the batch is replayed.
+    pub fn batch(&self, payload: &[u8]) -> Batch {
+        Batch::with_payload(payload)
+    }
+
+    /// Apply `batch` and make it durable. Returns its LSN.
+    ///
+    /// The batch is visible to other tasks from the moment it is applied, which is before this call returns.
+    pub async fn commit(&self, batch: Batch) -> Result<Lsn> {
+        self.usable()?;
+        let len = batch.as_bytes().len();
+        // the log must have room in the very step that applies: afterwards it is too late to refuse
+        if !self
+            .tree
+            .apply_if(batch.ops(), || self.wal.check_room(len).is_ok())
+            .await?
+        {
+            return Err(self.wal.check_room(len).expect_err("the log refused").into());
+        }
+        // no await since the batch was applied: its place in the log is its place in the order of changes
+        let lsn = self.or_poison(self.wal.append(batch.into_bytes()).map_err(Error::from))?;
+        self.or_poison(self.wal.durable(lsn).await.map_err(Error::from))?;
+        Ok(lsn)
+    }
+
+    /// Return when the batch with this LSN, and every batch before it, is durable.
+    pub async fn durable(&self, lsn: Lsn) -> Result<()> {
+        self.usable()?;
+        self.or_poison(self.wal.durable(lsn).await.map_err(Error::from))
+    }
+
+    /// The LSN of the latest batch applied; 0 if there is none.
+    pub fn last_lsn(&self) -> Lsn {
+        self.wal.last_lsn()
+    }
+
+    /// Make the tree durable up to the latest batch, and let the log forget everything up to it.
+    ///
+    /// While a checkpoint runs, commits wait; reads go on.
+    pub async fn checkpoint(&self) -> Result<()> {
+        self.usable()?;
+        self.or_poison(self.tree.checkpoint_begin().await.map_err(Error::from))?;
+        // commits wait since the checkpoint began: this is the last batch in the tree it wrote
+        let lsn = self.wal.last_lsn();
+        // the log first: the checkpoint must never be ahead of the log
+        if let Err(e) = self.wal.durable(lsn).await {
+            self.tree.checkpoint_abort();
+            return self.or_poison(Err(e.into()));
+        }
+        let start = self.wal.position_after(lsn);
+        self.or_poison(
+            self.tree
+                .checkpoint_end(&encode_meta(lsn, start))
+                .await
+                .map_err(Error::from),
+        )?;
+        self.checkpointed.set(lsn);
+        self.wal.release(start);
+        Ok(())
+    }
+
+    /// The LSN the latest checkpoint covers.
+    pub fn checkpointed_lsn(&self) -> Lsn {
+        self.checkpointed.get()
+    }
+
+    // ------------------------------------------------------------ reads
+
+    /// Call `f` with the value of `key`, in place. `None`: there is no such key. `f` must not call the store.
+    pub async fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>> {
+        self.usable()?;
+        Ok(self.tree.get_with(key, f).await?)
+    }
+
+    /// A copy of the value of `key`.
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_with(key, <[u8]>::to_vec).await
+    }
+
+    /// Call `f` with the greatest entry whose key is at most `key`, in place. `f` must not call the store.
+    pub async fn get_le_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8], &[u8]) -> R) -> Result<Option<R>> {
+        self.usable()?;
+        Ok(self.tree.get_le_with(key, f).await?)
+    }
+
+    /// Deliver the entries from the cursor on, in key order, until the range ends or `f` breaks. `f` must not call
+    /// the store.
+    pub async fn scan(&self, cur: &mut Cursor, f: impl FnMut(&[u8], &[u8]) -> ControlFlow<()>) -> Result<()> {
+        self.usable()?;
+        Ok(self.tree.scan(cur, f).await?)
+    }
+
+    /// Walk the whole tree and check it. Returns the number of keys.
+    pub async fn check(&self) -> Result<usize> {
+        Ok(self.tree.check().await?)
+    }
+
+    /// Blocks of the log ring that are free.
+    pub fn log_free_blocks(&self) -> u64 {
+        self.wal.free_blocks()
+    }
+}
+
+#[cfg(test)]
+mod tests;

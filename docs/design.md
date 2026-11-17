@@ -486,3 +486,89 @@ once, into the device buffer of its unit, when the unit is written.
 - A position taken while a unit is being written does not skip that unit.
 - Any flipped byte in the ring ends the replay early, with no panic and no
   wrong record.
+
+## 10. `bt-kv`: the store
+
+`bt-kv` joins the tree and the log. Neither knows the other.
+
+```
+ one device:   | superblock | log ring ............ | tree: slot A | slot B | pages ... |
+                 block 0      a Slice                 a Slice
+```
+
+### 10.1 Commit
+
+```
+ commit(batch):
+   step 1 (no await inside):   log has room?  -> apply the batch to the tree -> append it to the log
+   step 2:                     wait until the log record is durable
+   return its LSN
+```
+
+| Rule | How it is kept |
+|---|---|
+| Apply order = LSN order = log order | The batch is appended in the same step that applied it. No other task can run in between |
+| A refused batch changes nothing | "The log has room" is checked in the step that applies, right before the change |
+| A commit that returned is durable | It returns only after `wal.durable(lsn)` |
+| One copy into the log | The log takes the batch buffer by value and copies it once into its unit |
+
+### 10.2 Visible before durable
+
+A batch can be read by other tasks as soon as it is applied, which is
+before `commit` returns.
+
+```
+ task A:  commit(b) -> applied | ............ log write ............ | durable, returns
+ task B:                         get(k) sees b's value here
+                                 a crash here loses b: it was never durable
+```
+
+- A later **commit** cannot be durable without the earlier one: the log is
+  written in LSN order.
+- A **reader** that will show a value to the outside world waits first:
+  `store.durable(lsn).await`.
+
+A test shows all three points: the value is read while the log write is
+in flight, a crash at that moment loses it, and `durable` waits.
+
+### 10.3 Checkpoint
+
+| Step | What | Why in this order |
+|---|---|---|
+| 1 | `tree.checkpoint_begin()`: pages and bitmap; commits wait from here | The tree it writes is the tree after exactly the batches up to LSN `L` |
+| 2 | `wal.durable(L)` | The checkpoint must never be ahead of the log |
+| 3 | `tree.checkpoint_end(meta)`: the root slot, with `L` and where replay starts | This is the commit point of the checkpoint |
+| 4 | `wal.release(...)` | Only now may the log forget records up to `L` |
+
+### 10.4 Recovery
+
+```
+ open:   superblock ok?
+         tree = the latest checkpoint            (its meta: L and the replay start)
+         log  = replay from that start
+         for each record with LSN > L:           decode -> replay hook(lsn, payload) -> tree.apply
+```
+
+Replay uses the same `apply` as a live commit. There is one way to change
+the tree.
+
+The **payload** of a batch is opaque bytes of the caller. The replay hook
+gets it back for every batch that is applied again, in LSN order. A
+caller keeps its own state (an allocator, say) in step with the tree this
+way.
+
+The **store id** in the configuration must be new for every format. It
+is the log id, so the log of an earlier store on the same device is never
+replayed.
+
+### 10.5 Tests
+
+- The same run of 120 commits with checkpoints is repeated with a crash
+  at write 1, 2, 3, ... (over 100 crash points). After each restart the
+  store holds the commits 1 to m, where m is the number acknowledged or
+  one more, passes `check`, and works on.
+- Five tasks commit while another makes checkpoints, for several seeds:
+  the store, and the store after a restart, equal a model that applied
+  the batches in LSN order.
+- A full log refuses a commit and changes nothing; after a checkpoint the
+  commit fits.

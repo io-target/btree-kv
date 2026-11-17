@@ -4,7 +4,7 @@ use crate::{Device, Error, Geometry, IoResult, Result};
 ///
 /// It lets one device hold several regions (a log and a page area) while each user sees block 0 as its first block
 /// and cannot reach outside its range.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Slice<D> {
     dev: D,
     start: u64,

@@ -229,9 +229,13 @@ for tests and tools), and io_uring for files and block devices.
 | `put`: caller to WAL | 1 | Into the WAL unit buffer |
 | WAL replay | 0 | Records are slices of the read buffer |
 
-- A written key or value is copied **exactly twice** and nowhere else.
+- A written key or value is copied **three times** and nowhere else: into
+  the batch, from the batch into its page, and from the batch into the
+  device buffer of its log unit. (The plan first said twice. That would
+  need the batch buffer itself to go to the device, which needs vectored
+  writes in the device trait; it is left for later.)
 - A batch is encoded once, directly in WAL record format. The tree is
-  changed from that buffer and the WAL gets that buffer.
+  changed from that buffer, and the log takes that buffer by value.
 - A cached read allocates nothing. Tests enforce both with a counting
   allocator.
 - Later and optional: conversions between a device buffer and

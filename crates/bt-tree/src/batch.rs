@@ -82,6 +82,11 @@ impl Batch {
         &self.buf
     }
 
+    /// The whole batch as its buffer, with no copy.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
     /// The operations, in the order they were added.
     pub fn ops(&self) -> Ops<'_> {
         Ops(&self.buf[self.ops_at..])

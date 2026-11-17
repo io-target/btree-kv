@@ -1,0 +1,286 @@
+use super::*;
+use bt_io::sim::{Executor, Rng, SimDevice, block_on, poll_once};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+type Dev = Rc<SimDevice>;
+
+const CFG: Config = Config {
+    page_size: 4096,
+    log_blocks: 2048,
+    id: 1,
+};
+
+fn dev(seed: u64) -> Dev {
+    Rc::new(SimDevice::new(512, 1 << 17, seed))
+}
+
+fn create(d: &Dev) -> Store<Dev> {
+    block_on(Store::create(d.clone(), CFG)).unwrap()
+}
+
+fn open(d: &Dev) -> Store<Dev> {
+    block_on(Store::open(d.clone(), CFG, |_, _| {})).unwrap()
+}
+
+fn key(n: u64) -> Vec<u8> {
+    format!("key{n:06}").into_bytes()
+}
+
+/// A random batch, applied to `model` too.
+fn batch(s: &Store<Dev>, rng: &mut Rng, model: &mut Model, keys: u64) -> Batch {
+    let mut b = s.batch(&[]);
+    for _ in 0..1 + rng.below(6) {
+        let k = key(rng.below(keys));
+        if rng.below(4) == 0 {
+            b.del(&k);
+            model.remove(&k);
+        } else {
+            let v = rng.bytes_below(600);
+            b.put(&k, &v);
+            model.insert(k, v);
+        }
+    }
+    b
+}
+
+fn assert_same(s: &Store<Dev>, model: &Model) {
+    assert_eq!(block_on(s.check()), Ok(model.len()));
+    let mut got = Model::new();
+    let all = |k: &[u8], v: &[u8]| {
+        got.insert(k.to_vec(), v.to_vec());
+        ControlFlow::Continue(())
+    };
+    block_on(s.scan(&mut Cursor::new(b"", None), all)).unwrap();
+    assert_eq!(&got, model);
+}
+
+#[test]
+fn a_committed_batch_survives_a_restart_without_a_checkpoint() {
+    let d = dev(1);
+    let s = create(&d);
+    let (mut rng, mut model) = (Rng::new(1), Model::new());
+    for n in 1..=200 {
+        let b = batch(&s, &mut rng, &mut model, 300);
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+    }
+    assert_eq!(s.checkpointed_lsn(), 0);
+    assert_same(&open(&Rc::new(d.restart())), &model);
+}
+
+#[test]
+fn a_checkpoint_lets_the_log_forget_and_recovery_replays_only_what_is_after_it() {
+    let d = dev(1);
+    let s = create(&d);
+    let (mut rng, mut model) = (Rng::new(2), Model::new());
+    for _ in 0..300 {
+        let b = batch(&s, &mut rng, &mut model, 300);
+        block_on(s.commit(b)).unwrap();
+    }
+    let used = CFG.log_blocks - s.log_free_blocks();
+    block_on(s.checkpoint()).unwrap();
+    assert_eq!(s.checkpointed_lsn(), 300);
+    assert!(s.log_free_blocks() > CFG.log_blocks - used / 10, "the log was released");
+    for n in 0..7u8 {
+        let mut b = s.batch(&[n]);
+        b.put(b"after", &[n]);
+        model.insert(b"after".to_vec(), vec![n]);
+        block_on(s.commit(b)).unwrap();
+    }
+    let mut replayed = Vec::new();
+    let again = block_on(Store::open(d.clone(), CFG, |lsn, payload| {
+        replayed.push((lsn, payload.to_vec()))
+    }))
+    .unwrap();
+    let want: Vec<_> = (0..7u8).map(|n| (301 + u64::from(n), vec![n])).collect();
+    assert_eq!(
+        replayed, want,
+        "the hook gets the payload of each replayed batch, in order"
+    );
+    assert_same(&again, &model);
+    assert_eq!(again.last_lsn(), 307);
+}
+
+#[test]
+fn a_batch_is_visible_before_it_is_durable() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    let mut commit = std::pin::pin!(s.commit(b));
+    assert!(poll_once(commit.as_mut()).is_none(), "the log write is in flight");
+    // another task reads it already
+    assert_eq!(block_on(s.get(b"k")).unwrap().as_deref(), Some(&b"v"[..]));
+    assert_eq!(s.last_lsn(), 1);
+    // a crash now loses it: it was never durable
+    assert_eq!(block_on(open(&Rc::new(d.restart())).get(b"k")), Ok(None));
+    // a reader that must not show it early waits
+    let mut wait = std::pin::pin!(s.durable(1));
+    assert!(poll_once(wait.as_mut()).is_none());
+    assert_eq!(block_on(commit), Ok(1));
+    assert_eq!(block_on(wait), Ok(()));
+    assert_eq!(
+        block_on(open(&Rc::new(d.restart())).get(b"k")).unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+}
+
+/// The same commits and checkpoints, with a crash at the `nth` write. Returns the device after the crash, the model
+/// after each commit, and how many commits were acknowledged; `None` if no crash happened.
+fn crash_run(nth: u64) -> Option<(SimDevice, Vec<Model>, usize)> {
+    let d = dev(nth);
+    let s = create(&d);
+    d.crash_at_write(nth);
+    let (mut rng, mut model) = (Rng::new(3), Model::new());
+    let mut states = vec![model.clone()];
+    let mut acked = 0;
+    for n in 0..120 {
+        let b = batch(&s, &mut rng, &mut model, 200);
+        states.push(model.clone());
+        if block_on(s.commit(b)).is_err() {
+            break;
+        }
+        acked = n + 1;
+        if n % 25 == 24 && block_on(s.checkpoint()).is_err() {
+            break;
+        }
+    }
+    d.is_dead().then(|| (d.restart(), states, acked))
+}
+
+#[test]
+fn a_crash_at_any_write_keeps_every_acknowledged_commit() {
+    let mut crashes = 0;
+    for nth in 1.. {
+        let Some((after, states, acked)) = crash_run(nth) else {
+            break;
+        };
+        crashes += 1;
+        let d = Rc::new(after);
+        let s = open(&d);
+        // the store holds the commits 1..=m for some m: all acknowledged ones, and maybe one that was not
+        let m = s.last_lsn() as usize;
+        assert!(
+            m >= acked && m <= acked + 1,
+            "write {nth}: {acked} acknowledged, {m} recovered"
+        );
+        assert_same(&s, &states[m]);
+        // and it works on: commit, checkpoint, restart
+        let mut model = states[m].clone();
+        let mut rng = Rng::new(nth);
+        for _ in 0..10 {
+            let b = batch(&s, &mut rng, &mut model, 200);
+            block_on(s.commit(b)).unwrap();
+        }
+        block_on(s.checkpoint()).unwrap();
+        assert_same(&open(&d), &model);
+    }
+    assert!(crashes > 100, "{crashes} crash points");
+}
+
+#[test]
+fn commits_in_flight_are_recovered_in_lsn_order() {
+    for seed in 0..10 {
+        let d = dev(seed);
+        let s = create(&d);
+        let log = RefCell::new(Vec::new());
+        let mut ex = Executor::new(seed);
+        for w in 0..5u64 {
+            let (s, log) = (&s, &log);
+            ex.spawn(async move {
+                let mut rng = Rng::new(100 * seed + w);
+                for _ in 0..30 {
+                    let mut scratch = Model::new();
+                    let b = batch(s, &mut rng, &mut scratch, 100);
+                    let copy = b.clone();
+                    let lsn = s.commit(b).await.unwrap();
+                    log.borrow_mut().push((lsn, copy));
+                }
+            });
+        }
+        let s2 = &s;
+        ex.spawn(async move {
+            for _ in 0..4 {
+                s2.checkpoint().await.unwrap();
+                for _ in 0..40 {
+                    s2.get(b"x").await.unwrap();
+                }
+            }
+        });
+        ex.run();
+        drop(ex);
+        let mut log = log.into_inner();
+        log.sort_by_key(|(lsn, _)| *lsn);
+        assert_eq!(
+            log.iter().map(|(lsn, _)| *lsn).collect::<Vec<_>>(),
+            (1..=150).collect::<Vec<_>>()
+        );
+        let mut model = Model::new();
+        for (_, b) in &log {
+            for op in b.ops() {
+                match op {
+                    bt_tree::Op::Put { key, val } => model.insert(key.to_vec(), val.to_vec()),
+                    bt_tree::Op::Del { key } => model.remove(key),
+                };
+            }
+        }
+        assert_same(&s, &model);
+        assert_same(&open(&Rc::new(d.restart())), &model);
+    }
+}
+
+#[test]
+fn a_full_log_refuses_a_commit_and_changes_nothing() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut n = 0u64;
+    let full = loop {
+        let mut b = s.batch(&[]);
+        b.put(&key(n), &[7; 900]);
+        match block_on(s.commit(b)) {
+            Ok(_) => n += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(full, Error::Log(bt_wal::Error::Full));
+    assert_eq!(block_on(s.get(&key(n))), Ok(None), "the refused batch was not applied");
+    assert_eq!(s.last_lsn(), n);
+    block_on(s.checkpoint()).unwrap();
+    let mut b = s.batch(&[]);
+    b.put(&key(n), b"fits now");
+    assert_eq!(block_on(s.commit(b)), Ok(n + 1));
+}
+
+#[test]
+fn open_refuses_a_device_that_is_not_this_store() {
+    let d = dev(1);
+    let not = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(not, Err(Error::NotAStore(_))));
+    create(&d);
+    let other = Config { id: 2, ..CFG };
+    assert!(matches!(
+        block_on(Store::open(d.clone(), other, |_, _| {})),
+        Err(Error::NotAStore(_))
+    ));
+    let small = Config {
+        log_blocks: 1 << 17,
+        ..CFG
+    };
+    assert!(matches!(block_on(Store::create(d, small)), Err(Error::BadConfig(_))));
+}
+
+#[test]
+fn a_new_store_on_an_old_device_does_not_replay_the_old_log() {
+    let d = dev(1);
+    let old = create(&d);
+    let mut b = old.batch(&[]);
+    b.put(b"old", b"1");
+    block_on(old.commit(b)).unwrap();
+    drop(old);
+    let cfg = Config { id: 2, ..CFG };
+    block_on(Store::create(d.clone(), cfg)).unwrap();
+    let new = block_on(Store::open(d, cfg, |_, _| panic!("nothing to replay"))).unwrap();
+    assert_eq!(block_on(new.get(b"old")), Ok(None));
+}
