@@ -14,12 +14,13 @@
 //! [`Store::commit`] returns. A crash in between loses it. A later commit can never be durable without it, but a
 //! reader that shows a value to the outside world should first wait with [`Store::durable`].
 
-use bt_io::{Device, Slice, crc32c};
+use bt_io::{Clock, Device, Event, Slice, crc32c};
 use bt_tree::{Batch, Cursor, Tree};
 use bt_wal::{Lsn, Position, Wal};
 use std::cell::Cell;
 use std::fmt;
 use std::ops::ControlFlow;
+use std::time::Duration;
 
 pub use bt_tree::{Batch as WriteBatch, Cursor as ScanCursor};
 
@@ -83,7 +84,18 @@ pub struct Config {
     pub log_blocks: u64,
     /// A number that is new for every format of the device. It keeps a log of an earlier store from being replayed.
     pub id: u64,
+    /// [`Store::run`] makes a checkpoint when this much time passed since the last one and something changed.
+    pub checkpoint_interval: Duration,
 }
+
+/// [`Store::run`] makes a checkpoint when this share of the log ring is in use.
+const LOG_TRIGGER_PERCENT: u64 = 50;
+/// ... or when this share of the cache is dirty pages.
+const DIRTY_TRIGGER: usize = 8;
+/// A commit waits for a checkpoint when this share of the cache is dirty pages.
+const DIRTY_LIMIT: usize = 2;
+/// How often [`Store::run`] looks.
+const TICK: Duration = Duration::from_millis(10);
 
 const SB_MAGIC: u32 = 0x564b_5442; // "BTKV"
 const SB_VERSION: u32 = 1;
@@ -152,6 +164,11 @@ pub struct Store<D: Device + Clone> {
     /// The LSN the latest checkpoint covers.
     checkpointed: Cell<Lsn>,
     poisoned: Cell<bool>,
+    cfg: Config,
+    /// True while a checkpoint runs; `checkpoint_done` is notified when it ends.
+    checkpointing: Cell<bool>,
+    checkpoint_done: Event,
+    stopped: Cell<bool>,
 }
 
 impl<D: Device + Clone> fmt::Debug for Store<D> {
@@ -192,6 +209,10 @@ impl<D: Device + Clone> Store<D> {
             wal,
             checkpointed: Cell::new(0),
             poisoned: Cell::new(false),
+            cfg,
+            checkpointing: Cell::new(false),
+            checkpoint_done: Event::default(),
+            stopped: Cell::new(false),
         })
     }
 
@@ -239,6 +260,10 @@ impl<D: Device + Clone> Store<D> {
             wal,
             checkpointed: Cell::new(ckpt),
             poisoned: Cell::new(false),
+            cfg,
+            checkpointing: Cell::new(false),
+            checkpoint_done: Event::default(),
+            stopped: Cell::new(false),
         })
     }
 
@@ -268,16 +293,34 @@ impl<D: Device + Clone> Store<D> {
     /// Apply `batch` and make it durable. Returns its LSN.
     ///
     /// The batch is visible to other tasks from the moment it is applied, which is before this call returns.
+    ///
+    /// When the log is full or too many pages are dirty, the call waits for a checkpoint to make room. It never
+    /// fails for that reason, unless the batch is larger than the log can ever hold.
     pub async fn commit(&self, batch: Batch) -> Result<Lsn> {
-        self.usable()?;
         let len = batch.as_bytes().len();
-        // the log must have room in the very step that applies: afterwards it is too late to refuse
-        if !self
-            .tree
-            .apply_if(batch.ops(), || self.wal.check_room(len).is_ok())
-            .await?
-        {
-            return Err(self.wal.check_room(len).expect_err("the log refused").into());
+        loop {
+            self.usable()?;
+            if self.tree.dirty_pages() >= self.cfg.cache_pages / DIRTY_LIMIT {
+                self.checkpoint().await?;
+                continue;
+            }
+            // the log must have room in the very step that applies: afterwards it is too late to refuse
+            if self
+                .tree
+                .apply_if(batch.ops(), || self.wal.check_room(len).is_ok())
+                .await?
+            {
+                break;
+            }
+            match self.wal.check_room(len) {
+                Ok(()) => {}
+                // nothing to release: the record can never fit
+                Err(bt_wal::Error::Full) if self.checkpointed.get() == self.wal.last_lsn() => {
+                    return Err(bt_wal::Error::Full.into());
+                }
+                Err(bt_wal::Error::Full) => self.checkpoint().await?,
+                Err(e) => return Err(e.into()),
+            }
         }
         // no await since the batch was applied: its place in the log is its place in the order of changes
         let lsn = self.or_poison(self.wal.append(batch.into_bytes()).map_err(Error::from))?;
@@ -298,9 +341,21 @@ impl<D: Device + Clone> Store<D> {
 
     /// Make the tree durable up to the latest batch, and let the log forget everything up to it.
     ///
-    /// Reads and commits go on while a checkpoint runs.
+    /// Reads and commits go on while a checkpoint runs. If one is running already, this call waits for it and
+    /// returns: a caller that needs more looks again.
     pub async fn checkpoint(&self) -> Result<()> {
         self.usable()?;
+        if self.checkpointing.replace(true) {
+            self.checkpoint_done.wait().await;
+            return self.usable();
+        }
+        let r = self.checkpoint_now().await;
+        self.checkpointing.set(false);
+        self.checkpoint_done.notify();
+        r
+    }
+
+    async fn checkpoint_now(&self) -> Result<()> {
         // the last batch in the tree the checkpoint writes: noted in the step that freezes the tree
         let frozen = Cell::new(0);
         let begin = self.tree.checkpoint_begin(|| frozen.set(self.wal.last_lsn())).await;
@@ -321,6 +376,44 @@ impl<D: Device + Clone> Store<D> {
         self.checkpointed.set(lsn);
         self.wal.release(start);
         Ok(())
+    }
+
+    /// True when a checkpoint is worth making now: the log is half full, or an eighth of the cache is dirty.
+    fn wants_checkpoint(&self) -> bool {
+        let log_used = self.cfg.log_blocks - self.wal.free_blocks();
+        self.wal.last_lsn() > self.checkpointed.get()
+            && (log_used * 100 >= self.cfg.log_blocks * LOG_TRIGGER_PERCENT
+                || self.tree.dirty_pages() >= self.cfg.cache_pages / DIRTY_TRIGGER)
+    }
+
+    /// The background work of the store: checkpoints when they are due. The caller spawns this on its executor; the
+    /// store itself never spawns anything. It returns after [`Store::stop`], or when the store fails.
+    ///
+    /// A checkpoint is due when the log ring is half full, when an eighth of the cache is dirty pages, or when
+    /// `checkpoint_interval` passed since the last one and something changed. The first bounds recovery time.
+    pub async fn run<C: Clock>(&self, clock: &C) {
+        let mut last = clock.now();
+        while !self.stopped.get() {
+            clock.sleep(TICK).await;
+            let changed = self.wal.last_lsn() > self.checkpointed.get();
+            let timed = changed && clock.now() - last >= self.cfg.checkpoint_interval;
+            if self.wants_checkpoint() || timed {
+                if self.checkpoint().await.is_err() {
+                    return;
+                }
+                last = clock.now();
+            }
+        }
+    }
+
+    /// Make [`Store::run`] return.
+    pub fn stop(&self) {
+        self.stopped.set(true);
+    }
+
+    /// Number of dirty tree pages in memory.
+    pub fn dirty_pages(&self) -> usize {
+        self.tree.dirty_pages()
     }
 
     /// The LSN the latest checkpoint covers.

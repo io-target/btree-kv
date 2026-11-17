@@ -771,3 +771,62 @@ It is best effort by design: a thin leaf whose neighbours are not in
 memory stays thin. In a test, deleting four of every five keys, spread
 evenly so that no leaf empties by itself, gives back over two thirds of
 the pages.
+
+## 15. Background work, triggers and back-pressure
+
+### 15.1 `run`: the store's background task
+
+The store never spawns a task or a thread. The caller spawns
+`store.run(&clock)` on its own executor, and `store.stop()` makes it
+return.
+
+```
+ run:  every 10 ms:
+         log ring half full?                              -> checkpoint
+         an eighth of the cache is dirty pages?           -> checkpoint
+         checkpoint_interval passed and something changed -> checkpoint
+```
+
+| Trigger | Default | What it bounds |
+|---|---|---|
+| Log ring in use | 50 % | Recovery time: replay never reads more than the ring |
+| Dirty pages | 1/8 of the cache | Memory that cannot be evicted |
+| Time since the last checkpoint | `checkpoint_interval` (the caller sets it; 5 s in the tests) | How long an idle store keeps records in the log |
+
+### 15.2 Back-pressure: a commit waits, it does not fail
+
+| Condition | What `commit` does |
+|---|---|
+| The log ring has no room for the batch | Waits for a checkpoint, then tries again |
+| Half the cache is dirty pages | The same |
+| The batch is larger than the log can ever hold | Fails: waiting would not help |
+
+There is no `Busy` error for a caller to handle. Being async is what
+makes this simple: the commit awaits.
+
+A store works without `run`, too: back-pressure alone makes the
+checkpoints, only later than the triggers would.
+
+### 15.3 One checkpoint at a time
+
+`Store::checkpoint` is single-flight. A call that finds a checkpoint
+running waits for it and returns; a caller that needs more room looks
+again. So many commits waiting for room share one checkpoint.
+
+### 15.4 Group commit
+
+Group commit is a property of the log (section 9.3): commits that arrive
+while a unit is being written go out together in the next unit.
+
+### 15.5 Tests
+
+- 4000 commits, several times what the log ring holds, with no call to
+  `checkpoint` and no `run`: none fails, and a restart finds every one.
+- With a cache of 256 pages and random keys, dirty pages never pass half
+  the cache by more than one batch.
+- `run` on a simulated clock: under load the log trigger makes
+  checkpoints; when the load stops the timer makes the last one, the log
+  is empty, and a restart replays nothing.
+
+A simulated sleep with auto-advance gives the other tasks one turn before
+time jumps: without that, a loop of sleeps would never let them run.

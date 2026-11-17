@@ -3,6 +3,7 @@ use bt_io::sim::{Executor, Rng, SimDevice, block_on, poll_once};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Dev = Rc<SimDevice>;
@@ -12,6 +13,7 @@ const CFG: Config = Config {
     cache_pages: 4096,
     log_blocks: 2048,
     id: 1,
+    checkpoint_interval: Duration::from_secs(5),
 };
 
 fn dev(seed: u64) -> Dev {
@@ -234,25 +236,97 @@ fn commits_in_flight_are_recovered_in_lsn_order() {
 }
 
 #[test]
-fn a_full_log_refuses_a_commit_and_changes_nothing() {
+fn a_full_log_makes_a_commit_wait_for_a_checkpoint_and_not_fail() {
     let d = dev(1);
     let s = create(&d);
-    let mut n = 0u64;
-    let full = loop {
+    let mut model = Model::new();
+    // several times what the log ring holds, and nobody calls checkpoint
+    for n in 0..4000u64 {
         let mut b = s.batch(&[]);
-        b.put(&key(n), &[7; 900]);
-        match block_on(s.commit(b)) {
-            Ok(_) => n += 1,
-            Err(e) => break e,
-        }
-    };
-    assert_eq!(full, Error::Log(bt_wal::Error::Full));
-    assert_eq!(block_on(s.get(&key(n))), Ok(None), "the refused batch was not applied");
-    assert_eq!(s.last_lsn(), n);
-    block_on(s.checkpoint()).unwrap();
+        b.put(&key(n % 500), &[n as u8; 900]);
+        model.insert(key(n % 500), vec![n as u8; 900]);
+        assert_eq!(block_on(s.commit(b)), Ok(n + 1));
+    }
+    assert!(
+        s.checkpointed_lsn() > 3000,
+        "checkpoints made room: {}",
+        s.checkpointed_lsn()
+    );
+    assert_same(&open(&Rc::new(d.restart())), &model);
+}
+
+#[test]
+fn a_batch_larger_than_the_log_is_refused() {
+    let small = Config { log_blocks: 300, ..CFG };
+    let s = block_on(Store::create(dev(1), small)).unwrap();
     let mut b = s.batch(&[]);
-    b.put(&key(n), b"fits now");
-    assert_eq!(block_on(s.commit(b)), Ok(n + 1));
+    for n in 0..200 {
+        b.put(&key(n), &[0; 900]);
+    }
+    assert!(matches!(block_on(s.commit(b)), Err(Error::Log(_))));
+    assert_eq!(block_on(s.get(&key(0))), Ok(None));
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    assert_eq!(block_on(s.commit(b)), Ok(1), "the store works on");
+}
+
+#[test]
+fn many_dirty_pages_make_a_commit_wait_for_a_checkpoint() {
+    let cfg = Config {
+        cache_pages: 256,
+        log_blocks: 1 << 15,
+        ..CFG
+    };
+    let s = block_on(Store::create(dev(1), cfg)).unwrap();
+    let mut rng = Rng::new(4);
+    let mut most = 0;
+    for _ in 0..3000 {
+        let mut b = s.batch(&[]);
+        b.put(&key(rng.below(100_000)), &[0; 600]);
+        block_on(s.commit(b)).unwrap();
+        most = most.max(s.dirty_pages());
+    }
+    assert!(most <= 256 / 2 + 8, "{most} dirty pages with a cache of 256");
+    assert!(s.checkpointed_lsn() > 0);
+}
+
+#[test]
+fn run_makes_checkpoints_when_they_are_due() {
+    use bt_io::sim::SimClock;
+    for seed in 0..4 {
+        let d = dev(seed);
+        let s = create(&d);
+        let clock = SimClock::new();
+        clock.set_auto_advance(true);
+        let model = RefCell::new(Model::new());
+        let after_load = std::cell::Cell::new(0);
+        let mut ex = Executor::new(seed);
+        ex.spawn(s.run(&clock));
+        let (s2, model2, clock2, after2) = (&s, &model, &clock, &after_load);
+        ex.spawn(async move {
+            let mut rng = Rng::new(seed);
+            for _ in 0..1500 {
+                let b = batch(s2, &mut rng, &mut model2.borrow_mut(), 300);
+                s2.commit(b).await.unwrap();
+            }
+            after2.set(s2.checkpointed_lsn());
+            // quiet now: the timer makes the last checkpoint
+            while s2.checkpointed_lsn() < s2.last_lsn() {
+                bt_io::sim::yield_now().await;
+            }
+            assert!(clock2.now() >= Duration::from_secs(5));
+            s2.stop();
+        });
+        ex.run();
+        drop(ex);
+        assert!(after_load.get() > 0, "the log trigger made checkpoints under load");
+        assert_eq!(s.checkpointed_lsn(), 1500);
+        assert!(s.log_free_blocks() == CFG.log_blocks, "nothing is left to replay");
+        let mut replayed = 0;
+        let again = block_on(Store::open(Rc::new(d.restart()), CFG, |_, _| replayed += 1)).unwrap();
+        assert_eq!(replayed, 0);
+        assert_same(&again, &model.borrow());
+    }
 }
 
 #[test]

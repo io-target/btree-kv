@@ -329,7 +329,8 @@ impl SimClock {
         SimClock::default()
     }
 
-    /// With auto-advance on, a sleep does not wait: time jumps to the moment the sleep ends.
+    /// With auto-advance on, a sleep does not wait for the test: it gives the other tasks one turn, and then time jumps
+    /// to the moment the sleep ends.
     pub fn set_auto_advance(&self, on: bool) {
         self.auto.set(on);
     }
@@ -356,13 +357,21 @@ impl SimClock {
 struct Sleep<'a> {
     clock: &'a SimClock,
     until: Duration,
+    /// Other tasks had a turn since the sleep began.
+    yielded: bool,
 }
 
 impl Future for Sleep<'_> {
     type Output = ();
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let clock = self.clock;
         if clock.auto.get() && clock.now.get() < self.until {
+            // a sleep always lets the other tasks run once, as a real one would, before time jumps to its end
+            if !self.yielded {
+                self.yielded = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             clock.now.set(self.until);
         }
         if clock.now.get() >= self.until {
@@ -380,7 +389,12 @@ impl Clock for SimClock {
 
     async fn sleep(&self, d: Duration) {
         let until = self.now.get() + d;
-        Sleep { clock: self, until }.await
+        Sleep {
+            clock: self,
+            until,
+            yielded: false,
+        }
+        .await
     }
 }
 
