@@ -643,3 +643,45 @@ commits follow while it is written.
 - In the store: four tasks commit, another makes checkpoints, and the
   device dies at one write (dozens of crash points): after a restart each
   task's keys are a run from 0 that holds every acknowledged commit.
+
+## 12. A bounded cache
+
+`Config::cache_pages` is the most pages to keep in memory (at least 64).
+
+### 12.1 Eviction: CLOCK
+
+```
+ make room before a page comes in:
+
+   hand -> [frame] -> [frame] -> [frame] -> ... round the frames
+
+   dirty, or its buffer is out, or it just came in?   skip
+   used since the hand last passed?                   clear the mark, give it another round
+   else                                               evict it
+```
+
+| Rule | Why |
+|---|---|
+| A dirty page cannot leave | Its only copy is in memory. So the cache may hold more than the limit for a while; a checkpoint brings it back under |
+| A page that just came in cannot leave for `cache_pages / 2` installs | The task that asked for it has not used it yet. Without this, tasks could evict each other's pages for ever |
+| A clean page leaves without touching its parent | The parent holds an address, not a pointer |
+| A page a scan brought in is not marked as used, and a scan does not mark the leaves it reads | A long scan goes through the cache without pushing out the pages of point reads |
+
+### 12.2 Limits that follow
+
+- A batch needs all its pages in memory at once. If it keeps loading
+  pages without getting there, the call ends with `BatchTooLarge` instead
+  of going round for ever. A batch should touch well under half the cache.
+- `Tree::check` needs the whole tree in memory, so the limit does not
+  apply while it runs.
+
+### 12.3 Tests
+
+- With a cache of 64 pages and a tree of well over a thousand keys on
+  three levels, random puts, deletes, reads and checkpoints match a model;
+  after each checkpoint the cache is back under 64 pages.
+- Eight hot keys are read between the steps of a scan of 6000 keys: the
+  scan evicts hundreds of pages, and afterwards the hot keys are read
+  without one device read.
+- A batch with one key in each of hundreds of leaves is refused with
+  `BatchTooLarge` and changes nothing.

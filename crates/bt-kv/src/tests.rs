@@ -9,6 +9,7 @@ type Dev = Rc<SimDevice>;
 
 const CFG: Config = Config {
     page_size: 4096,
+    cache_pages: 4096,
     log_blocks: 2048,
     id: 1,
 };

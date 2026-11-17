@@ -77,6 +77,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Config {
     /// Bytes per tree page.
     pub page_size: usize,
+    /// Most tree pages to keep in memory.
+    pub cache_pages: usize,
     /// Device blocks of the log ring.
     pub log_blocks: u64,
     /// A number that is new for every format of the device. It keeps a log of an earlier store from being replayed.
@@ -167,6 +169,7 @@ impl<D: Device + Clone> Store<D> {
         let lay = Layout::of(&dev, cfg)?;
         let tcfg = bt_tree::Config {
             page_size: cfg.page_size,
+            cache_pages: cfg.cache_pages,
         };
         let wal = Wal::create(
             Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?,
@@ -207,6 +210,7 @@ impl<D: Device + Clone> Store<D> {
         }
         let tcfg = bt_tree::Config {
             page_size: cfg.page_size,
+            cache_pages: cfg.cache_pages,
         };
         let tree = Tree::open(
             Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?,

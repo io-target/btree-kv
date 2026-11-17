@@ -17,6 +17,7 @@ use crate::meta::{self, Slot};
 use crate::page::{self, ChildRef, INTERIOR, LEAF};
 use crate::{Config, Error, Result};
 use bt_io::Device;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 mod scan;
@@ -27,6 +28,8 @@ pub use scan::Cursor;
 pub(crate) struct Want {
     pub child: ChildRef,
     pub level: u8,
+    /// A scan wants it.
+    pub scan: bool,
 }
 
 /// Why a step did not finish: it needs a page, or it failed.
@@ -58,6 +61,10 @@ struct Frame<B> {
     dirty: bool,
     /// The generation in which the page became dirty.
     generation: u64,
+    /// Used since the clock hand last passed: the page gets another round.
+    referenced: Cell<bool>,
+    /// The number of the install that brought the page in from the device; `None` for a page made in memory.
+    installed: Option<u64>,
 }
 
 /// Where a page is right now.
@@ -140,6 +147,13 @@ pub(crate) struct Core<D: Device> {
     generation: u64,
     /// The checkpoint that is being written.
     ckpt: Option<Ckpt<D::Buf>>,
+    /// Most pages to keep in memory. Dirty pages cannot leave, so there may be more for a while.
+    cache_pages: usize,
+    /// The clock hand: the next frame to look at for eviction.
+    hand: usize,
+    /// Counts installs and evictions.
+    installs: u64,
+    evictions: u64,
     /// The interior pages of the latest [`Core::locate`], root first.
     path: Vec<Hop>,
     /// Keys whose delete left an empty leaf; [`Core::finish`] removes those leaves.
@@ -160,6 +174,9 @@ impl<D: Device> Core<D> {
     fn with(dev: D, cfg: Config) -> Result<Self> {
         let bpp = Core::blocks_per_page(&dev, cfg)?;
         let (psz, geo) = (cfg.page_size, dev.geometry());
+        if cfg.cache_pages < 64 {
+            return Err(Error::BadConfig("the cache must hold at least 64 pages"));
+        }
         Ok(Core {
             dev,
             psz,
@@ -178,6 +195,10 @@ impl<D: Device> Core<D> {
             bitmap_head: ChildRef::default(),
             generation: 1,
             ckpt: None,
+            cache_pages: cfg.cache_pages,
+            hand: 0,
+            installs: 0,
+            evictions: 0,
             path: Vec::new(),
             emptied: Vec::new(),
         })
@@ -237,6 +258,17 @@ impl<D: Device> Core<D> {
     /// Pages of the device that are free.
     pub fn free_pages(&self) -> u64 {
         self.alloc.free()
+    }
+
+    pub fn cache_pages(&self) -> usize {
+        self.cache_pages
+    }
+
+    /// Change the cache limit and return the old one. Lowering it evicts as far as pages can leave.
+    pub fn set_cache_pages(&mut self, pages: usize) -> usize {
+        let old = std::mem::replace(&mut self.cache_pages, pages);
+        self.make_room();
+        old
     }
 
     pub fn page_size(&self) -> usize {
@@ -315,6 +347,8 @@ impl<D: Device> Core<D> {
             addr,
             dirty: true,
             generation: self.generation,
+            referenced: Cell::new(true),
+            installed: None,
         })
     }
 
@@ -348,8 +382,28 @@ impl<D: Device> Core<D> {
     /// The frame of the page `child` names, if it is in memory and its buffer is not out for a write.
     fn resident(&self, child: ChildRef, level: u8) -> std::result::Result<u32, Want> {
         match self.map.get(&child.addr) {
+            Some(&f) if self.frame(f).buf.is_some() => {
+                self.frame(f).referenced.set(true);
+                Ok(f)
+            }
+            _ => Err(Want {
+                child,
+                level,
+                scan: false,
+            }),
+        }
+    }
+
+    /// Like [`Core::resident`] for a leaf a scan reads: the use is not noted, so a long scan does not push out the
+    /// pages of point reads.
+    fn resident_for_scan(&self, child: ChildRef) -> std::result::Result<u32, Want> {
+        match self.map.get(&child.addr) {
             Some(&f) if self.frame(f).buf.is_some() => Ok(f),
-            _ => Err(Want { child, level }),
+            _ => Err(Want {
+                child,
+                level: 0,
+                scan: true,
+            }),
         }
     }
 
@@ -380,13 +434,57 @@ impl<D: Device> Core<D> {
         if page::level(p) != want.level {
             return Err(bad("not at the level its parent expects"));
         }
+        self.installs += 1;
+        self.make_room();
         self.add_frame(Frame {
             buf: Some(buf),
             addr,
             dirty: false,
             generation: 0,
+            // a page a scan brought in is not marked as used: it leaves before the pages of point reads
+            referenced: Cell::new(!want.scan),
+            installed: Some(self.installs),
         });
         Ok(())
+    }
+
+    /// Evict pages until there is room for one more, as far as pages can leave.
+    fn make_room(&mut self) {
+        while self.map.len() >= self.cache_pages && self.evict_one() {}
+    }
+
+    /// CLOCK: go round the frames; a page that was used since the hand last passed gets another round, the first one
+    /// that was not is evicted. A page cannot leave while it is dirty, while its buffer is out, or shortly after it
+    /// came in (the task that asked for it has not used it yet). `false`: no page can leave now.
+    fn evict_one(&mut self) -> bool {
+        let n = self.frames.len();
+        let fresh = (self.cache_pages / 2) as u64;
+        for _ in 0..2 * n {
+            let f = self.hand;
+            self.hand = (self.hand + 1) % n;
+            let Some(frame) = &self.frames[f] else {
+                continue;
+            };
+            let just_came = frame.installed.is_some_and(|at| self.installs - at < fresh);
+            if frame.dirty || frame.buf.is_none() || just_came {
+                continue;
+            }
+            if !frame.referenced.replace(false) {
+                self.evict(f as u32);
+                self.evictions += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Number of dirty pages in memory.
+    pub fn dirty_pages(&self) -> usize {
+        self.frames.iter().flatten().filter(|f| f.dirty).count()
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// Forget every clean page, so that the next use loads it again.
@@ -860,6 +958,8 @@ impl<D: Device> Core<D> {
         for addr in ck.retired {
             self.alloc.clear(addr);
         }
+        // the pages it wrote are clean now: back under the limit
+        self.make_room();
     }
 
     // ------------------------------------------------------------ checks

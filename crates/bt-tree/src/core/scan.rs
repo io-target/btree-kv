@@ -55,7 +55,12 @@ impl<D: Device> Core<D> {
                 cur.fence.extend_from_slice(page::key(p, i + 1));
                 has_fence = true;
             }
-            frame = self.resident(page::child(p, i), level - 1)?;
+            let child = page::child(p, i);
+            frame = if level == 1 {
+                self.resident_for_scan(child)?
+            } else {
+                self.resident(child, level - 1)?
+            };
         }
         let p = self.buf(frame);
         let from = page::search(p, &cur.next).unwrap_or_else(|i| i);

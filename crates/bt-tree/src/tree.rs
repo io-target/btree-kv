@@ -21,11 +21,21 @@ use std::ops::ControlFlow;
 pub struct Config {
     /// Bytes per page: a power of two from 4 KiB to 32 KiB, and a whole number of device blocks.
     pub page_size: usize,
+    /// Most pages to keep in memory, at least 64. Dirty pages cannot leave, so there may be more for a while. A
+    /// batch should touch well under half of this.
+    pub cache_pages: usize,
+}
+
+impl Config {
+    pub const DEFAULT: Config = Config {
+        page_size: 8192,
+        cache_pages: 16384,
+    };
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { page_size: 8192 }
+        Config::DEFAULT
     }
 }
 
@@ -223,9 +233,16 @@ impl<D: Device + Clone> Tree<D> {
     /// before any other task can run.
     pub async fn apply_if(&self, ops: Ops<'_>, mut gate: impl FnMut() -> bool) -> Result<bool> {
         self.usable()?;
+        let limit = 4 * self.core.borrow().cache_pages();
+        let mut loads = 0;
         loop {
             if !gate() {
                 return Ok(false);
+            }
+            // every round loads a page; a batch the cache cannot hold would go round for ever
+            loads += 1;
+            if loads > limit {
+                return Err(Error::BatchTooLarge);
             }
             let step = self.core.borrow_mut().apply(ops.clone());
             match step {
@@ -351,21 +368,40 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     /// Walk the whole tree, loading what is not in memory, and check its shape. Returns the number of keys.
+    ///
+    /// The check needs every page in memory at once, so the cache limit does not apply while it runs.
     pub async fn check(&self) -> Result<usize> {
         self.usable()?;
-        loop {
+        let limit = self.core.borrow_mut().set_cache_pages(usize::MAX);
+        let r = loop {
             let step = self.core.borrow().check();
             match step {
-                Ok(keys) => return Ok(keys),
-                Err(Stop::Err(e)) => return Err(e),
-                Err(Stop::Want(want)) => self.make_available(want).await?,
+                Ok(keys) => break Ok(keys),
+                Err(Stop::Err(e)) => break Err(e),
+                Err(Stop::Want(want)) => {
+                    if let Err(e) = self.make_available(want).await {
+                        break Err(e);
+                    }
+                }
             }
-        }
+        };
+        self.core.borrow_mut().set_cache_pages(limit);
+        r
     }
 
     /// Levels of the tree: 1 when the root is a leaf.
     pub fn height(&self) -> u8 {
         self.core.borrow().height()
+    }
+
+    /// Number of dirty pages in memory.
+    pub fn dirty_pages(&self) -> usize {
+        self.core.borrow().dirty_pages()
+    }
+
+    /// Number of pages evicted so far.
+    pub fn evictions(&self) -> u64 {
+        self.core.borrow().evictions()
     }
 
     /// Number of pages in memory.
@@ -388,7 +424,10 @@ pub(crate) mod tests {
     use std::rc::Rc;
 
     pub const PSZ: usize = 4096;
-    const CFG: Config = Config { page_size: PSZ };
+    const CFG: Config = Config {
+        page_size: PSZ,
+        ..Config::DEFAULT
+    };
 
     /// The tree with blocking calls, for tests.
     pub struct T(pub Tree<Rc<SimDevice>>);
@@ -512,12 +551,21 @@ pub(crate) mod tests {
     #[test]
     fn a_bad_page_size_is_refused() {
         for page_size in [1000, 2048, 5000, 65536] {
-            let r = block_on(Tree::create(Rc::new(SimDevice::new(4096, 16, 0)), Config { page_size }));
+            let r = block_on(Tree::create(
+                Rc::new(SimDevice::new(4096, 16, 0)),
+                Config {
+                    page_size,
+                    ..Config::DEFAULT
+                },
+            ));
             assert!(matches!(r, Err(Error::BadConfig(_))), "{page_size}");
         }
         let r = block_on(Tree::create(
             Rc::new(SimDevice::new(8192, 16, 0)),
-            Config { page_size: 4096 },
+            Config {
+                page_size: 4096,
+                ..Config::DEFAULT
+            },
         ));
         assert!(matches!(r, Err(Error::BadConfig(_))), "smaller than a block");
     }
@@ -1052,7 +1100,10 @@ pub(crate) mod tests {
     // ---------------------------------------------------------------- checkpoints
 
     /// Pages of 8 KiB on blocks of 4 KiB: a page is two blocks, so a crash can tear a page and a root slot.
-    const CFG8: Config = Config { page_size: 8192 };
+    const CFG8: Config = Config {
+        page_size: 8192,
+        ..Config::DEFAULT
+    };
 
     /// A tree with one checkpoint (meta "one") and changes on top of it. Returns the model at the checkpoint and
     /// the model with the changes.
@@ -1281,5 +1332,122 @@ pub(crate) mod tests {
             // nothing leaked: most of the 3000 pages are still free
             assert!(t.0.free_pages() > 1500, "free pages: {}", t.0.free_pages());
         }
+    }
+
+    // ---------------------------------------------------------------- a bounded cache
+
+    const SMALL: Config = Config {
+        page_size: PSZ,
+        cache_pages: 64,
+    };
+
+    #[test]
+    fn a_small_cache_evicts_and_the_tree_stays_correct() {
+        for seed in 0..4 {
+            let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));
+            let mut t = T(block_on(Tree::create(dev, SMALL)).unwrap());
+            let mut rng = Rng::new(80 + seed);
+            let mut model = Model::new();
+            let mut most = 0;
+            for round in 0..60 {
+                for _ in 0..150 {
+                    let k = key(rng.below(4000), 8);
+                    match rng.below(4) {
+                        0 => {
+                            block_on(t.0.del(&k)).unwrap();
+                            model.remove(&k);
+                        }
+                        1 => assert_eq!(t.get(&k), model.get(&k).cloned()),
+                        _ => {
+                            let v = rng.bytes_below(700);
+                            t.put(&k, &v).unwrap();
+                            model.insert(k, v);
+                        }
+                    }
+                }
+                t.flush();
+                // clean again: reads bring pages in and must push others out
+                for _ in 0..200 {
+                    let k = key(rng.below(4000), 8);
+                    assert_eq!(t.get(&k), model.get(&k).cloned());
+                    most = most.max(t.0.pages_in_memory());
+                }
+                assert_eq!(t.0.dirty_pages(), 0, "round {round}: dirty pages after a checkpoint");
+                assert!(
+                    t.0.pages_in_memory() <= 64,
+                    "{} pages after reads",
+                    t.0.pages_in_memory()
+                );
+                if round % 20 == 19 {
+                    assert_same(&mut t, &model);
+                }
+            }
+            assert!(
+                most <= 64,
+                "{most} pages in memory after a checkpoint, with a cache of 64"
+            );
+            assert!(t.0.evictions() > 1000, "{} evictions", t.0.evictions());
+            assert!(model.len() > 1000 && t.height() >= 3);
+        }
+    }
+
+    #[test]
+    fn a_long_scan_does_not_push_out_the_pages_of_point_reads() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = T(block_on(Tree::create(dev.clone(), SMALL)).unwrap());
+        for n in 0..6000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = T(block_on(Tree::open(t.reopen().dev(), SMALL)).unwrap());
+        // a small hot set, read often
+        let hot: Vec<_> = (0..8).map(|i| key(700 * i, 8)).collect();
+        let read_hot = |t: &mut T| hot.iter().for_each(|k| assert!(t.get(k).is_some()));
+        for _ in 0..5 {
+            read_hot(&mut t);
+        }
+        // a scan of the whole tree: far more leaves than the cache holds
+        let before = t.0.evictions();
+        let mut cur = Cursor::new(b"", None);
+        let mut n = 0;
+        while !cur.is_done() {
+            n += collect(&mut t, &mut cur, 500).len();
+            read_hot(&mut t);
+        }
+        assert_eq!(n, 6000);
+        assert!(t.0.evictions() - before > 300, "the scan went through the cache");
+        // the hot pages are still there
+        let reads = dev.stats().reads;
+        read_hot(&mut t);
+        assert_eq!(dev.stats().reads, reads, "no hot page was evicted");
+    }
+
+    #[test]
+    fn a_batch_that_the_cache_cannot_hold_is_refused() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = T(block_on(Tree::create(dev, SMALL)).unwrap());
+        for n in 0..6000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = T(block_on(Tree::open(t.reopen().dev(), SMALL)).unwrap());
+        // one key in each of hundreds of leaves
+        let mut b = Batch::new();
+        for n in (0..6000).step_by(10) {
+            b.put(&key(n, 8), b"x");
+        }
+        assert_eq!(t.apply(&b), Err(Error::BatchTooLarge));
+        assert_eq!(t.get(&key(0, 8)), Some(vec![0; 300]), "nothing was applied");
+        let mut small = Batch::new();
+        small.put(&key(0, 8), b"x").put(&key(5000, 8), b"y");
+        assert_eq!(t.apply(&small), Ok(()));
+    }
+
+    #[test]
+    fn a_cache_under_64_pages_is_refused() {
+        let cfg = Config {
+            cache_pages: 63,
+            ..Config::DEFAULT
+        };
+        let r = block_on(Tree::create(Rc::new(SimDevice::new(4096, 1 << 10, 0)), cfg));
+        assert!(matches!(r, Err(Error::BadConfig(_))));
     }
 }
