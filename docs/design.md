@@ -418,3 +418,71 @@ checkpoint.
   pages are freed and used again.
 - With writers, readers and a checkpointer in flight, a copy of the
   device taken after each checkpoint opens to the model of that moment.
+
+## 9. `bt-wal`: the log
+
+A ring of opaque records on a device. The log does not know what a
+record means.
+
+```
+ the ring:   | unit | unit | unit | ........ free ........ | unit | unit |
+                             head ^                   tail ^
+
+ a unit:     header | record | record | ... | padding to a whole block
+ header:     checksum, magic, log id, first LSN, record count, byte count,
+             checksum of the unit before, flags
+ a record:   length | bytes
+```
+
+### 9.1 The API
+
+| Call | Waits? | Meaning |
+|---|---|---|
+| `append(record) -> Lsn` | No | Take the record and give it the next LSN. It is not on the device yet |
+| `durable(lsn).await` | Yes | Return when that record is on the device |
+| `position_after(lsn)` | No | Where replay must start to deliver every record after `lsn` |
+| `release(position)` | No | Give the units before that position back to the ring |
+| `open(dev, id, start, f).await` | Yes | Replay from `start`: `f(lsn, bytes)` for each record, in order |
+
+An LSN is the number of a record: 1, 2, 3, ...
+
+### 9.2 Rules
+
+| Rule | Why |
+|---|---|
+| A unit is one device write, and its checksum covers header and records | A torn unit is simply not a unit |
+| Each unit holds the first LSN it carries and the checksum of the unit before it | Replay follows this chain and stops at the first block that is not the next unit. Old bytes left in the ring can never be taken for it |
+| Every unit holds the log id | A log made by an earlier format of the same device is not replayed |
+| A unit never wraps around the ring's end | If it does not fit there, a pad unit fills the rest and the unit goes to block 0. Reading needs no second I/O |
+| `append` fails with `Full` when the ring has no room | The caller makes a checkpoint and releases old units |
+| After a failed write the log takes nothing more | The caller must reopen |
+
+### 9.3 Group commit
+
+One unit is written at a time. `durable` works like this:
+
+```
+ loop:
+   already durable?          -> return
+   a write is in flight?     -> wait for it, look again
+   else: take the waiting records, write them as one unit, sync, notify
+```
+
+Records appended while a write is in flight wait and go out together in
+the next unit. With 40 tasks committing at once, the tests see fewer than
+20 device writes.
+
+### 9.4 Copies
+
+`append` takes the record buffer by value and keeps it. It is copied
+once, into the device buffer of its unit, when the unit is written.
+
+### 9.5 Tests
+
+- A crash at each of the first 59 writes: replay gives a prefix of what
+  was appended, with every durable record in it, and only whole records.
+- A small ring is written many times over, with releases and restarts in
+  between: replay from the tail gives exactly the live records.
+- A position taken while a unit is being written does not skip that unit.
+- Any flipped byte in the ring ends the replay early, with no panic and no
+  wrong record.

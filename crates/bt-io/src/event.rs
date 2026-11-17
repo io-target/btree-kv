@@ -1,4 +1,4 @@
-//! "Something changed, look again": the one way tasks of a tree wait for each other.
+//! "Something changed, look again": how tasks on one thread wait for each other.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 /// A broadcast with no payload. A task that cannot go on waits for the next [`Event::notify`] and then checks its
 /// condition again.
 #[derive(Debug, Default)]
-pub(crate) struct Event {
+pub struct Event {
     count: Cell<u64>,
     wakers: RefCell<Vec<Waker>>,
 }
@@ -35,7 +35,9 @@ impl Event {
     }
 }
 
-pub(crate) struct Wait<'a> {
+/// The future of [`Event::wait`].
+#[derive(Debug)]
+pub struct Wait<'a> {
     event: &'a Event,
     seen: u64,
 }

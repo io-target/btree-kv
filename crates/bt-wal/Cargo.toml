@@ -1,0 +1,13 @@
+[package]
+name = "bt-wal"
+description = "A write-ahead log of opaque records in a ring on a bt-io device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bt-io = { path = "../bt-io" }
+
+[lints]
+workspace = true

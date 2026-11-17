@@ -9,8 +9,7 @@ engine in Rust. Read it before doing anything: every decision below is
 explained there. `docs/design.md` describes what is built so far.
 
 The code follows the commit order in `docs/plan.md` section 7. Done so
-far: commits 1-2 (`bt-io`, the page format in `bt-tree`). See `git log`
-for the current position; `bt-wal` and `bt-kv` appear at commits 9 and 10.
+far: see `git log` for the current position.
 
 ## Commands
 

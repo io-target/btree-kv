@@ -9,10 +9,9 @@
 use crate::alloc::Bitmap;
 use crate::batch::Batch;
 use crate::core::{Core, Cursor, PageState, Stop, Want};
-use crate::event::Event;
 use crate::meta::{self, Slot};
 use crate::{Error, Result};
-use bt_io::Device;
+use bt_io::{Device, Event};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::ControlFlow;

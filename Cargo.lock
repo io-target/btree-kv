@@ -12,3 +12,10 @@ version = "0.1.0"
 dependencies = [
  "bt-io",
 ]
+
+[[package]]
+name = "bt-wal"
+version = "0.1.0"
+dependencies = [
+ "bt-io",
+]

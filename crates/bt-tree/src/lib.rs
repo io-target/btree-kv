@@ -6,7 +6,6 @@ mod alloc;
 mod batch;
 mod core;
 mod error;
-mod event;
 mod meta;
 pub mod page;
 mod tree;

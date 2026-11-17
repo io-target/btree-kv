@@ -13,6 +13,7 @@
 mod clock;
 mod crc;
 mod device;
+mod event;
 pub mod file;
 pub mod sim;
 mod slice;
@@ -20,4 +21,5 @@ mod slice;
 pub use clock::Clock;
 pub use crc::crc32c;
 pub use device::{Device, Error, Geometry, IoBuf, IoResult, Result};
+pub use event::{Event, Wait};
 pub use slice::Slice;
