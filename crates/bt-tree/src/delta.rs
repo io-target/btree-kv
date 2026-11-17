@@ -10,8 +10,6 @@
 //! An entry belongs to exactly one version of a leaf, its *base*: the page at that address, with that checksum, written
 //! by that checkpoint. A delta page is written once and never appended to.
 //!
-//! Nothing here is used by the tree yet.
-#![allow(dead_code, reason = "used by the next commit: settling leaves at the freeze")]
 
 use crate::page::{self, ChildRef};
 use bt_io::crc32c;
@@ -65,35 +63,26 @@ fn next_change<'a>(b: &mut &'a [u8]) -> Option<Change<'a>> {
     }
 }
 
-/// Apply a list of changes to the leaf `p`: the deletes first, then the puts, so the page does not overflow on the
-/// way. An error means the changes are damaged or do not fit: the page is then in an unknown state and must not be
-/// used.
+/// Apply a list of changes to the leaf `p`. First every changed key is removed, then the puts are inserted: so the
+/// page never holds more than it does at the end, and changes that fit at the end fit on the way. An error means the
+/// changes are damaged or do not fit: the page is then in an unknown state and must not be used.
 pub(crate) fn apply(p: &mut [u8], changes: &[u8]) -> Result<(), &'static str> {
-    for puts in [false, true] {
+    for insert in [false, true] {
         let mut rest = changes;
         while !rest.is_empty() {
             let (key, val) = next_change(&mut rest).ok_or("damaged changes")?;
             if key.len() > page::max_key(p.len()) {
                 return Err("a key is too long");
             }
-            match (puts, val) {
-                (false, None) => {
-                    if let Ok(i) = page::search(p, key) {
-                        page::remove(p, i);
-                    }
-                }
-                (true, Some(val)) => {
-                    let at = match page::search(p, key) {
-                        Ok(i) => {
-                            page::remove(p, i);
-                            i
-                        }
-                        Err(i) => i,
-                    };
-                    if !page::insert_leaf(p, at, key, val) {
+            match (insert, page::search(p, key), val) {
+                (false, Ok(i), _) => page::remove(p, i),
+                (true, Err(i), Some(val)) => {
+                    if !page::insert_leaf(p, i, key, val) {
                         return Err("the changes do not fit the page");
                     }
                 }
+                // a key that is put twice in one list: the entry is damaged
+                (true, Ok(_), Some(_)) => return Err("a key is changed twice"),
                 _ => {}
             }
         }
@@ -239,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn deletes_come_first_so_a_full_page_can_swap_its_entries() {
+    fn removals_come_first_so_a_full_page_can_swap_and_resize_its_entries() {
         let mut model = BTreeMap::new();
         for k in 0..4u8 {
             model.insert(vec![k], vec![k; 900]);
@@ -251,6 +240,12 @@ mod tests {
         push_del(&mut changes, &[0]);
         assert_eq!(apply(&mut p, &changes), Ok(()));
         assert_eq!(content(&p).keys().cloned().collect::<Vec<_>>(), [[1], [2], [3], [9]]);
+        // one value grows and another shrinks: the growing one is listed first
+        let mut changes = Vec::new();
+        push_put(&mut changes, &[1], &[1; 1700]);
+        push_put(&mut changes, &[2], &[2; 100]);
+        assert_eq!(apply(&mut p, &changes), Ok(()));
+        assert_eq!(content(&p)[&vec![1u8]].len(), 1700);
     }
 
     #[test]

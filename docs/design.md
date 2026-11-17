@@ -940,3 +940,78 @@ Tests: applying random net changes to a leaf equals a model; a full page
 swaps an entry; fuzzed changes and fuzzed delta pages never panic; a
 delta page is accepted only as the page that was named; a version 1 slot
 opens.
+
+## 20. Leaf deltas: settling at the freeze (17b)
+
+A leaf with a small change is no longer written whole. The checkpoint
+writes only the change, as a delta entry.
+
+### 20.1 In memory
+
+| New state | Meaning |
+|---|---|
+| `base` of a frame | The version of the page on the device that the page in memory builds on: address, checksum, checkpoint number. Set when a page is installed and when a checkpoint writes it from memory. Lost when the page is copied aside for a running checkpoint |
+| `whole` | The page must be written whole. Set by a split, a merge, an unlink, a range delete, or a new child |
+| `log` | For a dirty leaf with a base: the keys that puts and deletes changed |
+| Chains | For each leaf version, its delta entries in order. All in memory, under `Config::delta_cap` (16 MiB by default; 0 turns deltas off) |
+
+### 20.2 The freeze settles
+
+`freeze` first walks the dirty pages, children before parents:
+
+```
+ leaf:      has a base, not `whole`, and its changes fit?
+              -> build the entry (for each key in the log: its value now, or "gone")
+              -> go back to the base address; clean again; the unused new address is free
+ interior:  has a base, not `whole`, and no child will be written?
+              -> go back to the base address; clean again
+ otherwise: the checkpoint writes the page, as before
+```
+
+"Fit" means: the entry is at most a quarter page, the chain at most half a
+page, all chains under the cap, the delta pages under their bound (four
+times the cap, and a sixteenth of the device), and the device not nearly
+full. Going back restores the parent's entry to exactly the base address
+and checksum, and takes the base address out of the retired set. All of
+this happens before the freeze copies the bitmap, so the checkpoint's
+bitmap is right.
+
+The entries are packed into delta pages. If the set of delta pages
+changed, a new directory is written too (a chain of pages in the format
+of the bitmap chain, named by the root slot).
+
+### 20.3 The rest of the life
+
+| Event | What happens |
+|---|---|
+| A checkpoint writes | Tree pages, then delta pages and directory, then the bitmap, then the root slot |
+| A leaf is loaded | Its base is checked against its parent; then the chain written for exactly that version is applied. A settled leaf is clean, so it can be evicted and loaded again |
+| A leaf version's address is freed | Its chain dies. A delta page with no live entry is retired |
+| Open | The directory and every delta page are read; entries of free addresses are skipped |
+
+Applying a chain entry first removes every changed key and then inserts
+the puts, so the page never holds more on the way than at the end.
+
+### 20.4 Tests and first numbers
+
+All earlier tests run with deltas on, including the crash-at-every-write
+tests of the tree and of the store, checkpoints beside changes, range
+deletes and the small cache. New: a hundred small changes cost far less
+than a hundred leaves, and read back from memory, after eviction and
+after a restart; a lost write of a delta page is found at open; deltas
+off writes whole leaves as before.
+
+The benchmark of section 18, tree bytes per update:
+
+| Run | Cache | Before | With deltas |
+|---|---|---|---|
+| Overwrite, uniform | larger than the tree | 10215 | 6631 |
+| Overwrite, skewed | larger than the tree | 3956 | 2599 |
+| Overwrite, uniform | a quarter of the tree | 24609 | 10524 |
+| Overwrite, skewed | a quarter of the tree | 9498 | 4965 |
+
+Better, but not yet the plan's aim of under 3 KiB for the uniform run in
+the cache. Two known reasons, both the next steps of the plan: delta
+pages are not cleaned yet, so dead entries keep pages alive until the
+bound refuses new entries (17c); and the cap is still the default for
+every store size (17d).

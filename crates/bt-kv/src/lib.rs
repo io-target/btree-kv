@@ -198,6 +198,7 @@ impl<D: Device + Clone> Store<D> {
         let tcfg = bt_tree::Config {
             page_size: cfg.page_size,
             cache_pages: cfg.cache_pages,
+            ..bt_tree::Config::DEFAULT
         };
         let wal = Wal::create(
             Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?,
@@ -243,6 +244,7 @@ impl<D: Device + Clone> Store<D> {
         let tcfg = bt_tree::Config {
             page_size: cfg.page_size,
             cache_pages: cfg.cache_pages,
+            ..bt_tree::Config::DEFAULT
         };
         let tree = Tree::open(
             Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?,

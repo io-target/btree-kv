@@ -13,12 +13,13 @@
 
 use crate::alloc::Bitmap;
 use crate::batch::{Op, Ops};
+use crate::delta;
 use crate::meta::{self, Slot};
 use crate::page::{self, ChildRef, INTERIOR, LEAF};
 use crate::{Config, Error, Result};
 use bt_io::Device;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod scan;
 pub use scan::Cursor;
@@ -65,7 +66,46 @@ struct Frame<B> {
     referenced: Cell<bool>,
     /// The number of the install that brought the page in from the device; `None` for a page made in memory.
     installed: Option<u64>,
+    /// The version of the page on the device, if there is one that the page in memory still builds on.
+    base: Option<Base>,
+    /// The page must be written whole: it changed in a way a delta entry cannot carry (a leaf), or its own content
+    /// changed and not only the name of a child (an interior page).
+    whole: bool,
+    /// For a dirty leaf with a base: the keys that puts and deletes changed.
+    log: Vec<Vec<u8>>,
 }
+
+/// A version of a page on the device: where it is, its checksum, and the number of the checkpoint that wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Base {
+    pub at: ChildRef,
+    pub checkpoint: u64,
+}
+
+/// The delta entries of one leaf version, in the order they were written.
+#[derive(Debug)]
+struct Chain {
+    base: Base,
+    /// The changes of each entry, and the delta page that holds it.
+    entries: Vec<(Vec<u8>, u64)>,
+    bytes: usize,
+}
+
+/// A delta page on the device.
+#[derive(Clone, Copy, Debug)]
+struct DeltaPage {
+    crc: u32,
+    /// The checkpoint that wrote it: entries apply in this order.
+    checkpoint: u64,
+    /// Entries whose leaf version is still on the device.
+    live: u32,
+}
+
+/// A delta page being filled: its buffer, the bytes in use, and its entries.
+type OpenDeltaPage<B> = (B, usize, Vec<(Base, Vec<u8>)>);
+
+/// What a delta page read at open holds: where it is, and its entries (base and changes).
+pub(crate) type LoadedDeltas = Vec<(ChildRef, u64, Vec<(Base, Vec<u8>)>)>;
 
 /// Where a page is right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +138,8 @@ struct Ckpt<B> {
     generation: u64,
     /// Its pages, every child before its parent, the root last.
     order: Vec<Frozen>,
+    /// Its delta pages and directory pages, ready to write.
+    extra: Vec<(u64, B)>,
     /// Copies of pages that changed or were dropped after the freeze, before the checkpoint wrote them.
     images: HashMap<u64, B>,
     /// The pages in use at the freeze.
@@ -134,7 +176,18 @@ pub(crate) struct Core<D: Device> {
     alloc: Bitmap,
     /// Pages the tree no longer uses but the latest checkpoint still does. They are free once the next checkpoint is
     /// durable.
-    retired: Vec<u64>,
+    retired: HashSet<u64>,
+    /// The delta chains, by the address of their leaf version. Usually one per address.
+    chains: HashMap<u64, Vec<Chain>>,
+    chain_bytes: usize,
+    /// Most bytes of chains to keep in memory; 0 turns leaf deltas off.
+    delta_cap: usize,
+    /// The delta pages on the device, and the pages of their directory.
+    dpages: HashMap<u64, DeltaPage>,
+    dir: Vec<u64>,
+    dir_head: ChildRef,
+    /// The set of delta pages changed since the directory was written.
+    dir_dirty: bool,
     /// The bitmap pages of the latest checkpoint.
     chain: Vec<u64>,
     /// The number of the latest checkpoint.
@@ -147,6 +200,8 @@ pub(crate) struct Core<D: Device> {
     generation: u64,
     /// The checkpoint that is being written.
     ckpt: Option<Ckpt<D::Buf>>,
+    /// Bytes of delta entries built in the freeze that is running.
+    pending: usize,
     /// Subtrees a range delete unlinked: their pages are still in use until [`Core::reap`] has gone through them.
     dead: Vec<(ChildRef, u8)>,
     /// Dead subtrees that could not be read: their pages stay in use until a repair.
@@ -194,13 +249,21 @@ impl<D: Device> Core<D> {
             root: ChildRef::default(),
             height: 1,
             alloc: Bitmap::new(geo.blocks / bpp),
-            retired: Vec::new(),
+            retired: HashSet::new(),
+            chains: HashMap::new(),
+            chain_bytes: 0,
+            delta_cap: cfg.delta_cap,
+            dpages: HashMap::new(),
+            dir: Vec::new(),
+            dir_head: ChildRef::default(),
+            dir_dirty: false,
             chain: Vec::new(),
             seq: 0,
             meta: Vec::new(),
             bitmap_head: ChildRef::default(),
             generation: 1,
             ckpt: None,
+            pending: 0,
             dead: Vec::new(),
             leaked: 0,
             cache_pages: cfg.cache_pages,
@@ -244,7 +307,15 @@ impl<D: Device> Core<D> {
     }
 
     /// The tree of the checkpoint that `slot` describes. Its pages are loaded when they are needed.
-    pub fn load(dev: D, cfg: Config, slot: Slot, alloc: Bitmap, chain: Vec<u64>) -> Result<Self> {
+    pub fn load(
+        dev: D,
+        cfg: Config,
+        slot: Slot,
+        alloc: Bitmap,
+        chain: Vec<u64>,
+        dir: Vec<u64>,
+        mut deltas: LoadedDeltas,
+    ) -> Result<Self> {
         let mut t = Core::with(dev, cfg)?;
         let used = |a: u64| alloc.is_set(a);
         if slot.pages != t.pages || alloc.pages() != t.pages || !used(0) || !used(1) || !used(slot.root.addr) {
@@ -252,7 +323,58 @@ impl<D: Device> Core<D> {
         }
         (t.root, t.height, t.seq, t.bitmap_head) = (slot.root, slot.height, slot.seq, slot.bitmap);
         (t.alloc, t.chain, t.meta) = (alloc, chain, slot.meta);
+        (t.dir, t.dir_head) = (dir, slot.deltas);
+        // the chains, in the order their entries were written
+        deltas.sort_by_key(|(at, checkpoint, _)| (*checkpoint, at.addr));
+        for (at, checkpoint, entries) in deltas {
+            let mut live = 0;
+            for (base, changes) in entries {
+                // a leaf version whose address is free is gone, and its entries with it
+                if t.alloc.is_set(base.at.addr) {
+                    t.chain_add(base, changes, at.addr);
+                    live += 1;
+                }
+            }
+            if live > 0 {
+                t.dpages.insert(
+                    at.addr,
+                    DeltaPage {
+                        crc: at.crc,
+                        checkpoint,
+                        live,
+                    },
+                );
+            } else {
+                t.retired.insert(at.addr);
+                t.dir_dirty = true;
+            }
+        }
         Ok(t)
+    }
+
+    /// Remember an entry of the chain of `base`, held by the delta page at `page`.
+    fn chain_add(&mut self, base: Base, changes: Vec<u8>, page: u64) {
+        self.chain_bytes += changes.len();
+        let chains = self.chains.entry(base.at.addr).or_default();
+        let at = chains.iter().position(|c| c.base == base).unwrap_or_else(|| {
+            chains.push(Chain {
+                base,
+                entries: Vec::new(),
+                bytes: 0,
+            });
+            chains.len() - 1
+        });
+        chains[at].bytes += changes.len();
+        chains[at].entries.push((changes, page));
+    }
+
+    /// Bytes of the chain of `base`.
+    fn chain_len(&self, base: Base) -> usize {
+        let chain = self
+            .chains
+            .get(&base.at.addr)
+            .and_then(|v| v.iter().find(|c| c.base == base));
+        chain.map_or(0, |c| c.bytes)
     }
 
     pub fn height(&self) -> u8 {
@@ -364,6 +486,9 @@ impl<D: Device> Core<D> {
             generation: self.generation,
             referenced: Cell::new(true),
             installed: None,
+            base: None,
+            whole: false,
+            log: Vec::new(),
         })
     }
 
@@ -377,12 +502,12 @@ impl<D: Device> Core<D> {
             // the running checkpoint still writes it: it keeps the image, and the next checkpoint frees the page
             let ck = self.ckpt.as_mut().expect("a checkpoint is running");
             ck.images.insert(frame.addr, frame.buf.expect("the page is in memory"));
-            self.retired.push(frame.addr);
+            self.retired.insert(frame.addr);
         } else if frame.dirty {
             // it got this address after the latest freeze and was never written there
             self.alloc.clear(frame.addr);
         } else {
-            self.retired.push(frame.addr);
+            self.retired.insert(frame.addr);
         }
     }
 
@@ -432,7 +557,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Take a page read from the device into memory, after checking it against what its parent says about it.
-    pub fn install(&mut self, want: Want, buf: D::Buf) -> Result<()> {
+    pub fn install(&mut self, want: Want, mut buf: D::Buf) -> Result<()> {
         let addr = want.child.addr;
         if self.map.contains_key(&addr) {
             return Ok(());
@@ -449,6 +574,16 @@ impl<D: Device> Core<D> {
         if page::level(p) != want.level {
             return Err(bad("not at the level its parent expects"));
         }
+        let base = Base {
+            at: want.child,
+            checkpoint: page::lsn(p),
+        };
+        // the leaf is this version plus the entries written for exactly this version
+        if let Some(chain) = self.chains.get(&addr).and_then(|v| v.iter().find(|c| c.base == base)) {
+            for (changes, _) in &chain.entries {
+                delta::apply(buf.as_mut(), changes).map_err(bad)?;
+            }
+        }
         self.installs += 1;
         self.make_room();
         self.add_frame(Frame {
@@ -459,6 +594,9 @@ impl<D: Device> Core<D> {
             // a page a scan brought in is not marked as used: it leaves before the pages of point reads
             referenced: Cell::new(!want.scan),
             installed: Some(self.installs),
+            base: Some(base),
+            whole: false,
+            log: Vec::new(),
         });
         Ok(())
     }
@@ -570,6 +708,10 @@ impl<D: Device> Core<D> {
                 .expect("a checkpoint is running")
                 .images
                 .insert(old, copy);
+            // the copy is written at the old address; the page in memory no longer builds on a version on the device
+            let frame = self.frame_mut(f);
+            (frame.base, frame.whole) = (None, false);
+            frame.log.clear();
         }
         let new = self.alloc_addr();
         let generation = self.generation;
@@ -577,7 +719,7 @@ impl<D: Device> Core<D> {
         (frame.addr, frame.dirty, frame.generation) = (new, true, generation);
         self.map.remove(&old);
         self.map.insert(new, f);
-        self.retired.push(old);
+        self.retired.insert(old);
         let named = self.child_ref(f);
         match parent {
             None => self.root = named,
@@ -733,6 +875,9 @@ impl<D: Device> Core<D> {
             for i in (from..to).rev() {
                 page::remove(self.buf_mut(f), i);
             }
+            if to > from {
+                self.frame_mut(f).whole = true;
+            }
             if to > from && page::nslots(self.buf(f)) == 0 && self.height > 1 {
                 // `finish` finds this leaf again on the way to `a` or to `b`
                 self.emptied.push(if low { a.to_vec() } else { b.to_vec() });
@@ -746,6 +891,9 @@ impl<D: Device> Core<D> {
         // every child on a side without an edge, lies wholly inside the range.
         let (i, j) = (low.then(|| page::route(p, a)), high.then(|| page::route(p, b)));
         let (first, last) = (i.map_or(0, |i| i + 1), j.unwrap_or(n));
+        if first < last {
+            self.frame_mut(f).whole = true;
+        }
         for c in (first..last).rev() {
             self.dead.push((page::child(self.buf(f), c), level - 1));
             page::remove(self.buf_mut(f), c);
@@ -777,7 +925,7 @@ impl<D: Device> Core<D> {
                     }
                     self.drop_page(f);
                 }
-                None if level == 0 => self.retired.push(child.addr),
+                None if level == 0 => drop(self.retired.insert(child.addr)),
                 _ => {
                     self.dead.push((child, level));
                     return Some(Want {
@@ -796,7 +944,7 @@ impl<D: Device> Core<D> {
     pub fn forget_dead(&mut self, addr: u64) {
         if let Some(i) = self.dead.iter().position(|(child, _)| child.addr == addr) {
             self.dead.swap_remove(i);
-            self.retired.push(addr);
+            self.retired.insert(addr);
             self.leaked += 1;
         }
     }
@@ -816,6 +964,7 @@ impl<D: Device> Core<D> {
             Err(i) => i,
         };
         if page::insert_leaf(p, at, key, val) {
+            self.log_key(leaf, key);
             return;
         }
         let right = self.split_page(leaf);
@@ -831,6 +980,7 @@ impl<D: Device> Core<D> {
     fn split_page(&mut self, left: u32) -> u32 {
         let (kind, level) = (page::kind(self.buf(left)), page::level(self.buf(left)));
         let right = self.new_page(kind, level);
+        self.frame_mut(left).whole = true;
         let [l, r] = self
             .frames
             .get_disjoint_mut([left as usize, right as usize])
@@ -855,6 +1005,7 @@ impl<D: Device> Core<D> {
             return;
         }
         let Hop { frame: parent, index } = self.path[depth - 1];
+        self.frame_mut(parent).whole = true;
         if page::insert_child(self.buf_mut(parent), index + 1, sep, right_ref) {
             return;
         }
@@ -875,6 +1026,7 @@ impl<D: Device> Core<D> {
         let i = page::search(p, key).expect("the key is there");
         page::remove(p, i);
         let (left, used) = (page::nslots(p), page::used(p));
+        self.log_key(leaf, key);
         if self.height == 1 {
             return;
         }
@@ -882,6 +1034,14 @@ impl<D: Device> Core<D> {
             self.emptied.push(key.to_vec());
         } else if used < Self::thin(self.psz) {
             self.thinned.push(key.to_vec());
+        }
+    }
+
+    /// Note that a put or delete changed `key` in the leaf `f`: it goes into the delta entry if the leaf settles.
+    fn log_key(&mut self, f: u32, key: &[u8]) {
+        let frame = self.frame_mut(f);
+        if frame.base.is_some() && !frame.whole {
+            frame.log.push(key.to_vec());
         }
     }
 
@@ -934,6 +1094,8 @@ impl<D: Device> Core<D> {
             let (lf, rf) = if l == index { (leaf, of) } else { (of, leaf) };
             // the left page takes the entries; the right page and its entry in the parent go
             self.touch(lf, Some((parent, l)));
+            self.frame_mut(lf).whole = true;
+            self.frame_mut(parent).whole = true;
             let [left, right] = self
                 .frames
                 .get_disjoint_mut([lf as usize, rf as usize])
@@ -978,6 +1140,7 @@ impl<D: Device> Core<D> {
         for depth in (0..self.path.len()).rev() {
             self.drop_page(f);
             let Hop { frame: parent, index } = self.path[depth];
+            self.frame_mut(parent).whole = true;
             let p = self.buf_mut(parent);
             page::remove(p, index);
             if page::nslots(p) > 0 {
@@ -999,7 +1162,9 @@ impl<D: Device> Core<D> {
 
     /// Pages kept back so that a checkpoint can always write its bitmap.
     fn ckpt_reserve(&self) -> u64 {
-        2 * self.alloc.to_bytes().len().div_ceil(meta::bits_per_page(self.psz)) as u64
+        // twice the bitmap, twice the directory of the delta pages, and one delta page
+        let dir = (self.dpages.len() + 64) * 20 / meta::bits_per_page(self.psz) + 1;
+        2 * self.alloc.to_bytes().len().div_ceil(meta::bits_per_page(self.psz)) as u64 + 2 * dir as u64 + 1
     }
 
     /// Start a checkpoint: from this step on it owns the tree as it is now. Returns how many pages it will write.
@@ -1009,15 +1174,24 @@ impl<D: Device> Core<D> {
     pub fn freeze(&mut self) -> usize {
         assert!(self.ckpt.is_none(), "one checkpoint at a time");
         assert!(self.dead.is_empty(), "dead subtrees are given up before a freeze");
-        // the dirty pages, every child before its parent, the root last
+        // settle what can settle: afterwards those pages are clean, at their old addresses
+        let mut entries = Vec::new();
+        self.pending = 0;
+        if let Some(&root) = self.map.get(&self.root.addr)
+            && self.frame(root).dirty
+        {
+            self.settle(root, None, &mut entries);
+        }
+        let extra = self.delta_pages(entries);
+        // the dirty pages that are left, every child before its parent, the root last
         let mut order = Vec::new();
         if let Some(&root) = self.map.get(&self.root.addr)
             && self.frame(root).dirty
         {
             self.dirty_below(root, None, &mut order);
         }
-        let mut retired = std::mem::take(&mut self.retired);
-        let clean = order.is_empty() && retired.is_empty() && self.seq > 0;
+        let mut retired: Vec<u64> = std::mem::take(&mut self.retired).into_iter().collect();
+        let clean = order.is_empty() && retired.is_empty() && extra.is_empty() && self.seq > 0;
         if !clean {
             // a new bitmap will be written: the pages of the old one are free once this checkpoint is durable
             retired.extend(std::mem::take(&mut self.chain));
@@ -1025,6 +1199,7 @@ impl<D: Device> Core<D> {
         let ckpt = Ckpt {
             generation: self.generation,
             order,
+            extra,
             images: HashMap::new(),
             bitmap: self.alloc.clone(),
             retired,
@@ -1036,6 +1211,166 @@ impl<D: Device> Core<D> {
         let pages = ckpt.order.len();
         self.ckpt = Some(ckpt);
         pages
+    }
+
+    /// Decide, for the dirty page in frame `f` and the dirty pages below it, whether the checkpoint writes it.
+    /// Returns `true` if it does.
+    ///
+    /// A page that is not written goes back to its base: its old address, which is still on the device. A leaf does
+    /// that when its changes fit a delta entry, which is added to `entries`. An interior page does it when it has no
+    /// change of its own and none of its children is written. The new address the page had was never written and is
+    /// free again.
+    fn settle(&mut self, f: u32, parent: Option<(u32, usize)>, entries: &mut Vec<(Base, Vec<u8>)>) -> bool {
+        let mut child_written = false;
+        let leaf = page::is_leaf(self.buf(f));
+        if !leaf {
+            for i in 0..page::nslots(self.buf(f)) {
+                let addr = page::child(self.buf(f), i).addr;
+                if let Some(&c) = self.map.get(&addr)
+                    && self.frame(c).dirty
+                {
+                    child_written |= self.settle(c, Some((f, i)), entries);
+                }
+            }
+        }
+        let frame = self.frame(f);
+        let Some(base) = frame.base else {
+            return true;
+        };
+        if frame.whole || child_written {
+            return true;
+        }
+        let mut changes = Vec::new();
+        if leaf && !frame.log.is_empty() {
+            // the net change of every key that was touched: its value now, or that it is gone
+            let mut keys: Vec<&[u8]> = frame.log.iter().map(Vec::as_slice).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            let p = self.buf(f);
+            for key in keys {
+                match page::search(p, key) {
+                    Ok(i) => delta::push_put(&mut changes, key, page::value(p, i)),
+                    Err(_) => delta::push_del(&mut changes, key),
+                }
+            }
+            if !self.delta_room(base, changes.len()) {
+                return true;
+            }
+        }
+        let new = frame.addr;
+        let frame = self.frame_mut(f);
+        (frame.addr, frame.dirty) = (base.at.addr, false);
+        frame.log.clear();
+        self.map.remove(&new);
+        self.map.insert(base.at.addr, f);
+        self.alloc.clear(new);
+        self.retired.remove(&base.at.addr);
+        match parent {
+            None => self.root = base.at,
+            Some((pf, index)) => page::set_child(self.buf_mut(pf), index, base.at),
+        }
+        if !changes.is_empty() {
+            self.pending += changes.len();
+            entries.push((base, changes));
+        }
+        false
+    }
+
+    /// May a leaf version get one more delta entry of `len` bytes? One entry up to a quarter page, a chain up to half
+    /// a page, all chains under the cap, the delta pages under their bound, and space left on the device.
+    fn delta_room(&self, base: Base, len: usize) -> bool {
+        let max_pages = (4 * self.delta_cap / self.psz).min(self.pages as usize / 16);
+        len <= self.psz / 4
+            && self.chain_len(base) + len <= self.psz / 2
+            && self.chain_bytes + self.pending + len <= self.delta_cap
+            && self.dpages.len() + self.pending / self.psz < max_pages
+            && self.alloc.free() > self.ckpt_reserve() + 64
+    }
+
+    /// Pack the entries of a freeze into delta pages, and write the directory if the set of delta pages changed.
+    /// Returns the pages to write. Their addresses are in use from now on.
+    fn delta_pages(&mut self, entries: Vec<(Base, Vec<u8>)>) -> Vec<(u64, D::Buf)> {
+        let mut out = Vec::new();
+        let mut open: Option<OpenDeltaPage<D::Buf>> = None;
+        for (base, changes) in entries {
+            let entry = delta::Entry {
+                base: base.at,
+                checkpoint: base.checkpoint,
+                changes: &changes,
+            };
+            let fits = open
+                .as_mut()
+                .is_some_and(|(buf, used, _)| delta::append(buf.as_mut(), used, entry));
+            if !fits {
+                if let Some(full) = open.take() {
+                    out.push(self.seal_delta_page(full));
+                }
+                let mut buf = self.dev.alloc(self.psz);
+                let mut used = delta::start(buf.as_mut());
+                assert!(
+                    delta::append(buf.as_mut(), &mut used, entry),
+                    "an entry is at most a quarter page"
+                );
+                open = Some((buf, used, Vec::new()));
+            }
+            open.as_mut().expect("a page is open").2.push((base, changes));
+        }
+        if let Some(last) = open {
+            out.push(self.seal_delta_page(last));
+        }
+        if !out.is_empty() || self.dir_dirty {
+            // the directory: every delta page with its checksum and checkpoint, as a chain of pages
+            self.retired.extend(std::mem::take(&mut self.dir));
+            let mut list: Vec<_> = self
+                .dpages
+                .iter()
+                .map(|(&addr, d)| (d.checkpoint, addr, d.crc))
+                .collect();
+            list.sort_unstable();
+            let bytes: Vec<u8> = list
+                .iter()
+                .flat_map(|&(c, a, crc)| {
+                    c.to_le_bytes()
+                        .into_iter()
+                        .chain(a.to_le_bytes())
+                        .chain(crc.to_le_bytes())
+                })
+                .collect();
+            let per_page = meta::bits_per_page(self.psz) / 20 * 20;
+            self.dir = (0..bytes.len().div_ceil(per_page)).map(|_| self.alloc_addr()).collect();
+            let mut next = ChildRef::default();
+            for (i, part) in bytes.chunks(per_page).enumerate().rev() {
+                let addr = self.dir[i];
+                let mut buf = self.dev.alloc(self.psz);
+                let crc = meta::encode_bits(buf.as_mut(), addr, next, part);
+                next = ChildRef { addr, crc };
+                out.push((addr, buf));
+            }
+            self.dir_head = next;
+            self.dir_dirty = false;
+        }
+        out
+    }
+
+    /// Give a full delta page its address, and remember its entries in their chains.
+    fn seal_delta_page(&mut self, (mut buf, used, entries): OpenDeltaPage<D::Buf>) -> (u64, D::Buf) {
+        let addr = self.alloc_addr();
+        let crc = delta::seal(buf.as_mut(), addr, used);
+        let page = DeltaPage {
+            crc,
+            checkpoint: self.seq + 1,
+            live: entries.len() as u32,
+        };
+        self.dpages.insert(addr, page);
+        for (base, changes) in entries {
+            self.chain_add(base, changes, addr);
+        }
+        (addr, buf)
+    }
+
+    /// The delta pages and directory pages of the running checkpoint, to write before the bitmap.
+    pub fn ckpt_extra_pages(&mut self) -> Vec<(u64, D::Buf)> {
+        std::mem::take(&mut self.ckpt.as_mut().expect("a checkpoint is running").extra)
     }
 
     fn dirty_below(&self, frame: u32, parent: Option<(u64, usize)>, order: &mut Vec<Frozen>) {
@@ -1127,10 +1462,21 @@ impl<D: Device> Core<D> {
     /// After the write of a page from [`Core::ckpt_take`]: give the buffer back; `written`: the page is clean now.
     pub fn ckpt_wrote(&mut self, addr: u64, buf: D::Buf, live: bool, written: bool) {
         if live {
+            let checkpoint = self.seq + 1;
+            let crc = page::stored_crc(buf.as_ref());
             let f = self.map[&addr];
             let frame = self.frame_mut(f);
             frame.buf = Some(buf);
             frame.dirty = !written;
+            if written {
+                // the page in memory is exactly this version: it is the base of what comes next
+                frame.base = Some(Base {
+                    at: ChildRef { addr, crc },
+                    checkpoint,
+                });
+                frame.whole = false;
+                frame.log.clear();
+            }
         }
     }
 
@@ -1177,8 +1523,8 @@ impl<D: Device> Core<D> {
             pages: self.pages,
             bitmap: self.bitmap_head,
             bitmap_pages: self.chain.len() as u32,
-            deltas: ChildRef::default(),
-            delta_pages: 0,
+            deltas: self.dir_head,
+            delta_pages: self.dir.len() as u32,
             meta: meta.to_vec(),
         };
         let mut buf = self.dev.alloc(self.psz);
@@ -1193,6 +1539,20 @@ impl<D: Device> Core<D> {
         self.meta = meta.to_vec();
         for addr in ck.retired {
             self.alloc.clear(addr);
+            // a leaf version that is gone from the device takes its chain with it
+            for chain in self.chains.remove(&addr).unwrap_or_default() {
+                self.chain_bytes -= chain.bytes;
+                for (_, page) in chain.entries {
+                    let live = &mut self.dpages.get_mut(&page).expect("the delta page of an entry").live;
+                    *live -= 1;
+                    if *live == 0 {
+                        // no entry of this delta page is needed: the next checkpoint frees it
+                        self.dpages.remove(&page);
+                        self.retired.insert(page);
+                        self.dir_dirty = true;
+                    }
+                }
+            }
         }
         // the pages it wrote are clean now: back under the limit
         self.make_room();
@@ -1216,7 +1576,12 @@ impl<D: Device> Core<D> {
         // every page in use is accounted for: a root slot, a tree page, a bitmap page, or one waiting to be freed
         let mut used = Bitmap::new(self.pages);
         let waiting = self.ckpt.iter().flat_map(|ck| ck.retired.iter().copied());
-        let known = [0, 1].into_iter().chain(seen).chain(self.chain.iter().copied());
+        let deltas = self.dpages.keys().chain(self.dir.iter()).copied();
+        let known = [0, 1]
+            .into_iter()
+            .chain(seen)
+            .chain(self.chain.iter().copied())
+            .chain(deltas);
         let all = known.chain(self.retired.iter().copied()).chain(waiting);
         for addr in all {
             if used.is_set(addr) {
@@ -1258,7 +1623,7 @@ impl<D: Device> Core<D> {
         if n == 0 && (level > 0 || self.height > 1) {
             return Err(bad("empty"));
         }
-        if !self.frame(f).dirty && page::stored_crc(p) != child.crc {
+        if !self.frame(f).dirty && self.frame(f).base.is_none_or(|base| base.at.crc != child.crc) {
             return Err(bad("clean, but not the version its parent names"));
         }
         if level > 0 {

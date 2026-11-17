@@ -8,8 +8,10 @@
 
 use crate::alloc::Bitmap;
 use crate::batch::{Batch, Ops};
-use crate::core::{Core, Cursor, PageState, Stop, Want};
+use crate::core::{Base, Core, Cursor, PageState, Stop, Want};
+use crate::delta;
 use crate::meta::{self, Slot};
+use crate::page::ChildRef;
 use crate::{Error, Result};
 use bt_io::{Device, Event};
 use std::cell::{Cell, RefCell};
@@ -24,12 +26,16 @@ pub struct Config {
     /// Most pages to keep in memory, at least 64. Dirty pages cannot leave, so there may be more for a while. A
     /// batch should touch well under half of this.
     pub cache_pages: usize,
+    /// Most bytes of leaf delta chains to keep in memory. 0 turns leaf deltas off: every changed leaf is written
+    /// whole.
+    pub delta_cap: usize,
 }
 
 impl Config {
     pub const DEFAULT: Config = Config {
         page_size: 8192,
         cache_pages: 16384,
+        delta_cap: 16 << 20,
     };
 }
 
@@ -118,7 +124,51 @@ impl<D: Device + Clone> Tree<D> {
             next = after;
         }
         let alloc = Bitmap::from_bytes(&bits, slot.pages).ok_or_else(bad)?;
-        Ok(Tree::with(dev.clone(), Core::load(dev, cfg, slot, alloc, chain)?))
+        // the delta directory, then every delta page it names
+        let bad = || Error::Corrupt("the delta pages of the checkpoint are damaged".into());
+        let (mut list, mut dir, mut next) = (Vec::new(), Vec::new(), slot.deltas);
+        for _ in 0..slot.delta_pages {
+            if next.addr < 2 || next.addr >= slot.pages {
+                return Err(bad());
+            }
+            let buf = read(next.addr).await?;
+            let (part, after) = meta::decode_bits(buf.as_ref(), next).ok_or_else(bad)?;
+            list.extend_from_slice(part);
+            dir.push(next.addr);
+            next = after;
+        }
+        let mut deltas = Vec::new();
+        for e in list.chunks(20) {
+            if e.len() != 20 {
+                return Err(bad());
+            }
+            let (c, a, crc) = (&e[..8], &e[8..16], &e[16..]);
+            let checkpoint = u64::from_le_bytes(c.try_into().map_err(|_| bad())?);
+            let at = ChildRef {
+                addr: u64::from_le_bytes(a.try_into().map_err(|_| bad())?),
+                crc: u32::from_le_bytes(crc.try_into().map_err(|_| bad())?),
+            };
+            if at.addr < 2 || at.addr >= slot.pages {
+                return Err(bad());
+            }
+            let buf = read(at.addr).await?;
+            let found = delta::entries(buf.as_ref(), at).ok_or_else(bad)?;
+            let entries = found
+                .into_iter()
+                .map(|e| {
+                    let base = Base {
+                        at: e.base,
+                        checkpoint: e.checkpoint,
+                    };
+                    (base, e.changes.to_vec())
+                })
+                .collect();
+            deltas.push((at, checkpoint, entries));
+        }
+        Ok(Tree::with(
+            dev.clone(),
+            Core::load(dev, cfg, slot, alloc, chain, dir, deltas)?,
+        ))
     }
 
     fn usable(&self) -> Result<()> {
@@ -399,6 +449,10 @@ impl<D: Device + Clone> Tree<D> {
             self.core.borrow_mut().ckpt_wrote(addr, buf, live, r.is_ok());
             self.changed.notify();
             r?;
+        }
+        let extra = self.core.borrow_mut().ckpt_extra_pages();
+        for (addr, buf) in extra {
+            self.write(addr, buf).await.0?;
         }
         let bitmap = self.core.borrow_mut().ckpt_bitmap_pages();
         for (addr, buf) in bitmap {
@@ -977,9 +1031,10 @@ pub(crate) mod tests {
         let writes = dev.stats().writes;
         t.put(&key(77, 8), b"new").unwrap();
         t.flush();
-        // the path to the key, the whole bitmap, and the root slot
+        // the change as a delta entry in one delta page, the directory, the whole bitmap, and the root slot: no tree
+        // page at all
         let bitmap_pages = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64);
-        assert_eq!(dev.stats().writes - writes, u64::from(t.height()) + bitmap_pages + 1);
+        assert_eq!(dev.stats().writes - writes, 1 + 1 + bitmap_pages + 1);
     }
 
     #[test]
@@ -1002,16 +1057,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_lost_write_is_found_by_the_checksum_in_the_parent() {
+    fn a_lost_write_of_a_page_or_a_delta_page_is_found() {
+        // a leaf written whole: the checksum in its parent finds the lost write
         let (mut t, model) = filled(4000, &mut Rng::new(14));
         t.flush();
-        let (k, _) = model.iter().next().unwrap();
-        t.put(k, b"changed").unwrap();
-        // the first page of the next flush is the leaf: lose that write
+        let mut first = model.keys();
+        let (k, k2) = (first.next().unwrap(), first.next().unwrap());
+        // two changes in one leaf, together too large for a delta entry: the leaf is written whole, as the first
+        // write of the checkpoint
+        t.put(k, &[7; 600]).unwrap();
+        t.put(k2, &[7; 600]).unwrap();
         t.dev().lose_write(1);
         let again = t.reopen();
         let got = block_on(again.0.get(k));
         assert!(matches!(got, Err(Error::Corrupt(_))), "{got:?}");
+
+        // a small change: the first write is its delta page, and the directory names that page with its checksum
+        let (mut t, model) = filled(4000, &mut Rng::new(14));
+        t.flush();
+        let (k, _) = model.iter().next().unwrap();
+        t.put(k, b"changed").unwrap();
+        t.dev().lose_write(1);
+        t.flush();
+        assert!(matches!(block_on(Tree::open(t.dev(), CFG)), Err(Error::Corrupt(_))));
     }
 
     #[test]
@@ -1408,6 +1476,7 @@ pub(crate) mod tests {
     const SMALL: Config = Config {
         page_size: PSZ,
         cache_pages: 64,
+        ..Config::DEFAULT
     };
 
     #[test]
@@ -1699,5 +1768,69 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(t.check(), Ok(4000 - 900));
+    }
+
+    // ---------------------------------------------------------------- leaf deltas
+
+    #[test]
+    fn small_changes_are_written_as_delta_entries_and_come_back_after_reload() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        let mut model = Model::new();
+        for n in 0..3000 {
+            let (k, v) = (key(n, 8), vec![n as u8; 200]);
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        t.flush();
+        let mut rng = Rng::new(110);
+        for round in 0..30 {
+            let before = dev.stats().write_bytes;
+            for _ in 0..100 {
+                let k = key(rng.below(3000), 8);
+                if rng.below(5) == 0 {
+                    block_on(t.0.del(&k)).unwrap();
+                    model.remove(&k);
+                } else {
+                    let v = vec![round as u8; 150 + rng.below(100) as usize];
+                    t.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+            }
+            t.flush();
+            // a hundred changes of about 200 bytes: far less than a hundred leaves of 4 KiB
+            let written = dev.stats().write_bytes - before;
+            assert!(
+                written < 100 * 4096 / 2,
+                "round {round}: {written} bytes for 100 small changes"
+            );
+            if round % 10 == 9 {
+                // from memory, after eviction (base plus chain), and after a restart
+                assert_same(&mut t, &model);
+                t.0.evict_clean();
+                assert_same(&mut t, &model);
+                assert_same(&mut open(Rc::new(dev.restart())), &model);
+            }
+        }
+    }
+
+    #[test]
+    fn with_deltas_off_every_changed_leaf_is_written_whole() {
+        let cfg = Config {
+            page_size: PSZ,
+            delta_cap: 0,
+            ..Config::DEFAULT
+        };
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = T(block_on(Tree::create(dev.clone(), cfg)).unwrap());
+        for n in 0..3000 {
+            t.put(&key(n, 8), &[0; 200]).unwrap();
+        }
+        t.flush();
+        let writes = dev.stats().writes;
+        t.put(&key(77, 8), b"new").unwrap();
+        t.flush();
+        let bitmap_pages = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64);
+        assert_eq!(dev.stats().writes - writes, u64::from(t.height()) + bitmap_pages + 1);
     }
 }
