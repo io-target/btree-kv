@@ -9,7 +9,8 @@ engine in Rust. Read it before doing anything: every decision below is
 explained there. `docs/design.md` describes what is built so far.
 
 The code follows the commit order in `docs/plan.md` section 7. Section 7a
-of the plan lists what is done and what is not.
+of the plan lists what is done and what is not. `docs/plan-next.md` plans
+the rest, with open questions for the project owner.
 
 ## Commands
 

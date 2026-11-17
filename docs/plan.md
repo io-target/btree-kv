@@ -303,6 +303,8 @@ the payload when the tree fits in the cache.
 
 ## 7a. Status
 
+The plan for what is not done is in [`plan-next.md`](plan-next.md).
+
 | # | Commit | State |
 |---|---|---|
 | 1-16 | Everything from the workspace to the io_uring backend | Done, each with its tests |
