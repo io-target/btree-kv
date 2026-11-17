@@ -112,6 +112,8 @@ struct State {
     durable: Lsn,
     writing: bool,
     failed: Option<Error>,
+    /// Blocks written so far.
+    written: u64,
 }
 
 /// A write-ahead log on the device `D`.
@@ -168,6 +170,7 @@ impl<D: Device> Wal<D> {
                 durable: 0,
                 writing: false,
                 failed: None,
+                written: 0,
             }),
             changed: Event::default(),
         })
@@ -337,6 +340,11 @@ impl<D: Device> Wal<D> {
         Ok(lsn)
     }
 
+    /// Bytes written to the device so far.
+    pub fn bytes_written(&self) -> u64 {
+        self.st.borrow().written * self.bs as u64
+    }
+
     /// The LSN of the latest record appended; 0 if there is none.
     pub fn last_lsn(&self) -> Lsn {
         self.st.borrow().next_lsn - 1
@@ -418,6 +426,7 @@ impl<D: Device> Wal<D> {
         let mut buf = self.dev.alloc(blocks as usize * self.bs);
         let crc = self.encode(buf.as_mut(), &unit, 0, &group.records);
         st.head = self.after(&unit, crc);
+        st.written += blocks + u64::from(pad.is_some());
         // in the ring from now on, so that a position taken during the write does not skip it
         st.units.push_back(unit);
         (pad, unit, buf)

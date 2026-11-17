@@ -301,6 +301,20 @@ report operations per second, tree bytes and WAL bytes per update, and
 page reads per operation. The numbers to compare with: 1.0 to 2.4 times
 the payload when the tree fits in the cache.
 
+## 7a. Status
+
+| # | Commit | State |
+|---|---|---|
+| 1-16 | Everything from the workspace to the io_uring backend | Done, each with its tests |
+| 17+ | Allocation-count tests | Done |
+| 17+ | Benchmark with write-cost counters | Done (`cargo run --release -p bt-kv --example bench`) |
+| 17+ | Checkpoint hook for caller state | Not done |
+| 17+ | Leaf deltas | Not done. The benchmark shows why they matter: see `design.md` section 18 |
+| 17+ | Prefix compression, smaller leaves | Not done |
+| 17+ | `bytes` conversions for device buffers | Not done |
+| - | Direct I/O with aligned buffers in `bt-uring` | Not done |
+| - | `LICENSE` file | Not added: only the SPDX id in `Cargo.toml` |
+
 ## 8. Conventions
 
 | Item | Choice |

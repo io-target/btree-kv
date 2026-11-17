@@ -157,6 +157,17 @@ fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
     Some((u64::from_le_bytes(m[0..8].try_into().unwrap()), pos))
 }
 
+/// Counters of a store since it was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Tree pages read from the device.
+    pub page_reads: u64,
+    /// Bytes written by checkpoints: tree pages, bitmap pages, root slots.
+    pub tree_bytes: u64,
+    /// Bytes written to the log.
+    pub log_bytes: u64,
+}
+
 /// A key-value store on the device `D`.
 pub struct Store<D: Device + Clone> {
     tree: Tree<Slice<D>>,
@@ -409,6 +420,21 @@ impl<D: Device + Clone> Store<D> {
     /// Make [`Store::run`] return.
     pub fn stop(&self) {
         self.stopped.set(true);
+    }
+
+    /// What the store read and wrote so far.
+    pub fn stats(&self) -> Stats {
+        let (reads, writes) = self.tree.io_counts();
+        Stats {
+            page_reads: reads,
+            tree_bytes: writes * self.cfg.page_size as u64,
+            log_bytes: self.wal.bytes_written(),
+        }
+    }
+
+    /// Tree pages of the device that are free.
+    pub fn free_pages(&self) -> u64 {
+        self.tree.free_pages()
     }
 
     /// Number of dirty tree pages in memory.

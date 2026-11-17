@@ -55,6 +55,9 @@ pub struct Tree<D: Device> {
     poisoned: Cell<bool>,
     /// Notified when a page arrived, a write ended or a flush ended.
     changed: Event,
+    /// Pages read from and written to the device.
+    reads: Cell<u64>,
+    writes: Cell<u64>,
 }
 
 impl<D: Device> std::fmt::Debug for Tree<D> {
@@ -72,6 +75,8 @@ impl<D: Device + Clone> Tree<D> {
             flushing: Cell::new(false),
             poisoned: Cell::new(false),
             changed: Event::default(),
+            reads: Cell::new(0),
+            writes: Cell::new(0),
         }
     }
 
@@ -147,6 +152,7 @@ impl<D: Device + Clone> Tree<D> {
             return Ok(());
         }
         let (r, buf) = self.dev.read_at(block, self.dev.alloc(psz)).await;
+        self.reads.set(self.reads.get() + 1);
         self.loading.borrow_mut().remove(&addr);
         let r = r
             .map_err(Error::Io)
@@ -380,6 +386,7 @@ impl<D: Device + Clone> Tree<D> {
 
     async fn write(&self, addr: u64, buf: D::Buf) -> (Result<()>, D::Buf) {
         let block = self.core.borrow().block_of(addr);
+        self.writes.set(self.writes.get() + 1);
         let (r, buf) = self.dev.write_at(block, buf).await;
         (r.map_err(Error::Io), buf)
     }
@@ -443,6 +450,11 @@ impl<D: Device + Clone> Tree<D> {
     /// Levels of the tree: 1 when the root is a leaf.
     pub fn height(&self) -> u8 {
         self.core.borrow().height()
+    }
+
+    /// Pages read from the device and pages written to it (tree pages, bitmap pages and root slots) so far.
+    pub fn io_counts(&self) -> (u64, u64) {
+        (self.reads.get(), self.writes.get())
     }
 
     /// Number of dirty pages in memory.

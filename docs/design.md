@@ -877,3 +877,40 @@ own buffer type, which the `Device::Buf` design allows for.
 Tests: read back and reopen; 600 tasks in flight on a ring of 256
 entries; a dropped call; and the store itself, run and recovered on a
 file through io_uring.
+
+## 18. Write cost, measured
+
+`cargo run --release -p bt-kv --example bench` runs the shape of the
+requirement note's runs: 200,000 objects of three records each (one per
+"kind", so they sit in three parts of the tree), 8 KiB pages, eight tasks
+committing, the background task making checkpoints. One commit changes
+the three records of one object.
+
+It runs on the simulated device, which is memory. **Updates per second
+show CPU cost only** and say nothing about a real drive. Bytes and page
+reads per update do not depend on the device. One run, on one machine:
+
+| Run | Cache | Payload B | Log B | Tree B | Tree / payload | Page reads per update |
+|---|---|---|---|---|---|---|
+| Create | larger than the tree | 658 | 1533 | 1339 | 2.0 | 0.00 |
+| Overwrite, uniform | larger than the tree | 658 | 1466 | 10215 | 15.5 | 0.16 |
+| Overwrite, skewed | larger than the tree | 658 | 1531 | 3956 | 6.0 | 0.00 |
+| Overwrite, uniform | a quarter of the tree | 658 | 1872 | 24609 | 37.4 | 2.08 |
+| Overwrite, skewed | a quarter of the tree | 658 | 1622 | 9498 | 14.4 | 0.61 |
+
+What the numbers say:
+
+- **Creates are cheap.** New ids append, many commits share a page write:
+  the tree writes 2.0 times the payload. The reference tree measured 1.4
+  to 2.0.
+- **Overwrites are not cheap yet.** With the whole tree in the cache, a
+  uniform overwrite still writes 15 times its payload. The reference
+  measured 1.8 to 2.4 there. The difference is leaf deltas: this tree
+  writes every changed leaf whole at each checkpoint, and three records
+  in three leaves mean up to three 8 KiB pages for 658 bytes. Leaf deltas
+  are the next thing to build.
+- **A cache smaller than the tree** costs 37 times the payload and two
+  page reads per update, the same shape as the reference's cold case
+  (16 to 21 times, 2.2 reads).
+- **The log writes 2.2 to 2.8 times the payload.** A unit is padded to
+  whole 4 KiB blocks, and with eight tasks few records share a unit.
