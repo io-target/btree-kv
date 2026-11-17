@@ -75,3 +75,44 @@ on, a sleep jumps time to its own end.
 `sim::block_on` runs one future on the calling thread and panics if it
 never completes. A real multi-task executor for tests comes with the
 commit that puts many operations in flight.
+
+## 2. `bt-tree`: the page
+
+A page is one block-aligned image. The bytes in memory are the bytes on
+the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
+
+```
+ 0        4       6     7      8       10      12       14     16      24          32
+ +--------+-------+-----+------+-------+-------+--------+------+-------+-----------+
+ | crc    | magic | ver | kind | level | nslots| heap_lo| frag | lsn   | self_addr |
+ +--------+-------+-----+------+-------+-------+--------+------+-------+-----------+
+ 32
+ +---------------------+ ... free gap ... +------------------------------------+
+ | slots[nslots] u16 ->|                  |<- heap: entries, grows down         |
+ +---------------------+                  +------------------------------------+
+
+ leaf entry:      klen u16 | vlen u16 | key | value
+ interior entry:  klen u16 | key | child addr u64 | child crc u32
+```
+
+| Point | Rule |
+|---|---|
+| Order | Slots are sorted by key. Search is a binary search over the slots |
+| Interior entry `i` | Leads to the child that holds every key from its own key up to the key of entry `i + 1`. Entry 0 also takes every smaller key |
+| Child reference | The child's address and the checksum its image must have |
+| Limits | Key up to 1/8 of a page. Key plus value up to a quarter page minus 8 bytes, so four entries always fit and a split never fails |
+| Free space | A removed entry leaves a hole (`frag`). An insert that needs the hole first moves the entries together |
+| Split | The upper half, by bytes, moves to an empty page. Both sides keep at least one entry |
+| Seal | Before a page is written: stamp its address and LSN, then set the checksum over bytes 4 to the end |
+
+**Checks on load.** `page::validate` runs on every page read from a
+device. It checks the checksum, magic, version, own address, that kind
+and level agree, that slots and entries lie inside the page, that keys
+are in strict order, and that an interior page is not empty. After it
+returns `Ok`, no accessor can panic on that page. A fuzz test damages
+pages at random, fixes the checksum, and reads every page that still
+passes.
+
+The checksum is CRC-32C, implemented in `bt-io` with a table (no
+dependency). It is the simple byte-at-a-time form; a faster one can
+replace it without a format change.

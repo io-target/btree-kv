@@ -11,10 +11,12 @@
 //! * **No runtime.** The futures need not be `Send`, and nothing here spawns a task or a thread.
 
 mod clock;
+mod crc;
 mod device;
 pub mod sim;
 mod slice;
 
 pub use clock::Clock;
+pub use crc::crc32c;
 pub use device::{Device, Error, Geometry, IoBuf, IoResult, Result};
 pub use slice::Slice;
