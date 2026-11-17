@@ -1,0 +1,393 @@
+//! A [`Device`] on a file or a block device, through io_uring.
+//!
+//! Many calls can be in flight: each one is a request in the ring, and the kernel completes them in any order.
+//!
+//! ```text
+//! read_at / write_at / sync
+//!     first poll:  put the request in the ring, keep its buffer in a slot of the device
+//!     every poll:  submit what is new, take what completed, wake the tasks that own it
+//!     done:        take the result and the buffer out of the slot
+//! ```
+//!
+//! **Who drives the ring.** Every poll of a call takes completions, so an executor that polls its tasks in a loop needs
+//! nothing more. An executor that sleeps until a waker fires must call [`UringDevice::wait`] when it has nothing to run:
+//! it blocks until a request completes and wakes its task.
+//!
+//! **Buffers.** The kernel reads and writes the buffer while a request is in flight, so the device owns the buffer for
+//! that time, not the future. A call that is dropped half-way leaves its buffer in the slot until the kernel is done.
+//!
+//! The file is opened without `O_DIRECT`, so plain `Vec<u8>` buffers work and `sync` (an `fdatasync` through the
+//! ring) is what makes writes durable. Direct I/O with aligned, registered buffers is a later step.
+
+use bt_io::{Device, Error, Geometry, IoResult, Result};
+use io_uring::{IoUring, opcode, types};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::future::poll_fn;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::task::{Poll, Waker};
+
+/// A request in flight.
+#[derive(Debug)]
+struct Slot {
+    /// The buffer the kernel uses. It stays here until the request is complete.
+    buf: Vec<u8>,
+    /// The result, once the kernel is done.
+    result: Option<i32>,
+    waker: Option<Waker>,
+    /// The call was dropped: free the slot when the request completes.
+    orphan: bool,
+}
+
+/// A file or a block device behind an io_uring.
+pub struct UringDevice {
+    file: File,
+    geo: Geometry,
+    ring: RefCell<IoUring>,
+    slots: RefCell<HashMap<u64, Slot>>,
+    next_id: Cell<u64>,
+}
+
+impl std::fmt::Debug for UringDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UringDevice")
+            .field("geo", &self.geo)
+            .finish_non_exhaustive()
+    }
+}
+
+fn io(e: std::io::Error) -> Error {
+    Error::Io(e.to_string())
+}
+
+/// What a request does with its buffer.
+#[derive(Clone, Copy)]
+enum Op {
+    Read(u64),
+    Write(u64),
+    Sync,
+}
+
+impl UringDevice {
+    /// Create the file, `blocks` blocks long and reading as zeroes. It must not exist yet.
+    pub fn create(path: &Path, block_size: u32, blocks: u64) -> Result<UringDevice> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(io)?;
+        file.set_len(u64::from(block_size) * blocks).map_err(io)?;
+        UringDevice::with(file, block_size, blocks)
+    }
+
+    /// Open an existing file or block device of `blocks` blocks.
+    pub fn open(path: &Path, block_size: u32, blocks: u64) -> Result<UringDevice> {
+        let file = OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
+        UringDevice::with(file, block_size, blocks)
+    }
+
+    fn with(file: File, block_size: u32, blocks: u64) -> Result<UringDevice> {
+        let geo = Geometry {
+            block_size,
+            blocks,
+            max_transfer: 256,
+        };
+        Ok(UringDevice {
+            file,
+            geo,
+            ring: RefCell::new(IoUring::new(256).map_err(io)?),
+            slots: RefCell::default(),
+            next_id: Cell::new(1),
+        })
+    }
+
+    /// Put a request in the ring. `None`: the ring is full right now; the caller tries again at its next poll.
+    fn start(&self, op: Op, buf: Vec<u8>) -> std::result::Result<u64, Vec<u8>> {
+        let id = self.next_id.get();
+        let fd = types::Fd(self.file.as_raw_fd());
+        let bs = u64::from(self.geo.block_size);
+        let entry = match op {
+            Op::Read(block) => opcode::Read::new(fd, buf.as_ptr().cast_mut(), buf.len() as u32)
+                .offset(block * bs)
+                .build(),
+            Op::Write(block) => opcode::Write::new(fd, buf.as_ptr(), buf.len() as u32)
+                .offset(block * bs)
+                .build(),
+            Op::Sync => opcode::Fsync::new(fd).flags(types::FsyncFlags::DATASYNC).build(),
+        };
+        // SAFETY: the entry points into `buf`. The buffer is moved into the slot below and stays there, at the same
+        // heap address, until the completion of this request has been taken: a slot is removed only then.
+        let pushed = unsafe { self.ring.borrow_mut().submission().push(&entry.user_data(id)) };
+        if pushed.is_err() {
+            return Err(buf);
+        }
+        self.next_id.set(id + 1);
+        let slot = Slot {
+            buf,
+            result: None,
+            waker: None,
+            orphan: false,
+        };
+        self.slots.borrow_mut().insert(id, slot);
+        Ok(id)
+    }
+
+    /// Hand new requests to the kernel and take the completions that are there. `wait`: block until at least one
+    /// request completes, if any is in flight.
+    fn drive(&self, wait: bool) -> Result<()> {
+        let mut ring = self.ring.borrow_mut();
+        let in_flight = self.slots.borrow().values().any(|s| s.result.is_none());
+        if wait && in_flight {
+            ring.submit_and_wait(1).map_err(io)?;
+        } else {
+            ring.submit().map_err(io)?;
+        }
+        let mut slots = self.slots.borrow_mut();
+        let mut wake = Vec::new();
+        for cqe in ring.completion() {
+            let id = cqe.user_data();
+            let Some(slot) = slots.get_mut(&id) else {
+                continue;
+            };
+            if slot.orphan {
+                slots.remove(&id);
+                continue;
+            }
+            slot.result = Some(cqe.result());
+            wake.extend(slot.waker.take());
+        }
+        drop((slots, ring));
+        for w in wake {
+            w.wake();
+        }
+        Ok(())
+    }
+
+    /// Block until a request completes, and wake the task that waits for it. For an executor that sleeps until a
+    /// waker fires: call this when no task is ready to run. It returns at once if nothing is in flight.
+    pub fn wait(&self) -> Result<()> {
+        self.drive(true)
+    }
+
+    /// Run one request to its end. `expect`: the byte count that means success.
+    async fn request(&self, op: Op, buf: Vec<u8>, expect: usize) -> IoResult<Vec<u8>> {
+        let mut pending = Some(buf);
+        let mut guard = Orphan { dev: self, id: None };
+        poll_fn(|cx| {
+            if guard.id.is_none() {
+                match self.start(op, pending.take().expect("the buffer")) {
+                    Ok(id) => guard.id = Some(id),
+                    Err(buf) => pending = Some(buf),
+                }
+            }
+            // a ring error before the request started ends the call; afterwards the request must still complete
+            if let Err(e) = self.drive(false)
+                && let Some(buf) = pending.take()
+            {
+                return Poll::Ready((Err(e), buf));
+            }
+            let Some(id) = guard.id else {
+                // the ring was full: completions were taken just now, so try again
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            };
+            let mut slots = self.slots.borrow_mut();
+            let slot = slots.get_mut(&id).expect("the slot of a request in flight");
+            let Some(result) = slot.result else {
+                slot.waker = Some(cx.waker().clone());
+                // an executor that only polls: make sure this task is polled again
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            };
+            let slot = slots.remove(&id).expect("the slot");
+            guard.id = None;
+            let r = match result {
+                n if n < 0 => Err(io(std::io::Error::from_raw_os_error(-n))),
+                n if n as usize != expect => Err(Error::Io(format!("{n} of {expect} bytes transferred"))),
+                _ => Ok(()),
+            };
+            Poll::Ready((r, slot.buf))
+        })
+        .await
+    }
+}
+
+/// If a call is dropped while its request is in flight, the slot must keep the buffer until the kernel is done.
+struct Orphan<'a> {
+    dev: &'a UringDevice,
+    id: Option<u64>,
+}
+
+impl Drop for Orphan<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        let mut slots = self.dev.slots.borrow_mut();
+        match slots.get_mut(&id) {
+            // the kernel is done already: nothing uses the buffer
+            Some(slot) if slot.result.is_some() => drop(slots.remove(&id)),
+            Some(slot) => slot.orphan = true,
+            None => {}
+        }
+    }
+}
+
+impl Device for UringDevice {
+    type Buf = Vec<u8>;
+
+    fn geometry(&self) -> Geometry {
+        self.geo
+    }
+
+    fn alloc(&self, len: usize) -> Vec<u8> {
+        vec![0; len]
+    }
+
+    async fn read_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        if let Err(e) = self.geo.check(block, buf.len()) {
+            return (Err(e), buf);
+        }
+        let len = buf.len();
+        self.request(Op::Read(block), buf, len).await
+    }
+
+    async fn write_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        if let Err(e) = self.geo.check(block, buf.len()) {
+            return (Err(e), buf);
+        }
+        let len = buf.len();
+        self.request(Op::Write(block), buf, len).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.request(Op::Sync, Vec::new(), 0).await.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bt_io::sim::{Executor, Rng, block_on};
+    use bt_kv::{Config, Store};
+    use std::collections::BTreeMap;
+    use std::ops::ControlFlow;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// A fresh path in the temp directory, removed when dropped.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let path = std::env::temp_dir().join(format!("bt-uring-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            Temp(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_write_is_read_back_and_survives_reopen() {
+        let tmp = Temp::new("rw");
+        {
+            let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+            block_on(d.write_at(3, vec![7; 8192])).0.unwrap();
+            block_on(d.sync()).unwrap();
+            let (r, buf) = block_on(d.read_at(3, d.alloc(8192)));
+            assert_eq!((r, buf), (Ok(()), vec![7; 8192]));
+            let (r, buf) = block_on(d.read_at(63, vec![0; 8192]));
+            assert!(matches!(r, Err(Error::OutOfRange { .. })) && buf.len() == 8192);
+        }
+        let d = UringDevice::open(&tmp.0, 4096, 64).unwrap();
+        let (r, buf) = block_on(d.read_at(4, d.alloc(4096)));
+        assert_eq!((r, buf), (Ok(()), vec![7; 4096]));
+        let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
+        assert_eq!((r, buf), (Ok(()), vec![0; 4096]));
+    }
+
+    #[test]
+    fn many_requests_in_flight_complete_with_their_own_data() {
+        let tmp = Temp::new("many");
+        let d = UringDevice::create(&tmp.0, 4096, 1024).unwrap();
+        let mut ex = Executor::new(1);
+        // more tasks than the ring has entries, so some find it full and try again
+        for n in 0..600u64 {
+            let d = &d;
+            ex.spawn(async move {
+                d.write_at(n, vec![n as u8; 4096]).await.0.unwrap();
+                let (r, buf) = d.read_at(n, d.alloc(4096)).await;
+                assert_eq!((r, buf), (Ok(()), vec![n as u8; 4096]));
+            });
+        }
+        ex.run();
+    }
+
+    #[test]
+    fn a_dropped_call_leaves_no_slot_behind() {
+        let tmp = Temp::new("drop");
+        let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+        {
+            let mut w = std::pin::pin!(d.write_at(0, vec![1; 4096]));
+            assert!(bt_io::sim::poll_once(w.as_mut()).is_none() || d.slots.borrow().is_empty());
+        }
+        // the request is in the kernel; its buffer stays with the device until it completes
+        while !d.slots.borrow().is_empty() {
+            d.wait().unwrap();
+        }
+        let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
+        assert_eq!((r, buf), (Ok(()), vec![1; 4096]));
+    }
+
+    #[test]
+    fn the_store_runs_on_it() {
+        let tmp = Temp::new("store");
+        let cfg = Config {
+            page_size: 4096,
+            cache_pages: 256,
+            log_blocks: 1024,
+            id: 9,
+            checkpoint_interval: Duration::from_secs(5),
+        };
+        let mut model = BTreeMap::new();
+        {
+            let dev = Rc::new(UringDevice::create(&tmp.0, 4096, 1 << 14).unwrap());
+            let s = block_on(Store::create(dev, cfg)).unwrap();
+            let mut rng = Rng::new(1);
+            for _ in 0..3000 {
+                let mut b = s.batch(&[]);
+                let k = format!("key{:05}", rng.below(4000)).into_bytes();
+                if rng.below(4) == 0 {
+                    b.del(&k);
+                    model.remove(&k);
+                } else {
+                    let v = rng.bytes_below(500);
+                    b.put(&k, &v);
+                    model.insert(k, v);
+                }
+                block_on(s.commit(b)).unwrap();
+            }
+            assert!(s.checkpointed_lsn() > 0, "the log wrapped and checkpoints ran");
+        }
+        // a new process would do this: open the file and recover
+        let dev = Rc::new(UringDevice::open(&tmp.0, 4096, 1 << 14).unwrap());
+        let s = block_on(Store::open(dev, cfg, |_, _| {})).unwrap();
+        let mut got = BTreeMap::new();
+        let all = |k: &[u8], v: &[u8]| {
+            got.insert(k.to_vec(), v.to_vec());
+            ControlFlow::Continue(())
+        };
+        block_on(s.scan(&mut bt_tree::Cursor::new(b"", None), all)).unwrap();
+        assert_eq!(got, model);
+        assert_eq!(block_on(s.check()), Ok(model.len()));
+    }
+}

@@ -846,3 +846,34 @@ the store. It is a crate of its own because a global allocator needs
 A written key or value is copied three times: into the batch, from the
 batch into its page, and from the batch into the device buffer of its log
 unit. Reads copy nothing: the closure gets slices that lie in the page.
+
+## 17. `bt-uring`: a device on io_uring
+
+`bt_uring::UringDevice` puts a file or a block device behind an
+io_uring. It is the backend for real use on Linux.
+
+```
+ read_at / write_at / sync
+     first poll:  put the request in the ring; the device keeps its buffer in a slot
+     every poll:  submit what is new, take what completed, wake the tasks that own it
+     done:        take the result and the buffer out of the slot
+```
+
+| Point | Rule |
+|---|---|
+| Calls in flight | Each is one request in the ring; the kernel completes them in any order |
+| Who owns the buffer | The device, while the request is in flight. A call that is dropped half-way leaves the buffer in its slot until the kernel is done with it |
+| A full ring | The call tries again at its next poll, after completions were taken |
+| Driving the ring | Every poll takes completions, so an executor that polls in a loop needs nothing more. An executor that sleeps until a waker fires calls `UringDevice::wait` when it has nothing to run |
+| Durability | The file is opened without `O_DIRECT`; `sync` is an `fdatasync` through the ring. The engine calls it at its durability points |
+
+This is the one engine crate with `unsafe`: one block, where the request
+that points into the buffer is put in the ring. It does not use the
+workspace lints.
+
+Not done yet: direct I/O with aligned, registered buffers. That needs its
+own buffer type, which the `Device::Buf` design allows for.
+
+Tests: read back and reopen; 600 tasks in flight on a ring of 256
+entries; a dropped call; and the store itself, run and recovered on a
+file through io_uring.
