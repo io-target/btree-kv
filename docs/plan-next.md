@@ -64,7 +64,7 @@ the device is then *base page + its chain of entries*.
 | Chains in memory | **All chains are kept in memory**, under a cap (16 MiB per tree by default), and loaded when the tree opens | `set_delta`, `load_delta_page` |
 | Delta pages on the device | At most 4 times the cap, and at most 1/16 of the tree's pages | `delta_max_pages`, `tree.rs:1272` |
 | Loading a leaf | Read the base, check it against its parent, then apply its chain from memory. No extra read | `install`, `tree.rs:1558` |
-| Binding | An entry applies only to the exact base: address **and** checksum | `delta.rs:13-16` |
+| Binding | An entry applies only to the exact base: address **and** checksum. Chains are keyed by both; an entry for another checksum at that address is skipped, not an error | `delta.rs:13-16` |
 | Folding | When the cap or the page bound is passed, the oldest chains are folded back: their leaves are loaded and written whole, at most 64 per checkpoint | `MAX_FOLD`, `tree.rs:43` |
 | Cleaning | Old delta pages are cleaned by copying their live chains forward | "relog" |
 | Interior pages | No deltas. An interior page is not written if it has no change of its own and none of its children was written | the end of `settle`, `tree.rs:4306-4311` |
@@ -95,7 +95,9 @@ its way to being freed.
 | `base` of a frame | The address and checksum of its version on the device. Set when a page is installed and when a checkpoint has written it. A clean page with a chain has an image that is *base plus chain*: checks compare the base checksum kept in the frame, not the buffer's |
 | Why a page is dirty | Two flags: *own change* (its content changed in a way a delta cannot or may not carry) and *structural* (split, merge, range delete, a new page). Set in `add_child`, `split_page`, `unlink`, `merge`, `del_range_in`, `collapse_root`. A put or delete in a leaf sets neither: it only adds to the touch log |
 | The freeze | One step, memory only, as today, but no longer free of work: it walks the dirty pages and builds the delta entries of the leaves that settle. Its cost grows with the number of dirty leaves. ceph-rust slices this; here it is measured first (17d) |
-| Copy-before-write | Unchanged. After the freeze a settled leaf is clean, so a later change treats it like any clean page |
+| Copy-before-write | After the freeze a settled leaf is clean, so a later change treats it like any clean page. A page that is **copied aside** for a running checkpoint (it was dirty at the freeze and is changed before the checkpoint wrote it) loses its base: its copy is written at the old address, and the page in memory is no longer "that version plus a few changes". Its touch log and both flags are cleared with it |
+| No base | A page without a base is always written whole. That covers new pages and pages that were copied aside |
+| Nothing to write | A dirty leaf with an empty touch log and no flag (a range delete that removed nothing from it) goes back to its base without an entry |
 | The checkpoint writes | The pages that did not settle, then the delta pages and the delta directory, then the bitmap, then the root slot |
 | A checkpoint with only settled leaves | Still writes delta pages, directory, bitmap and slot: "nothing changed" now also needs "no entry was built" |
 
@@ -103,8 +105,10 @@ its way to being freed.
 
 | Part | Rule |
 |---|---|
-| Delta page | A new page kind: checksum, own address, then entries: base address, base checksum, length, the changes (put key value, delete key) |
-| Delta directory | A chain of pages like the bitmap chain: the address and checksum of every live delta page |
+| Delta page | A new page kind: checksum, own address, then entries: base address, base checksum, length, the changes (put key value, delete key). A delta page is written once and never appended to |
+| A checksum never repeats at an address | Every page is sealed with the number of the checkpoint that writes it (today the field is 0). So a page written later at a reused address cannot have the checksum of an older page there, even with the same content, and an old entry left in a delta page can never bind to it |
+| Applying an entry | Deletes first, then puts, so the page cannot overflow on the way. A page that still overflows, or an entry that does not parse, is `Corrupt`, never a panic |
+| Delta directory | A chain of pages like the bitmap chain: the address and checksum of every live delta page. Each checkpoint that changes it writes a new chain; the old one is retired like the old bitmap chain |
 | Root slot | Version 2: it also names the first directory page and its checksum. A version 1 slot is read as "no delta pages" |
 | Order | Delta pages and directory are written and synced before the root slot. A crash before the slot leaves the old tree, old chains and old directory, all untouched |
 | Space | Delta and directory pages are in the bitmap. `check` counts them. The checkpoint reserve covers the delta budget and the directory |
@@ -114,7 +118,7 @@ its way to being freed.
 | Event | What happens |
 |---|---|
 | A leaf settles | Its entry joins the chain of its base address in memory; the delta page that holds it counts one more live entry |
-| The leaf is written whole, dropped, or reaped | Its base address is retired as today. The chain stays: the running or previous checkpoint may still need it |
+| The leaf is written whole, dropped, or reaped | Its base address is retired as today. The chain stays: the running or previous checkpoint may still need it. (The retired list becomes a set, so that a settling leaf can take its base address out of it cheaply) |
 | The base address is freed (a checkpoint is durable) | The chain dies. Each delta page that held one of its entries counts one less; a delta page with no live entry is retired |
 | Open | Every delta page of the directory is read. Entries whose base address is free in the bitmap are skipped |
 
@@ -122,7 +126,7 @@ its way to being freed.
 
 | Commit | Adds | Tested by |
 |---|---|---|
-| 17a | Formats only: the changes of an entry (encode, apply to a page), the delta page, the directory page, root slot version 2 that still reads version 1 | Unit tests; a fuzz test that damages entries and applies whatever validates; a version 1 slot opens |
+| 17a | Formats only: the changes of an entry (encode, apply to a page), the delta page, the directory page, root slot version 2 that still reads version 1; pages sealed with the checkpoint number | Unit tests; a fuzz test that damages entries and applies whatever validates; a version 1 slot opens |
 | 17b | `base` and the two dirty flags; the touch log; settling inside the freeze; delta pages and directory in a checkpoint; chains in memory and their life; `install` applies a chain; `check` covers chains and space; a simple budget (refuse when the bounds are passed) | Tree model test with a small cache; reload and compare; crash at every write of a checkpoint; in `bt-kv`: the crash-at-every-write run and log replay over leaves that have chains |
 | 17c | Folding the oldest chains (64 per checkpoint) and cleaning old delta pages | A long overwrite run on a small device: delta pages stay under their bound and no page leaks |
 | 17d | The cap as configuration; the cost of the freeze step measured; benchmark numbers in `design.md` | The benchmark with a cache larger and smaller than the tree. Criterion: tree bytes per uniform overwrite, **bitmap included**, fall from about 10 KiB to under 3 KiB when the tree is in the cache |
