@@ -299,3 +299,44 @@ old pages are not reused; the page allocator comes with the checkpoint.
 reads and writes. Its `sync` is `fdatasync`, which is where a write that
 sits in the page cache reaches the media. Its calls block, so it is for
 tests, tools and small stores.
+
+## 7. Many calls in flight
+
+Every call of `Tree` takes `&self`. While one call waits for the device,
+others run on the same thread.
+
+**The rule: no change spans an `.await`.** The core sits in a `RefCell`
+and is borrowed only for a step that does not wait. So at every `.await`
+the tree is whole, and whatever runs in between sees a valid tree.
+
+```
+ task A:  get(k1)   step -> wants page 9 ......... read page 9 ......... install, step again -> done
+ task B:  apply(b)             step: prepare + apply in one go -> done
+ task C:  get(k2)                        step -> wants page 9 -> waits for A's read -> step again -> done
+                    ^                    ^
+                    no borrow is held across these waits
+```
+
+| Situation | What happens |
+|---|---|
+| A step wants a page that is not in memory | The task reads it, installs it, notifies, and runs its step again |
+| Another task is already reading that page | The task waits for the notify and runs its step again. No page is read twice at the same time |
+| A page's buffer is out for a device write | The page counts as not usable; the task waits for the write to end |
+| The tree changed while a task waited | Nothing special: the step starts again from the root |
+| A batch is applied while a scan runs | The scan sees it or not, per leaf. A batch is never seen half applied, because it is applied in one step |
+
+All waiting between tasks goes through one `Event`: "something changed,
+look again". A waiter always re-checks its condition, so a spurious wake
+is harmless and a wake cannot be missed (the wait starts in the same step
+that found the condition false).
+
+**Flush and changes.** A flush must write the tree of one moment. For now
+a flush makes `apply` wait until it is done; reads go on. Checkpoints
+beside transactions (copy-before-write) will remove that wait.
+
+**Testing interleavings.** `bt_io::sim::Executor` polls several tasks one
+at a time, in an order a seed decides; the simulated device makes every
+I/O call pending once. A test with writers, readers and a flusher in
+flight records the order in which batches were applied and checks, for
+many seeds, that the final tree and the tree of every flush equal a model
+that applied the same batches in that order.

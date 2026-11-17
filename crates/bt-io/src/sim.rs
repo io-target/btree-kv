@@ -33,6 +33,51 @@ pub fn poll_once<F: Future>(f: Pin<&mut F>) -> Option<F::Output> {
     }
 }
 
+/// Runs several tasks on the calling thread, one poll at a time, in an order a seed decides.
+///
+/// The same seed gives the same interleaving, so a failing run can be repeated. The tasks may borrow from the test.
+pub struct Executor<'a> {
+    tasks: Vec<Pin<Box<dyn Future<Output = ()> + 'a>>>,
+    rng: Rng,
+}
+
+impl std::fmt::Debug for Executor<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Executor({} tasks)", self.tasks.len())
+    }
+}
+
+impl<'a> Executor<'a> {
+    pub fn new(seed: u64) -> Self {
+        Executor {
+            tasks: Vec::new(),
+            rng: Rng::new(seed),
+        }
+    }
+
+    pub fn spawn(&mut self, task: impl Future<Output = ()> + 'a) {
+        self.tasks.push(Box::pin(task));
+    }
+
+    /// Poll the tasks, each time one picked at random, until all are done.
+    ///
+    /// Panics if they are not done after a very large number of polls: some task waits for something that never
+    /// happens.
+    pub fn run(&mut self) {
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..50_000_000u64 {
+            if self.tasks.is_empty() {
+                return;
+            }
+            let i = self.rng.below(self.tasks.len() as u64) as usize;
+            if self.tasks[i].as_mut().poll(&mut cx).is_ready() {
+                drop(self.tasks.swap_remove(i));
+            }
+        }
+        panic!("Executor: {} tasks never completed", self.tasks.len());
+    }
+}
+
 /// Pending once, then ready: every simulated I/O call gives other tasks a turn, as a real device would.
 struct YieldNow(bool);
 
@@ -318,10 +363,7 @@ impl Future for Sleep<'_> {
         if clock.now.get() >= self.until {
             return Poll::Ready(());
         }
-        clock
-            .sleepers
-            .borrow_mut()
-            .push((self.until, cx.waker().clone()));
+        clock.sleepers.borrow_mut().push((self.until, cx.waker().clone()));
         Poll::Pending
     }
 }
@@ -372,37 +414,20 @@ mod tests {
         let d = dev(1);
         write(&d, 3, filled(2, 7)).unwrap();
         assert_eq!(read(&d, 3, 2), Ok(filled(2, 7)));
-        assert_eq!(
-            read(&d, 2, 1),
-            Ok(filled(1, 0)),
-            "the block before is untouched"
-        );
-        assert_eq!(
-            read(&d, 5, 1),
-            Ok(filled(1, 0)),
-            "the block after is untouched"
-        );
+        assert_eq!(read(&d, 2, 1), Ok(filled(1, 0)), "the block before is untouched");
+        assert_eq!(read(&d, 5, 1), Ok(filled(1, 0)), "the block after is untouched");
     }
 
     #[test]
     fn a_bad_transfer_is_refused_and_the_buffer_comes_back() {
         let d = dev(1);
         let (r, buf) = block_on(d.write_at(64, filled(1, 1)));
-        assert_eq!(
-            r,
-            Err(Error::OutOfRange {
-                block: 64,
-                blocks: 1
-            })
-        );
+        assert_eq!(r, Err(Error::OutOfRange { block: 64, blocks: 1 }));
         assert_eq!(buf, filled(1, 1));
         let (r, _) = block_on(d.read_at(0, vec![0; 100]));
         assert_eq!(r, Err(Error::BadLength { len: 100 }));
         let (r, _) = block_on(d.read_at(0, filled(257, 0)));
-        assert!(
-            matches!(r, Err(Error::BadLength { .. })),
-            "over max_transfer"
-        );
+        assert!(matches!(r, Err(Error::BadLength { .. })), "over max_transfer");
     }
 
     #[test]
@@ -410,11 +435,7 @@ mod tests {
         let d = dev(1);
         let mut w = pin!(d.write_at(0, filled(1, 9)));
         assert!(poll_once(w.as_mut()).is_none(), "pending on the first poll");
-        assert_eq!(
-            read(&d, 0, 1),
-            Ok(filled(1, 0)),
-            "not stored before it completes"
-        );
+        assert_eq!(read(&d, 0, 1), Ok(filled(1, 0)), "not stored before it completes");
         assert!(poll_once(w.as_mut()).is_some());
         assert_eq!(read(&d, 0, 1), Ok(filled(1, 9)));
     }
@@ -450,11 +471,7 @@ mod tests {
             assert_eq!(block_on(d.sync()), Err(Error::Dead));
 
             let after = d.restart();
-            assert_eq!(
-                read(&after, 8, 1),
-                Ok(filled(1, 2)),
-                "a completed write survives"
-            );
+            assert_eq!(read(&after, 8, 1), Ok(filled(1, 2)), "a completed write survives");
             let got = read(&after, 0, 4).unwrap();
             let new_blocks = got
                 .chunks(BS)
@@ -489,17 +506,9 @@ mod tests {
         write(&d, 0, filled(1, 1)).unwrap();
         d.lose_write(1);
         write(&d, 0, filled(1, 2)).unwrap();
-        assert_eq!(
-            read(&d, 0, 1),
-            Ok(filled(1, 1)),
-            "the old block is still there"
-        );
+        assert_eq!(read(&d, 0, 1), Ok(filled(1, 1)), "the old block is still there");
         write(&d, 0, filled(1, 3)).unwrap();
-        assert_eq!(
-            read(&d, 0, 1),
-            Ok(filled(1, 3)),
-            "only that one write was lost"
-        );
+        assert_eq!(read(&d, 0, 1), Ok(filled(1, 3)), "only that one write was lost");
     }
 
     #[test]
@@ -519,17 +528,10 @@ mod tests {
         write(&s, 1, filled(2, 6)).unwrap();
         assert_eq!(read(&d, 11, 2), Ok(filled(2, 6)));
         assert_eq!(read(&s, 1, 2), Ok(filled(2, 6)));
-        let past = Error::OutOfRange {
-            block: 3,
-            blocks: 2,
-        };
+        let past = Error::OutOfRange { block: 3, blocks: 2 };
         assert_eq!(write(&s, 3, filled(2, 1)), Err(past.clone()));
         assert_eq!(read(&s, 3, 2), Err(past));
-        assert_eq!(
-            read(&d, 14, 1),
-            Ok(filled(1, 0)),
-            "nothing leaked past the slice"
-        );
+        assert_eq!(read(&d, 14, 1), Ok(filled(1, 0)), "nothing leaked past the slice");
         assert!(Slice::new(&d, 60, 5).is_err());
         assert!(Slice::new(&d, u64::MAX, 2).is_err());
     }
@@ -570,5 +572,30 @@ mod tests {
     #[should_panic(expected = "never completed")]
     fn block_on_reports_a_future_that_never_completes() {
         block_on(SimClock::new().sleep(Duration::from_secs(1)));
+    }
+    #[test]
+    fn the_executor_runs_every_task_and_a_seed_fixes_the_order() {
+        let order = |seed| {
+            let d = dev(1);
+            let log = RefCell::new(Vec::new());
+            let mut ex = Executor::new(seed);
+            for id in 0..5u8 {
+                let (d, log) = (&d, &log);
+                ex.spawn(async move {
+                    for step in 0..3 {
+                        d.write_at(u64::from(id), filled(1, id)).await.0.unwrap();
+                        log.borrow_mut().push((id, step));
+                    }
+                });
+            }
+            ex.run();
+            drop(ex);
+            log.into_inner()
+        };
+        let a = order(1);
+        assert_eq!(a.len(), 15);
+        assert_eq!(a, order(1), "the same seed, the same interleaving");
+        assert_ne!(a, order(2));
+        assert!(a.windows(2).any(|w| w[0].0 != w[1].0), "the tasks are interleaved");
     }
 }

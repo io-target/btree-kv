@@ -5,10 +5,13 @@
 //! safe.
 
 use crate::batch::Batch;
-use crate::core::{Core, Cursor, Stop, Want};
+use crate::core::{Core, Cursor, PageState, Stop, Want};
+use crate::event::Event;
 use crate::page::ChildRef;
 use crate::{Error, Result};
 use bt_io::Device;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 /// How a tree is set up.
@@ -36,115 +39,165 @@ pub struct Root {
 }
 
 /// A B+tree on a device.
+///
+/// Every call takes `&self`, and many calls may be in flight: while one waits for the device, others run. The rule
+/// that keeps this correct is that **no change spans an `.await`**: the core is borrowed only for a step that does not
+/// wait, so at every `.await` the tree is whole.
 pub struct Tree<D: Device> {
-    core: Core<D>,
+    dev: D,
+    core: RefCell<Core<D>>,
+    /// Addresses being read from the device, so that no page is read twice at the same time.
+    loading: RefCell<HashSet<u64>>,
+    /// True while a flush writes pages. Changes wait, so that the flushed tree is the tree of one moment.
+    flushing: Cell<bool>,
+    /// Notified when a page arrived, a write ended or a flush ended.
+    changed: Event,
 }
 
 impl<D: Device> std::fmt::Debug for Tree<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.core.fmt(f)
+        self.core.borrow().fmt(f)
     }
 }
 
-impl<D: Device> Tree<D> {
+impl<D: Device + Clone> Tree<D> {
+    fn with(dev: D, core: Core<D>) -> Self {
+        Tree {
+            dev,
+            core: RefCell::new(core),
+            loading: RefCell::default(),
+            flushing: Cell::new(false),
+            changed: Event::default(),
+        }
+    }
+
     /// A new, empty tree on `dev`. Nothing is written before [`Tree::flush`].
     pub fn create(dev: D, cfg: Config) -> Result<Self> {
-        Ok(Tree {
-            core: Core::create(dev, cfg)?,
-        })
+        Ok(Tree::with(dev.clone(), Core::create(dev, cfg)?))
     }
 
     /// The tree that [`Tree::flush`] left on `dev`.
     pub fn open(dev: D, cfg: Config, root: Root) -> Result<Self> {
-        Ok(Tree {
-            core: Core::open(dev, cfg, root)?,
-        })
+        Ok(Tree::with(dev.clone(), Core::open(dev, cfg, root)?))
     }
 
-    /// Read the page a step wants and hand it to the core.
-    async fn load(&mut self, want: Want) -> Result<()> {
-        let buf = self.core.dev.alloc(self.core.page_size());
-        let block = self.core.block_of(want.child.addr);
-        let (r, buf) = self.core.dev.read_at(block, buf).await;
-        r.map_err(Error::Io)?;
-        self.core.install(want, buf)
+    /// Wait until the page a step wants may be usable: read it, or wait for the task that reads or writes it.
+    ///
+    /// The caller runs its step again afterwards, and comes back here if the page is still not usable.
+    async fn make_available(&self, want: Want) -> Result<()> {
+        let addr = want.child.addr;
+        let (state, psz, block) = {
+            let core = self.core.borrow();
+            (core.state_of(addr), core.page_size(), core.block_of(addr))
+        };
+        match state {
+            PageState::Ready => return Ok(()),
+            PageState::Busy => {
+                self.changed.wait().await;
+                return Ok(());
+            }
+            PageState::Absent => {}
+        }
+        if !self.loading.borrow_mut().insert(addr) {
+            // another task reads this page
+            self.changed.wait().await;
+            return Ok(());
+        }
+        let (r, buf) = self.dev.read_at(block, self.dev.alloc(psz)).await;
+        self.loading.borrow_mut().remove(&addr);
+        let r = r
+            .map_err(Error::Io)
+            .and_then(|()| self.core.borrow_mut().install(want, buf));
+        self.changed.notify();
+        r
     }
 
     /// Call `f` with the value of `key`, which lies in a page of the tree. `None`: there is no such key.
-    pub async fn get_with<R>(
-        &mut self,
-        key: &[u8],
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<Option<R>> {
+    ///
+    /// `f` runs while the tree is borrowed: it must not call the tree.
+    pub async fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>> {
         loop {
-            match self.core.find(key) {
-                Ok(pos) => return Ok(pos.map(|pos| f(self.core.entry(pos).1))),
-                Err(want) => self.load(want).await?,
-            }
+            let want = {
+                let core = self.core.borrow();
+                match core.find(key) {
+                    Ok(pos) => return Ok(pos.map(|pos| f(core.entry(pos).1))),
+                    Err(want) => want,
+                }
+            };
+            self.make_available(want).await?;
         }
     }
 
     /// A copy of the value of `key`.
-    pub async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_with(key, <[u8]>::to_vec).await
     }
 
     /// Call `f` with the greatest entry whose key is at most `key`. `None`: every key is greater.
-    pub async fn get_le_with<R>(
-        &mut self,
-        key: &[u8],
-        f: impl FnOnce(&[u8], &[u8]) -> R,
-    ) -> Result<Option<R>> {
+    ///
+    /// `f` runs while the tree is borrowed: it must not call the tree.
+    pub async fn get_le_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8], &[u8]) -> R) -> Result<Option<R>> {
         loop {
-            match self.core.find_le(key) {
-                Ok(pos) => {
-                    return Ok(pos.map(|pos| {
-                        let (k, v) = self.core.entry(pos);
-                        f(k, v)
-                    }));
+            let want = {
+                let core = self.core.borrow();
+                match core.find_le(key) {
+                    Ok(pos) => {
+                        return Ok(pos.map(|pos| {
+                            let (k, v) = core.entry(pos);
+                            f(k, v)
+                        }));
+                    }
+                    Err(want) => want,
                 }
-                Err(want) => self.load(want).await?,
-            }
+            };
+            self.make_available(want).await?;
         }
     }
 
     /// Deliver the entries from the cursor on, in key order, until the range ends or `f` breaks. The slices lie in a
     /// page of the tree. After a break the scan can go on with the same cursor.
-    pub async fn scan(
-        &mut self,
-        cur: &mut Cursor,
-        mut f: impl FnMut(&[u8], &[u8]) -> ControlFlow<()>,
-    ) -> Result<()> {
+    ///
+    /// There are no snapshots: other calls run between the leaves of a scan, and the scan sees the tree as it is when
+    /// it reaches each leaf. `f` runs while the tree is borrowed: it must not call the tree.
+    pub async fn scan(&self, cur: &mut Cursor, mut f: impl FnMut(&[u8], &[u8]) -> ControlFlow<()>) -> Result<()> {
         while !cur.is_done() {
-            match self.core.scan_leaf(cur, &mut f) {
+            let step = self.core.borrow().scan_leaf(cur, &mut f);
+            match step {
                 Ok(ControlFlow::Break(())) => break,
                 Ok(ControlFlow::Continue(())) => {}
-                Err(want) => self.load(want).await?,
+                Err(want) => self.make_available(want).await?,
             }
         }
         Ok(())
     }
 
     /// Apply the operations of `batch` in order, all or nothing.
-    pub async fn apply(&mut self, batch: &Batch) -> Result<()> {
+    ///
+    /// Other calls see either none or all of the batch: it is applied in one step that does not wait.
+    pub async fn apply(&self, batch: &Batch) -> Result<()> {
         loop {
-            match self.core.apply(batch.ops()) {
+            if self.flushing.get() {
+                self.changed.wait().await;
+                continue;
+            }
+            let step = self.core.borrow_mut().apply(batch.ops());
+            match step {
                 Ok(()) => return Ok(()),
                 Err(Stop::Err(e)) => return Err(e),
-                Err(Stop::Want(want)) => self.load(want).await?,
+                Err(Stop::Want(want)) => self.make_available(want).await?,
             }
         }
     }
 
     /// Set `key` to `val`.
-    pub async fn put(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+    pub async fn put(&self, key: &[u8], val: &[u8]) -> Result<()> {
         let mut b = Batch::new();
         b.put(key, val);
         self.apply(&b).await
     }
 
     /// Remove `key`.
-    pub async fn del(&mut self, key: &[u8]) -> Result<()> {
+    pub async fn del(&self, key: &[u8]) -> Result<()> {
         let mut b = Batch::new();
         b.del(key);
         self.apply(&b).await
@@ -152,43 +205,61 @@ impl<D: Device> Tree<D> {
 
     /// Write every changed page to the device and return where the tree now starts.
     ///
-    /// Each page goes to an address that held no page of the previous flush, a child before its parent, the root
-    /// last. So until the caller stores the returned root, the tree of the previous flush is still whole.
-    pub async fn flush(&mut self) -> Result<Root> {
-        for d in self.core.dirty_order() {
-            let (addr, buf) = self.core.begin_write(d);
-            let (r, buf) = self.core.dev.write_at(self.core.block_of(addr), buf).await;
-            self.core.end_write(d, buf, r.is_ok());
+    /// The flushed tree is the tree at the moment the flush starts: changes wait until it is done, reads go on. Each
+    /// page goes to an address that held no page of the previous flush, a child before its parent, the root last. So
+    /// until the caller stores the returned root, the tree of the previous flush is still whole.
+    pub async fn flush(&self) -> Result<Root> {
+        while self.flushing.replace(true) {
+            self.changed.wait().await;
+        }
+        let r = self.write_dirty().await;
+        self.flushing.set(false);
+        self.changed.notify();
+        r
+    }
+
+    async fn write_dirty(&self) -> Result<Root> {
+        let order = self.core.borrow().dirty_order();
+        for d in order {
+            let (block, buf) = {
+                let mut core = self.core.borrow_mut();
+                let (addr, buf) = core.begin_write(d);
+                (core.block_of(addr), buf)
+            };
+            let (r, buf) = self.dev.write_at(block, buf).await;
+            self.core.borrow_mut().end_write(d, buf, r.is_ok());
+            self.changed.notify();
             r.map_err(Error::Io)?;
         }
-        self.core.dev.sync().await.map_err(Error::Io)?;
-        Ok(self.core.root())
+        self.dev.sync().await.map_err(Error::Io)?;
+        Ok(self.core.borrow().root())
     }
 
     /// Walk the whole tree, loading what is not in memory, and check its shape. Returns the number of keys.
-    pub async fn check(&mut self) -> Result<usize> {
+    pub async fn check(&self) -> Result<usize> {
         loop {
-            match self.core.check() {
+            let step = self.core.borrow().check();
+            match step {
                 Ok(keys) => return Ok(keys),
                 Err(Stop::Err(e)) => return Err(e),
-                Err(Stop::Want(want)) => self.load(want).await?,
+                Err(Stop::Want(want)) => self.make_available(want).await?,
             }
         }
     }
 
     /// Levels of the tree: 1 when the root is a leaf.
     pub fn height(&self) -> u8 {
-        self.core.root().height
+        self.core.borrow().root().height
     }
 
     /// Number of pages in memory.
     pub fn pages_in_memory(&self) -> usize {
-        self.core.pages_in_memory()
+        self.core.borrow().pages_in_memory()
     }
 
     /// Forget every clean page, so that the next use loads it again.
-    pub fn evict_clean(&mut self) {
-        self.core.evict_clean();
+    pub fn evict_clean(&self) {
+        self.core.borrow_mut().evict_clean();
     }
 }
 
@@ -245,7 +316,7 @@ pub(crate) mod tests {
             block_on(self.0.flush()).unwrap()
         }
         fn dev(&self) -> Rc<SimDevice> {
-            self.0.core.dev.clone()
+            self.0.dev.clone()
         }
         /// The tree as a restart finds it: a new tree on the same device, from the latest flush.
         pub fn reopen(&mut self) -> T {
@@ -305,15 +376,9 @@ pub(crate) mod tests {
     fn entries_over_the_limits_are_refused() {
         let mut t = tree();
         let long_key = vec![0; page::max_key(PSZ) + 1];
-        assert!(matches!(
-            t.put(&long_key, b""),
-            Err(Error::KeyTooLong { .. })
-        ));
+        assert!(matches!(t.put(&long_key, b""), Err(Error::KeyTooLong { .. })));
         let big = vec![0; page::max_entry(PSZ)];
-        assert!(matches!(
-            t.put(b"k", &big),
-            Err(Error::EntryTooLarge { .. })
-        ));
+        assert!(matches!(t.put(b"k", &big), Err(Error::EntryTooLarge { .. })));
         assert_eq!(t.put(b"", &big), Ok(()), "exactly the limit fits");
         assert_eq!(t.check(), Ok(1));
     }
@@ -321,14 +386,11 @@ pub(crate) mod tests {
     #[test]
     fn a_bad_page_size_is_refused() {
         for page_size in [1000, 2048, 5000, 65536] {
-            let r = Tree::create(SimDevice::new(4096, 16, 0), Config { page_size });
+            let r = Tree::create(Rc::new(SimDevice::new(4096, 16, 0)), Config { page_size });
             assert!(matches!(r, Err(Error::BadConfig(_))), "{page_size}");
         }
-        let r = Tree::create(SimDevice::new(8192, 16, 0), Config { page_size: 4096 });
-        assert!(
-            matches!(r, Err(Error::BadConfig(_))),
-            "smaller than a block"
-        );
+        let r = Tree::create(Rc::new(SimDevice::new(8192, 16, 0)), Config { page_size: 4096 });
+        assert!(matches!(r, Err(Error::BadConfig(_))), "smaller than a block");
     }
 
     #[test]
@@ -402,11 +464,7 @@ pub(crate) mod tests {
             .del(b"b")
             .del(b"none");
         t.apply(&b).unwrap();
-        assert_eq!(
-            t.get(b"a").as_deref(),
-            Some(&b"2"[..]),
-            "the later put wins"
-        );
+        assert_eq!(t.get(b"a").as_deref(), Some(&b"2"[..]), "the later put wins");
         assert_eq!(t.get(b"old"), None);
         assert_eq!(t.get(b"b"), None, "put then del leaves nothing");
         assert_eq!(t.check(), Ok(1));
@@ -537,10 +595,7 @@ pub(crate) mod tests {
             let (a, b) = (key(rng.below(5200), 8), key(rng.below(5200), 8));
             let end = (rng.below(4) > 0).then_some(b.as_slice());
             let mut cur = Cursor::new(&a, end);
-            assert_eq!(
-                collect(&mut t, &mut cur, usize::MAX),
-                range(&model, &a, end)
-            );
+            assert_eq!(collect(&mut t, &mut cur, usize::MAX), range(&model, &a, end));
             assert!(cur.is_done());
         }
     }
@@ -625,11 +680,7 @@ pub(crate) mod tests {
         let mut rng = Rng::new(9);
         let (mut t, model) = filled(4000, &mut rng);
         let mut again = t.reopen();
-        assert_eq!(
-            again.0.pages_in_memory(),
-            0,
-            "nothing is loaded before it is needed"
-        );
+        assert_eq!(again.0.pages_in_memory(), 0, "nothing is loaded before it is needed");
         assert_same(&mut again, &model);
         let got = collect(&mut again, &mut Cursor::new(b"", None), usize::MAX);
         assert_eq!(got, range(&model, b"", None));
@@ -676,11 +727,7 @@ pub(crate) mod tests {
         let dev = t.dev();
         let writes = dev.stats().writes;
         t.flush();
-        assert_eq!(
-            dev.stats().writes,
-            writes,
-            "nothing changed, nothing written"
-        );
+        assert_eq!(dev.stats().writes, writes, "nothing changed, nothing written");
 
         t.put(&key(77, 8), b"new").unwrap();
         let after = t.flush();
@@ -707,7 +754,7 @@ pub(crate) mod tests {
         let mut probe = T(Tree::open(dev.clone(), CFG, root).unwrap());
         let (first, _) = model.iter().next().unwrap();
         probe.get(first);
-        let leaf = probe.0.core.loaded_leaves()[0];
+        let leaf = probe.0.core.borrow().loaded_leaves()[0];
         dev.flip_byte(leaf * (PSZ as u64 / 4096), 100);
 
         let mut t = T(Tree::open(dev, CFG, root).unwrap());
@@ -725,7 +772,7 @@ pub(crate) mod tests {
         t.put(k, b"changed").unwrap();
         // the first page of the next flush is the leaf: lose that write
         t.dev().lose_write(1);
-        let mut again = t.reopen();
+        let again = t.reopen();
         let got = block_on(again.0.get(k));
         assert!(matches!(got, Err(Error::Corrupt(_))), "{got:?}");
     }
@@ -744,5 +791,142 @@ pub(crate) mod tests {
         assert_eq!(full, Error::NoSpace);
         assert_eq!(t.check(), Ok(n as usize));
         assert_eq!(t.get(&key(n, 8)), None);
+    }
+
+    // ---------------------------------------------------------------- many calls in flight
+
+    use bt_io::sim::Executor;
+    use std::cell::RefCell;
+
+    #[test]
+    fn readers_in_flight_read_each_page_from_the_device_once() {
+        for seed in 0..10 {
+            let (mut t, model) = filled(3000, &mut Rng::new(20));
+            let again = t.reopen();
+            let dev = again.dev();
+            let before = dev.stats().reads;
+            let mut ex = Executor::new(seed);
+            for (k, v) in model.iter().step_by(5) {
+                let tree = &again.0;
+                ex.spawn(async move {
+                    assert_eq!(tree.get(k).await.unwrap().as_ref(), Some(v));
+                });
+            }
+            ex.run();
+            drop(ex);
+            let read = dev.stats().reads - before;
+            assert_eq!(read, again.0.pages_in_memory() as u64, "no page was read twice");
+        }
+    }
+
+    #[test]
+    fn a_batch_is_seen_whole_or_not_at_all() {
+        for seed in 0..20 {
+            let t = tree();
+            block_on(t.0.put(b"a", b"0")).unwrap();
+            block_on(t.0.put(b"b", b"0")).unwrap();
+            let mut ex = Executor::new(seed);
+            for i in 1..20u8 {
+                let tree = &t.0;
+                ex.spawn(async move {
+                    let mut b = Batch::new();
+                    b.put(b"a", &[i]).put(b"b", &[i]);
+                    tree.apply(&b).await.unwrap();
+                });
+                ex.spawn(async move {
+                    // both keys are in one leaf, so one step of a scan sees them at one moment
+                    let mut seen = Vec::new();
+                    let mut cur = Cursor::new(b"a", None);
+                    let all = |_: &[u8], v: &[u8]| {
+                        seen.push(v.to_vec());
+                        ControlFlow::Continue(())
+                    };
+                    tree.scan(&mut cur, all).await.unwrap();
+                    assert_eq!(seen[0], seen[1], "half a batch was visible");
+                });
+            }
+            ex.run();
+        }
+    }
+
+    /// Writers, readers and a flusher in flight. Every flush leaves the tree of one moment on the device.
+    #[test]
+    fn calls_in_flight_keep_the_tree_and_every_flush_whole() {
+        for seed in 0..12 {
+            let (mut t, model) = filled(1500, &mut Rng::new(30 + seed));
+            // start cold, so that calls wait for pages while others run
+            let t = t.reopen();
+            let dev = t.dev();
+            let tree = &t.0;
+            // the batches in the order they were applied, and after how many of them each flush started
+            let applied = RefCell::new(Vec::<Batch>::new());
+            let flushes = RefCell::new(Vec::<(Root, usize)>::new());
+            let mut ex = Executor::new(seed);
+            for w in 0..6u64 {
+                let applied = &applied;
+                ex.spawn(async move {
+                    let mut rng = Rng::new(1000 * seed + w);
+                    for _ in 0..40 {
+                        let mut b = Batch::new();
+                        for _ in 0..1 + rng.below(8) {
+                            let k = key(rng.below(5000), 8);
+                            if rng.below(3) == 0 {
+                                b.del(&k);
+                            } else {
+                                b.put(&k, &rng.bytes_below(700));
+                            }
+                        }
+                        tree.apply(&b).await.unwrap();
+                        // no await since the batch was applied: this is the order of application
+                        applied.borrow_mut().push(b);
+                    }
+                });
+            }
+            for r in 0..3u64 {
+                ex.spawn(async move {
+                    let mut rng = Rng::new(2000 * seed + r);
+                    for _ in 0..150 {
+                        tree.get(&key(rng.below(5000), 8)).await.unwrap();
+                    }
+                });
+            }
+            let (applied_ref, flushes_ref) = (&applied, &flushes);
+            ex.spawn(async move {
+                for _ in 0..6 {
+                    // one flusher, so the flush starts in this step: after exactly these batches
+                    let before = applied_ref.borrow().len();
+                    let root = tree.flush().await.unwrap();
+                    flushes_ref.borrow_mut().push((root, before));
+                    for _ in 0..30 {
+                        tree.get(b"x").await.unwrap();
+                    }
+                }
+            });
+            ex.run();
+            drop(ex);
+
+            let state_after = |n: usize| {
+                let mut m = model.clone();
+                for b in &applied.borrow()[..n] {
+                    for op in b.ops() {
+                        match op {
+                            crate::Op::Put { key, val } => m.insert(key.to_vec(), val.to_vec()),
+                            crate::Op::Del { key } => m.remove(key),
+                        };
+                    }
+                }
+                m
+            };
+            let total = applied.borrow().len();
+            assert_eq!(total, 240);
+            assert_same(
+                &mut T(Tree::open(dev.clone(), CFG, block_on(tree.flush()).unwrap()).unwrap()),
+                &state_after(total),
+            );
+            for &(root, n) in flushes.borrow().iter() {
+                let mut old = T(Tree::open(dev.clone(), CFG, root).unwrap());
+                assert_same(&mut old, &state_after(n));
+            }
+        }
     }
 }

@@ -143,10 +143,7 @@ mod tests {
 
     #[test]
     fn check_rejects_transfers_past_the_end() {
-        let past = Error::OutOfRange {
-            block: 99,
-            blocks: 2,
-        };
+        let past = Error::OutOfRange { block: 99, blocks: 2 };
         assert_eq!(GEO.check(99, 2 * 4096), Err(past));
         assert!(GEO.check(u64::MAX, 4096).is_err());
     }

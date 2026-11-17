@@ -5,6 +5,7 @@
 mod batch;
 mod core;
 mod error;
+mod event;
 pub mod page;
 mod tree;
 

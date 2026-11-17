@@ -47,19 +47,14 @@ impl Batch {
         let mut buf = Vec::with_capacity(4 + payload.len() + 64);
         buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         buf.extend_from_slice(payload);
-        Batch {
-            ops_at: buf.len(),
-            buf,
-        }
+        Batch { ops_at: buf.len(), buf }
     }
 
     /// Set `key` to `val`.
     pub fn put(&mut self, key: &[u8], val: &[u8]) -> &mut Self {
         self.buf.push(PUT);
-        self.buf
-            .extend_from_slice(&(key.len() as u32).to_le_bytes());
-        self.buf
-            .extend_from_slice(&(val.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(&(val.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(key);
         self.buf.extend_from_slice(val);
         self
@@ -68,8 +63,7 @@ impl Batch {
     /// Remove `key`.
     pub fn del(&mut self, key: &[u8]) -> &mut Self {
         self.buf.push(DEL);
-        self.buf
-            .extend_from_slice(&(key.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(key);
         self
     }
@@ -119,9 +113,7 @@ fn next_op<'a>(b: &mut &'a [u8]) -> Option<Op<'a>> {
         }
         DEL => {
             let klen = take_len(b)?;
-            Some(Op::Del {
-                key: take(b, klen)?,
-            })
+            Some(Op::Del { key: take(b, klen)? })
         }
         _ => None,
     }
@@ -168,10 +160,7 @@ mod tests {
         assert!(b.is_empty());
         b.put(b"k1", b"v1").del(b"k2").put(b"", b"");
         let want = [
-            Op::Put {
-                key: b"k1",
-                val: b"v1",
-            },
+            Op::Put { key: b"k1", val: b"v1" },
             Op::Del { key: b"k2" },
             Op::Put { key: b"", val: b"" },
         ];

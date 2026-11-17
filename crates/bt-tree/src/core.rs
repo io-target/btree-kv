@@ -56,6 +56,17 @@ struct Frame<B> {
     dirty: bool,
 }
 
+/// Where a page is right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageState {
+    /// Not in memory: it must be read from the device.
+    Absent,
+    /// In memory, but its buffer is out for a device write.
+    Busy,
+    /// In memory and usable.
+    Ready,
+}
+
 /// One step of a descent: the frame of an interior page and the entry that was followed.
 #[derive(Clone, Copy, Debug)]
 struct Hop {
@@ -200,19 +211,11 @@ impl<D: Device> Core<D> {
     }
 
     fn buf(&self, f: u32) -> &[u8] {
-        self.frame(f)
-            .buf
-            .as_ref()
-            .expect("the page is in memory")
-            .as_ref()
+        self.frame(f).buf.as_ref().expect("the page is in memory").as_ref()
     }
 
     fn buf_mut(&mut self, f: u32) -> &mut [u8] {
-        self.frame_mut(f)
-            .buf
-            .as_mut()
-            .expect("the page is in memory")
-            .as_mut()
+        self.frame_mut(f).buf.as_mut().expect("the page is in memory").as_mut()
     }
 
     /// How a parent names the dirty page in frame `f`. The checksum is filled in when the page is written.
@@ -224,10 +227,7 @@ impl<D: Device> Core<D> {
     }
 
     fn alloc_addr(&mut self) -> u64 {
-        assert!(
-            self.next_addr < self.pages,
-            "space was reserved before the change"
-        );
+        assert!(self.next_addr < self.pages, "space was reserved before the change");
         self.next_addr += 1;
         self.next_addr - 1
     }
@@ -266,12 +266,21 @@ impl<D: Device> Core<D> {
         self.free_frames.push(f);
     }
 
-    /// The frame of the page `child` names, if it is in memory.
+    /// The frame of the page `child` names, if it is in memory and its buffer is not out for a write.
     fn resident(&self, child: ChildRef, level: u8) -> std::result::Result<u32, Want> {
-        self.map
-            .get(&child.addr)
-            .copied()
-            .ok_or(Want { child, level })
+        match self.map.get(&child.addr) {
+            Some(&f) if self.frame(f).buf.is_some() => Ok(f),
+            _ => Err(Want { child, level }),
+        }
+    }
+
+    /// Where the page at `addr` is right now.
+    pub fn state_of(&self, addr: u64) -> PageState {
+        match self.map.get(&addr) {
+            None => PageState::Absent,
+            Some(&f) if self.frame(f).buf.is_some() => PageState::Ready,
+            Some(_) => PageState::Busy,
+        }
     }
 
     /// Take a page read from the device into memory, after checking it against what its parent says about it.
@@ -378,10 +387,7 @@ impl<D: Device> Core<D> {
     fn check_entry(&self, key: &[u8], val: &[u8]) -> Result<()> {
         let max = page::max_key(self.psz);
         if key.len() > max {
-            return Err(Error::KeyTooLong {
-                len: key.len(),
-                max,
-            });
+            return Err(Error::KeyTooLong { len: key.len(), max });
         }
         let (len, max) = (key.len() + val.len(), page::max_entry(self.psz));
         if len > max {
@@ -451,10 +457,7 @@ impl<D: Device> Core<D> {
         let into = if key < sep.as_slice() { leaf } else { right };
         let p = self.buf_mut(into);
         let at = page::search(p, key).expect_err("the key was removed");
-        assert!(
-            page::insert_leaf(p, at, key, val),
-            "an entry fits after one split"
-        );
+        assert!(page::insert_leaf(p, at, key, val), "an entry fits after one split");
         self.add_child(self.path.len(), &sep, right);
     }
 
@@ -467,10 +470,7 @@ impl<D: Device> Core<D> {
             .get_disjoint_mut([left as usize, right as usize])
             .expect("two different frames");
         let (l, r) = (l.as_mut().unwrap(), r.as_mut().unwrap());
-        page::split(
-            l.buf.as_mut().unwrap().as_mut(),
-            r.buf.as_mut().unwrap().as_mut(),
-        );
+        page::split(l.buf.as_mut().unwrap().as_mut(), r.buf.as_mut().unwrap().as_mut());
         right
     }
 
@@ -488,10 +488,7 @@ impl<D: Device> Core<D> {
             self.height += 1;
             return;
         }
-        let Hop {
-            frame: parent,
-            index,
-        } = self.path[depth - 1];
+        let Hop { frame: parent, index } = self.path[depth - 1];
         if page::insert_child(self.buf_mut(parent), index + 1, sep, right_ref) {
             return;
         }
@@ -534,10 +531,7 @@ impl<D: Device> Core<D> {
     fn unlink(&mut self, mut f: u32) {
         for depth in (0..self.path.len()).rev() {
             self.drop_page(f);
-            let Hop {
-                frame: parent,
-                index,
-            } = self.path[depth];
+            let Hop { frame: parent, index } = self.path[depth];
             let p = self.buf_mut(parent);
             page::remove(p, index);
             if page::nslots(p) > 0 {
@@ -604,13 +598,7 @@ impl<D: Device> Core<D> {
             None => self.root = named,
             Some((pf, index)) => page::set_child(self.buf_mut(pf), index, named),
         }
-        (
-            addr,
-            self.frame_mut(d.frame)
-                .buf
-                .take()
-                .expect("the page is in memory"),
-        )
+        (addr, self.frame_mut(d.frame).buf.take().expect("the page is in memory"))
     }
 
     /// Take the buffer back after the write; `written`: the page is clean now.

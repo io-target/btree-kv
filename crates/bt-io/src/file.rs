@@ -33,11 +33,7 @@ impl FileDevice {
 
     /// Open an existing file. Its length gives the number of blocks.
     pub fn open(path: &Path, block_size: u32) -> Result<FileDevice> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(io)?;
+        let file = OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
         let blocks = file.metadata().map_err(io)?.len() / u64::from(block_size);
         Ok(FileDevice::with(file, block_size, blocks))
     }
@@ -112,11 +108,7 @@ mod tests {
         let (r, buf) = block_on(d.read_at(3, d.alloc(8192)));
         assert_eq!((r, buf), (Ok(()), vec![7; 8192]));
         let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
-        assert_eq!(
-            (r, buf),
-            (Ok(()), vec![0; 4096]),
-            "unwritten blocks read as zeroes"
-        );
+        assert_eq!((r, buf), (Ok(()), vec![0; 4096]), "unwritten blocks read as zeroes");
         std::fs::remove_file(&path).unwrap();
     }
 }

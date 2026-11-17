@@ -73,12 +73,7 @@ impl<D: Device> Core<D> {
                 return Ok(ControlFlow::Break(()));
             }
         }
-        if has_fence
-            && cur
-                .end
-                .as_deref()
-                .is_none_or(|end| cur.fence.as_slice() < end)
-        {
+        if has_fence && cur.end.as_deref().is_none_or(|end| cur.fence.as_slice() < end) {
             std::mem::swap(&mut cur.next, &mut cur.fence);
         } else {
             cur.done = true;
