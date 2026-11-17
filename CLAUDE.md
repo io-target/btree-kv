@@ -4,14 +4,24 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-This repository holds a plan and no code yet. `docs/plan.md` is the agreed
-design for a generic, async B+tree key-value engine in Rust. Read it before
-doing anything: every decision below is explained there.
+`docs/plan.md` is the agreed design for a generic, async B+tree key-value
+engine in Rust. Read it before doing anything: every decision below is
+explained there. `docs/design.md` describes what is built so far.
 
-There is no Cargo workspace, so there are no build, lint or test commands
-yet. Commit 1 of the plan (section 7) creates the workspace and CI with
-`cargo fmt`, `cargo clippy` and `cargo test`. Update this file in that
-commit with the real commands, including how to run one test.
+The code follows the commit order in `docs/plan.md` section 7. Done so
+far: commit 1 (`bt-io`). The other crates do not exist yet.
+
+## Commands
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p bt-io a_crash_tears        # one test, by a part of its name
+```
+
+CI (`.github/workflows/ci.yml`) runs the first three. All must pass
+before a commit.
 
 ## Architecture (as planned)
 
@@ -65,7 +75,7 @@ These come from `docs/plan.md` and must hold in every commit:
   shape. Each commit adds its model test (against `BTreeMap`) and, from the
   checkpoint commit on, its crash tests on the simulated device.
 - **Docs move with the code.** A commit that changes the design updates
-  `docs/design.md` (created with the first code commit) in the same commit.
+  `docs/design.md` in the same commit.
   If a decision in `docs/plan.md` changes, change the plan too.
 - **Doc style:** simple English, short paragraphs, tables and diagrams
   before prose.

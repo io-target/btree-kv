@@ -199,7 +199,7 @@ pub trait Device {
 }
 
 pub trait Clock {
-    fn now(&self) -> Instant;
+    fn now(&self) -> Duration;                    // since a fixed origin
     async fn sleep(&self, d: Duration);
 }
 ```

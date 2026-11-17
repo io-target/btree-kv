@@ -1,0 +1,153 @@
+use std::fmt;
+use std::rc::Rc;
+
+/// A buffer a [`Device`] reads into and writes from. Its length is a whole number of blocks.
+pub trait IoBuf: AsRef<[u8]> + AsMut<[u8]> + 'static {}
+
+impl IoBuf for Vec<u8> {}
+
+/// The shape of a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    /// Bytes per block. Every offset and length is in whole blocks.
+    pub block_size: u32,
+    /// Number of blocks.
+    pub blocks: u64,
+    /// Largest number of blocks one read or write may carry.
+    pub max_transfer: u32,
+}
+
+impl Geometry {
+    /// Number of blocks a buffer of `len` bytes covers at `block`, or why such a transfer is not allowed.
+    pub fn check(&self, block: u64, len: usize) -> Result<u32> {
+        let bs = self.block_size as usize;
+        if len == 0 || !len.is_multiple_of(bs) || len / bs > self.max_transfer as usize {
+            return Err(Error::BadLength { len });
+        }
+        let n = (len / bs) as u32;
+        match block.checked_add(u64::from(n)) {
+            Some(end) if end <= self.blocks => Ok(n),
+            _ => Err(Error::OutOfRange { block, blocks: n }),
+        }
+    }
+}
+
+/// Why a device call failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The transfer does not lie inside the device.
+    OutOfRange { block: u64, blocks: u32 },
+    /// The buffer is empty, not a whole number of blocks, or longer than `max_transfer`.
+    BadLength { len: usize },
+    /// The device stopped working (a crash in the simulator, a failed drive).
+    Dead,
+    /// An error reported by the backend.
+    Io(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::OutOfRange { block, blocks } => {
+                write!(f, "{blocks} blocks at block {block} are outside the device")
+            }
+            Error::BadLength { len } => write!(f, "bad transfer length {len}"),
+            Error::Dead => f.write_str("the device is dead"),
+            Error::Io(m) => write!(f, "device error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The outcome of a transfer together with the buffer that was passed in.
+pub type IoResult<B> = (Result<()>, B);
+
+/// A block device, or anything that can stand in for one.
+///
+/// A write that completed is expected to be durable only after [`Device::sync`] returns. A write-through backend makes
+/// `sync` return at once; the engine calls it at its durability points either way.
+#[expect(
+    async_fn_in_trait,
+    reason = "one thread owns a device handle: the futures need not be Send"
+)]
+pub trait Device {
+    type Buf: IoBuf;
+
+    fn geometry(&self) -> Geometry;
+
+    /// A zeroed buffer of `len` bytes for this device.
+    fn alloc(&self, len: usize) -> Self::Buf;
+
+    /// Fill `buf` from the blocks starting at `block`.
+    async fn read_at(&self, block: u64, buf: Self::Buf) -> IoResult<Self::Buf>;
+
+    /// Write `buf` to the blocks starting at `block`.
+    async fn write_at(&self, block: u64, buf: Self::Buf) -> IoResult<Self::Buf>;
+
+    /// Return when every completed write is on stable media.
+    async fn sync(&self) -> Result<()>;
+}
+
+macro_rules! forward_device {
+    ($ty:ty) => {
+        impl<D: Device + ?Sized> Device for $ty {
+            type Buf = D::Buf;
+
+            fn geometry(&self) -> Geometry {
+                (**self).geometry()
+            }
+            fn alloc(&self, len: usize) -> Self::Buf {
+                (**self).alloc(len)
+            }
+            async fn read_at(&self, block: u64, buf: Self::Buf) -> IoResult<Self::Buf> {
+                (**self).read_at(block, buf).await
+            }
+            async fn write_at(&self, block: u64, buf: Self::Buf) -> IoResult<Self::Buf> {
+                (**self).write_at(block, buf).await
+            }
+            async fn sync(&self) -> Result<()> {
+                (**self).sync().await
+            }
+        }
+    };
+}
+
+forward_device!(&D);
+forward_device!(Rc<D>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GEO: Geometry = Geometry {
+        block_size: 4096,
+        blocks: 100,
+        max_transfer: 8,
+    };
+
+    #[test]
+    fn check_accepts_whole_blocks_inside_the_device() {
+        assert_eq!(GEO.check(0, 4096), Ok(1));
+        assert_eq!(GEO.check(92, 8 * 4096), Ok(8));
+    }
+
+    #[test]
+    fn check_rejects_bad_lengths() {
+        for len in [0, 1, 4095, 4097, 9 * 4096] {
+            assert_eq!(GEO.check(0, len), Err(Error::BadLength { len }));
+        }
+    }
+
+    #[test]
+    fn check_rejects_transfers_past_the_end() {
+        let past = Error::OutOfRange {
+            block: 99,
+            blocks: 2,
+        };
+        assert_eq!(GEO.check(99, 2 * 4096), Err(past));
+        assert!(GEO.check(u64::MAX, 4096).is_err());
+    }
+}
