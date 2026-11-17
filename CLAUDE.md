@@ -8,8 +8,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 engine in Rust. Read it before doing anything: every decision below is
 explained there. `docs/design.md` describes what is built so far.
 
-The code follows the commit order in `docs/plan.md` section 7. Done so
-far: see `git log` for the current position.
+The code follows the commit order in `docs/plan.md` section 7. Section 7a
+of the plan lists what is done and what is not.
 
 ## Commands
 
@@ -18,12 +18,13 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p bt-io a_crash_tears        # one test, by a part of its name
+cargo run --release -p bt-kv --example bench
 ```
 
 CI (`.github/workflows/ci.yml`) runs the first three. All must pass
 before a commit.
 
-## Architecture (as planned)
+## Architecture
 
 One Cargo workspace, four crates. The split is the main design constraint:
 
@@ -33,6 +34,13 @@ One Cargo workspace, four crates. The split is the main design constraint:
 | `bt-wal` | A ring of opaque records on a device region | `bt-io` |
 | `bt-tree` | Pages, page cache, the seven operations, checkpoint images | `bt-io` |
 | `bt-kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
+
+Two more crates sit outside that split and do not use the workspace lints,
+because each needs `unsafe`: `bt-uring` (the io_uring device) and
+`bt-alloc-test` (tests with a counting global allocator).
+
+Inside `bt-tree`, `core.rs` holds every step that does not wait and
+`tree.rs` is the async layer that loads pages and runs a step again.
 
 `bt-tree` must not know that `bt-wal` exists. Only `bt-kv` knows the order
 in which the tree and the log are written.
