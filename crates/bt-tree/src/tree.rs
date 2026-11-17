@@ -3,6 +3,7 @@
 //! A parent names a child by its address. The pages that are in memory sit in `frames`, and `map` finds a frame by the
 //! address of its page. A call that needs a page which is not in memory reports it as a [`Want`] and changes nothing.
 
+use crate::batch::{Op, Ops};
 use crate::page::{self, ChildRef, INTERIOR, LEAF};
 use crate::{Error, Result};
 use bt_io::Device;
@@ -211,6 +212,46 @@ impl<D: Device> Tree<D> {
         Ok(())
     }
 
+    /// Apply the operations of a batch in order, all or nothing.
+    ///
+    /// Two phases. *Prepare* checks every operation and that every page it needs is in memory; if anything is wrong or
+    /// missing, nothing has changed. *Apply* then makes all the changes in one step and cannot fail.
+    pub fn apply(&mut self, ops: Ops<'_>) -> Result<()> {
+        for op in ops.clone() {
+            match op {
+                Op::Put { key, val } => self.check_entry(key, val)?,
+                Op::Del { key } => self.check_entry(key, &[])?,
+            }
+        }
+        self.prepare(ops.clone()).expect("every page is in memory");
+        for op in ops {
+            match op {
+                Op::Put { key, val } => {
+                    let leaf = self.locate(key).expect("prepared");
+                    self.put_in(leaf, key, val);
+                }
+                Op::Del { key } => {
+                    let leaf = self.locate(key).expect("prepared");
+                    self.del_in(leaf, key);
+                }
+            }
+        }
+        self.finish();
+        Ok(())
+    }
+
+    /// Check that the pages on the way to every key of `ops` are in memory.
+    ///
+    /// That is enough for the apply phase: applying only splits pages that are in memory into pages that are in
+    /// memory, and unlinks nothing before all operations are done, so no key is ever routed to another page.
+    fn prepare(&self, ops: Ops<'_>) -> std::result::Result<(), Want> {
+        for op in ops {
+            let (Op::Put { key, .. } | Op::Del { key }) = op;
+            self.find_leaf(key)?;
+        }
+        Ok(())
+    }
+
     /// Set `key` to `val`.
     pub fn put(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         self.check_entry(key, val)?;
@@ -294,6 +335,12 @@ impl<D: Device> Tree<D> {
     /// Remove `key`. Returns whether it was there.
     pub fn del(&mut self, key: &[u8]) -> bool {
         let leaf = self.locate(key).expect("every page is in memory");
+        let found = self.del_in(leaf, key);
+        self.finish();
+        found
+    }
+
+    fn del_in(&mut self, leaf: u32, key: &[u8]) -> bool {
         let p = self.buf_mut(leaf);
         let Ok(i) = page::search(p, key) else {
             return false;
@@ -302,7 +349,6 @@ impl<D: Device> Tree<D> {
         if page::nslots(p) == 0 && self.height > 1 {
             self.emptied.push(key.to_vec());
         }
-        self.finish();
         true
     }
 
@@ -570,6 +616,92 @@ pub(crate) mod tests {
                     }
                 }
                 assert_same(&t, &model);
+            }
+        }
+    }
+    #[test]
+    fn a_batch_applies_its_operations_in_order() {
+        let mut t = tree();
+        t.put(b"old", b"1").unwrap();
+        let mut b = crate::Batch::new();
+        b.put(b"a", b"1")
+            .put(b"a", b"2")
+            .del(b"old")
+            .put(b"b", b"1")
+            .del(b"b")
+            .del(b"none");
+        t.apply(b.ops()).unwrap();
+        assert_eq!(
+            t.get(b"a").as_deref(),
+            Some(&b"2"[..]),
+            "the later put wins"
+        );
+        assert_eq!(t.get(b"old"), None);
+        assert_eq!(t.get(b"b"), None, "put then del leaves nothing");
+        assert_eq!(t.check(), Ok(1));
+    }
+
+    #[test]
+    fn a_batch_with_a_bad_operation_changes_nothing() {
+        let mut t = tree();
+        t.put(b"keep", b"1").unwrap();
+        let mut b = crate::Batch::new();
+        b.put(b"new", b"1").del(b"keep").put(b"big", &vec![0; PSZ]);
+        assert!(matches!(t.apply(b.ops()), Err(Error::EntryTooLarge { .. })));
+        assert_eq!(t.get(b"new"), None);
+        assert_eq!(t.get(b"keep").as_deref(), Some(&b"1"[..]));
+        let mut b = crate::Batch::new();
+        b.put(b"new", b"1").del(&vec![0; PSZ]);
+        assert!(matches!(t.apply(b.ops()), Err(Error::KeyTooLong { .. })));
+        assert_eq!(t.check(), Ok(1));
+    }
+
+    #[test]
+    fn a_batch_may_empty_a_leaf_and_fill_it_again() {
+        let mut t = tree();
+        for n in 0..2000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        // delete a run of keys that covers whole leaves, then put some of them back, all in one batch
+        let mut b = crate::Batch::new();
+        for n in 500..900 {
+            b.del(&key(n, 8));
+        }
+        for n in (500..900).step_by(7) {
+            b.put(&key(n, 8), b"back");
+        }
+        t.apply(b.ops()).unwrap();
+        assert_eq!(t.check(), Ok(2000 - 400 + 58));
+        assert_eq!(t.get(&key(507, 8)).as_deref(), Some(&b"back"[..]));
+        assert_eq!(t.get(&key(508, 8)), None);
+    }
+
+    #[test]
+    fn random_batches_match_a_model() {
+        for seed in 0..6 {
+            let mut rng = Rng::new(seed);
+            let mut t = tree();
+            let mut model = BTreeMap::new();
+            let mut b = crate::Batch::new();
+            for round in 0..1500 {
+                b.clear();
+                // some rounds mostly delete, so leaves empty inside a batch
+                let del_weight = if (round / 100) % 2 == 0 { 3 } else { 8 };
+                for _ in 0..1 + rng.below(25) {
+                    let k = key(rng.below(1200), 8 + rng.below(30) as usize);
+                    if rng.below(10) < del_weight {
+                        b.del(&k);
+                        model.remove(&k);
+                    } else {
+                        let v = rng.bytes_below(900);
+                        b.put(&k, &v);
+                        model.insert(k, v);
+                    }
+                }
+                t.apply(b.ops()).unwrap();
+                if round % 100 == 99 {
+                    assert_same(&t, &model);
+                }
             }
         }
     }

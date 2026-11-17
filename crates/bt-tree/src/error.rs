@@ -7,6 +7,8 @@ pub enum Error {
     KeyTooLong { len: usize, max: usize },
     /// Key plus value is longer than a page of this size takes. The caller splits such a value.
     EntryTooLarge { len: usize, max: usize },
+    /// Bytes that should be a batch are not one.
+    BadBatch(&'static str),
     /// The configuration is not usable.
     BadConfig(&'static str),
 }
@@ -18,6 +20,7 @@ impl fmt::Display for Error {
             Error::EntryTooLarge { len, max } => {
                 write!(f, "key plus value of {len} bytes, at most {max}")
             }
+            Error::BadBatch(m) => write!(f, "bad batch: {m}"),
             Error::BadConfig(m) => write!(f, "bad configuration: {m}"),
         }
     }

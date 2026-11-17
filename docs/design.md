@@ -192,3 +192,31 @@ deliver**, not a place in a page.
 descent notes the nearest subtree to the left. If the leaf has no entry
 at or below the key, the answer is the last key of that subtree, found by
 walking down its right edge.
+
+## 5. Batches: all or nothing
+
+A `Batch` is a list of puts and deletes. It is encoded once, while the
+caller adds operations, in the form a log will store:
+
+```
+ payload_len u32 | payload | op | op | ...
+
+ put:  1 | klen u32 | vlen u32 | key | value
+ del:  2 | klen u32 | key
+```
+
+The payload is opaque bytes of the caller. `decode` reads the same bytes
+back without a copy, and refuses damaged bytes without a panic.
+
+`Tree::apply` has two phases:
+
+| Phase | What it does | Can it fail? |
+|---|---|---|
+| Prepare | Check every operation (sizes), and that the pages on the way to every key are in memory | Yes, and then nothing has changed |
+| Apply | Make all the changes in order, then `finish` | No |
+
+**Why preparing the paths is enough.** While a batch is applied, the tree
+changes shape only by splitting pages that are in memory into pages that
+are in memory. Nothing is unlinked before the last operation is done. So
+a key is never routed to a page that was not prepared, and the apply
+phase never meets a missing page.
