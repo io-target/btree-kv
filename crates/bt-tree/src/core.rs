@@ -199,6 +199,9 @@ pub(crate) struct Core<D: Device> {
     delta_cap: usize,
     /// The delta pages on the device, and the pages of their directory.
     dpages: AddrMap<DeltaPage>,
+    /// For each delta page, the addresses of the leaf versions with an entry in it, so that cleaning a page does
+    /// not look at every chain. An address may stay here after its chain is gone.
+    dbases: AddrMap<Vec<u64>>,
     dir: Vec<u64>,
     dir_head: ChildRef,
     /// The set of delta pages changed since the directory was written.
@@ -280,6 +283,7 @@ impl<D: Device> Core<D> {
             chain_bytes: 0,
             delta_cap: cfg.delta_cap,
             dpages: AddrMap::default(),
+            dbases: AddrMap::default(),
             dir: Vec::new(),
             dir_head: ChildRef::default(),
             dir_dirty: false,
@@ -388,9 +392,7 @@ impl<D: Device> Core<D> {
         // a delta page with nothing live is not needed
         let empty: Vec<u64> = t.dpages.iter().filter(|(_, d)| d.live == 0).map(|(&a, _)| a).collect();
         for addr in empty {
-            t.dpages.remove(&addr);
-            t.retired.insert(addr);
-            t.dir_dirty = true;
+            t.drop_dpage(addr);
         }
         Ok(t)
     }
@@ -409,6 +411,15 @@ impl<D: Device> Core<D> {
         });
         chains[at].bytes += changes.len();
         chains[at].entries.push((changes, page));
+        self.dbases.entry(page).or_default().push(base.at.addr);
+    }
+
+    /// Forget a delta page in which nothing is live. The next checkpoint frees it.
+    fn drop_dpage(&mut self, addr: u64) {
+        self.dpages.remove(&addr);
+        self.dbases.remove(&addr);
+        self.retired.insert(addr);
+        self.dir_dirty = true;
     }
 
     /// Bytes of the chain of `base`.
@@ -1450,29 +1461,46 @@ impl<D: Device> Core<D> {
             return out;
         }
         let busy: HashSet<Base> = pending.iter().map(|(base, _, _)| *base).collect();
+        // only the chains with an entry in a picked page: the leaf versions those pages name
+        let mut bases: Vec<u64> = victims
+            .iter()
+            .flat_map(|page| self.dbases.get(page).into_iter().flatten().copied())
+            .collect();
+        bases.sort_unstable();
+        bases.dedup();
         let Core {
             chains,
             dpages,
             chain_bytes,
             ..
         } = self;
-        for chain in chains.values_mut().flatten() {
-            let hit = chain
-                .entries
-                .iter()
-                .any(|(_, page)| victims.binary_search(page).is_ok());
-            if !hit || busy.contains(&chain.base) {
-                continue;
+        for addr in &bases {
+            for chain in chains.get_mut(addr).into_iter().flatten() {
+                let hit = chain
+                    .entries
+                    .iter()
+                    .any(|(_, page)| victims.binary_search(page).is_ok());
+                if !hit || busy.contains(&chain.base) {
+                    continue;
+                }
+                let merged = delta::merge(chain.entries.iter().map(|(changes, _)| changes.as_slice()));
+                // older entries of this chain may stay on the device in pages that are not cleaned: this one voids them
+                out.push((chain.base, merged, true));
+                for (_, page) in chain.entries.drain(..) {
+                    dpages.get_mut(&page).expect("the delta page of an entry").live -= 1;
+                }
+                *chain_bytes -= chain.bytes;
+                chain.bytes = 0;
             }
-            let merged = delta::merge(chain.entries.iter().map(|(changes, _)| changes.as_slice()));
-            // older entries of this chain may stay on the device in pages that are not cleaned: this one voids them
-            out.push((chain.base, merged, true));
-            for (_, page) in chain.entries.drain(..) {
-                dpages.get_mut(&page).expect("the delta page of an entry").live -= 1;
-            }
-            *chain_bytes -= chain.bytes;
-            chain.bytes = 0;
         }
+        // the list of leaf versions of each page must name every chain with an entry there
+        debug_assert!(self.chains.values().flatten().all(|chain| {
+            busy.contains(&chain.base)
+                || chain
+                    .entries
+                    .iter()
+                    .all(|(_, page)| victims.binary_search(page).is_err())
+        }));
         let empty: Vec<u64> = self
             .dpages
             .iter()
@@ -1480,9 +1508,7 @@ impl<D: Device> Core<D> {
             .map(|(&a, _)| a)
             .collect();
         for addr in empty {
-            self.dpages.remove(&addr);
-            self.retired.insert(addr);
-            self.dir_dirty = true;
+            self.drop_dpage(addr);
         }
         out
     }
@@ -1852,9 +1878,7 @@ impl<D: Device> Core<D> {
                     *live -= 1;
                     if *live == 0 {
                         // no entry of this delta page is needed: the next checkpoint frees it
-                        self.dpages.remove(&page);
-                        self.retired.insert(page);
-                        self.dir_dirty = true;
+                        self.drop_dpage(page);
                     }
                 }
             }

@@ -2157,3 +2157,32 @@ because a call that ran meanwhile may have changed the tree.
 
 Test: a tree of over 3 000 pages and three levels is checked after a
 reopen. Each page is read once, and it takes 0.2 s where it took 11 s.
+
+## 34. The freeze step, again (17f)
+
+Section 22.3 left the freeze at 57 ms. Since then the checksum got the
+CPU's instructions (31.1), which took most of the packing time. Timed
+again on the machine of section 31, in the benchmark on the simulated
+device, a usual freeze took 10 to 14 ms and the longest 25 ms:
+
+| Part of the freeze | Usual time | What it does |
+|---|---|---|
+| Settle | 5 to 7 ms | For each dirty leaf: back to its base address, or stay to be written whole |
+| Clean delta pages | 2 to 3 ms | Take the live chains out of the emptiest delta pages |
+| Pack | 2 to 6 ms | Copy the entries into delta pages, sum them, write the directory |
+| The rest | 1 ms | The order of the pages to write, the copy of the bitmap |
+
+### 34.1 Cleaning looks only at the chains it needs
+
+`clean_delta_pages` picks at most 16 delta pages, and then went through
+**every** chain in memory, about 20 000, to find those with an entry in
+a picked page.
+
+Now `Core::dbases` keeps, for each delta page, the addresses of the leaf
+versions with an entry in it. It is filled where an entry joins a chain
+and dropped with its delta page. An address may stay in a list after its
+chain is gone; cleaning then finds no chain, or a chain with no entry in
+that page, and passes on. Debug builds check after each cleaning that no
+chain with an entry in a picked page was missed.
+
+Cleaning now takes 0.3 to 1 ms.
