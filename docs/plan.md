@@ -318,7 +318,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 21 | `bytes` conversions for device buffers | Done, behind the feature `bytes`. See `design.md` section 26 |
 | 20a | Direct I/O with aligned buffers in `bt-uring`, durability modes | Done. See `design.md` section 25 |
 | 20b | Buffers registered with the ring | Not done: to decide after a run on a real drive |
-| - | `LICENSE` file | Not added: only the SPDX id in `Cargo.toml` |
+| 22 | Licence files | Done: MIT or Apache-2.0, as the ioutgt project: `LICENSE-MIT` and `LICENSE-APACHE` |
 
 ## 8. Conventions
 
@@ -327,7 +327,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | Rust | 2024 edition, current stable |
 | Unsafe | `#![forbid(unsafe_code)]` in the base crates |
 | Dependencies | Few and small: a crc32c crate; `proptest` for tests |
-| License | LGPL-3.0-only |
+| License | MIT OR Apache-2.0, as the ioutgt project |
 | Docs | This plan, then `docs/design.md`, updated in the same commit as each design change |
 
 ## 9. Not in this plan

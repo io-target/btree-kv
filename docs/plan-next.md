@@ -236,7 +236,7 @@ it; a write through a view writes the right bytes.
 
 | Item | What |
 |---|---|
-| `LICENSE` | The LGPL-3.0 text, to match the SPDX id in `Cargo.toml` |
+| Licence | Done: `MIT OR Apache-2.0` in `Cargo.toml`, with `LICENSE-MIT` and `LICENSE-APACHE`, as the ioutgt project |
 | Benchmark on a real drive | The bench example on `bt-uring` on the test host, next to the numbers of the simulated device |
 | Batch size limit | Replace the "four times the cache" loop limit by counting the distinct pages a batch needs |
 
