@@ -862,7 +862,7 @@ io_uring. It is the backend for real use on Linux.
 ```
  read_at / write_at / sync
      first poll:  put the request in the ring; the device keeps its buffer in a slot
-     every poll:  submit what is new, take what completed, wake the tasks that own it
+     later polls: submit what is new, take what completed, wake the tasks that own it (section 35.2)
      done:        take the result and the buffer out of the slot
 ```
 
@@ -2249,6 +2249,7 @@ changed.
 | What the profile showed | Share | The change |
 |---|---|---|
 | Every put went down the tree twice: once to see that its pages are in memory, once to change them | 15% of an in-cache run was the search of interior pages | The prepare phase keeps each way it found. The apply phase goes that way again while the shape of the tree is the one it was found in |
+| Every request called the kernel in the poll that started it | 18% to 25% was the kernel | That poll no longer calls the kernel. The requests of all tasks that run before the executor waits go to it in one call |
 | A delta entry was built in a vector that grew as it was filled | 5% in `malloc` and `realloc` | It is built in a buffer the core keeps, and copied once at its size |
 | The queue of chains to fold asked for the age of every chain, a look-up the order by length does not use | 12% with a small cache, where there are a hundred freezes a second | The order by length looks at each chain and at nothing else |
 | A buffer was cleared and then filled by a read | 4% with a small cache | `Device::alloc_for_read`: a buffer whose content is not defined. `bt-uring` hands a piece of its arena out again without clearing it |
@@ -2277,6 +2278,25 @@ Test: one batch of 2 000 operations that splits leaves and interior
 pages many times, and deletes and overwrites between the splits, equals
 the model, also after a restart.
 
+### 35.2 One call to the kernel for the requests of a round
+
+`UringDevice` called `io_uring_enter` in every poll of a request,
+the first one included. With 64 tasks that is one call for each page
+read and each log write.
+
+Now the poll that puts a request in the ring returns without the call.
+The request goes to the kernel with the next call that is made anyway:
+`UringDevice::wait`, which an executor calls when no task can run;
+`UringDevice::poll`; or the next poll of any request, so an executor
+that only polls in a loop still works. `UringDevice::kernel_calls`
+counts the calls.
+
+Test: sixteen writes are started and no call is made; one `wait` makes
+one call; all sixteen complete and read back.
+
+This was the largest of the five: uniform overwrites in the cache went
+from 85 K to 105 K transactions a second with it.
+
 ### 35.3 A queue that was kept, and was worse
 
 The first try for the fold queue kept it across freezes, so that it was
@@ -2286,3 +2306,28 @@ frees less room for each leaf that is read and written, so more leaves
 are folded. Page reads went from 2.31 to 2.61 for each update and the
 run with a small cache from 28 K to 23 K. The queue is built for every
 freeze again, only cheaper.
+
+### 35.4 Numbers
+
+Transactions a second, the mean of two runs before and three after.
+Bytes written and page reads for each update did not change.
+
+**Three puts of 200-byte values:**
+
+| Run | Cache | Before | After | |
+|---|---|---|---|---|
+| Create | larger than the tree | 456 K | 502 K | +10% |
+| Overwrite, uniform | larger than the tree | 80 K | 104 K | +30% |
+| Overwrite, skewed | larger than the tree | 210 K | 229 K | +9% |
+| Overwrite, uniform | a quarter of the tree | 28 K | 33 K | +17% |
+| Overwrite, skewed | a quarter of the tree | 66 K | 76 K | +16% |
+
+**The OSD-shaped transaction** (one run each):
+
+| Run | Cache | Before | After | |
+|---|---|---|---|---|
+| Create | larger than the tree | 236 K | 255 K | +8% |
+| Overwrite, uniform | larger than the tree | 104 K | 112 K | +8% |
+| Overwrite, skewed | larger than the tree | 163 K | 175 K | +7% |
+| Overwrite, uniform | a quarter of the tree | 35 K | 40 K | +14% |
+| Overwrite, skewed | a quarter of the tree | 60 K | 69 K | +15% |

@@ -5,12 +5,14 @@
 //! ```text
 //! read_at / write_at / sync
 //!     first poll:  put the request in the ring, keep its buffer in a slot of the device
-//!     every poll:  submit what is new, take what completed, wake the tasks that own it
+//!     later polls: submit what is new, take what completed, wake the tasks that own it
 //!     done:        take the result and the buffer out of the slot
 //! ```
 //!
-//! **Who drives the ring.** Every poll of a call takes completions, so an executor that polls its tasks in a loop needs
-//! nothing more. An executor that sleeps until a waker fires must call [`UringDevice::wait`] when it has nothing to run:
+//! **Who drives the ring.** The first poll of a call only puts its request in the ring, so that the requests of one
+//! round of tasks go to the kernel in one call. Every later poll of any call submits what is new and takes completions,
+//! so an executor that polls its tasks in a loop needs nothing more. A call that is dropped after one poll reaches the
+//! kernel when something drives the ring again. An executor that sleeps until a waker fires must call [`UringDevice::wait`] when it has nothing to run:
 //! it blocks until a request completes and wakes its task.
 //!
 //! **Buffers.** The kernel reads and writes the buffer while a request is in flight, so the device owns the buffer for
@@ -321,6 +323,8 @@ pub struct UringDevice {
     arena: Option<Arc<Arena>>,
     /// Requests that went as fixed-buffer reads and writes.
     fixed: Cell<u64>,
+    /// Calls into the kernel that handed it requests.
+    enters: Cell<u64>,
     ring: RefCell<IoUring>,
     slots: RefCell<HashMap<u64, Slot>>,
     next_id: Cell<u64>,
@@ -416,6 +420,7 @@ impl UringDevice {
             opts,
             arena,
             fixed: Cell::new(0),
+            enters: Cell::new(0),
             ring: RefCell::new(ring),
             slots: RefCell::default(),
             next_id: Cell::new(1),
@@ -430,6 +435,12 @@ impl UringDevice {
     /// Number of requests that went as fixed-buffer reads and writes so far.
     pub fn fixed_requests(&self) -> u64 {
         self.fixed.get()
+    }
+
+    /// Calls into the kernel so far that handed it new requests. Requests that were started before the executor
+    /// waited share one call.
+    pub fn kernel_calls(&self) -> u64 {
+        self.enters.get()
     }
 
     /// Put a request in the ring. `None`: the ring is full right now; the caller tries again at its next poll.
@@ -482,9 +493,11 @@ impl UringDevice {
     fn drive(&self, wait: bool) -> Result<()> {
         let mut ring = self.ring.borrow_mut();
         let in_flight = self.slots.borrow().values().any(|s| s.result.is_none());
+        let new = !ring.submission().is_empty();
+        self.enters.set(self.enters.get() + u64::from(new));
         if wait && in_flight {
             ring.submit_and_wait(1).map_err(io)?;
-        } else if !ring.submission().is_empty() {
+        } else if new {
             // only new requests need the kernel: completions are read from memory the ring shares with it
             ring.submit().map_err(io)?;
         }
@@ -527,14 +540,19 @@ impl UringDevice {
         let mut pending = Some(buf);
         let mut guard = Orphan { dev: self, id: None };
         poll_fn(|cx| {
+            let mut fresh = false;
             if guard.id.is_none() {
                 match self.start(op, pending.take().expect("the buffer")) {
-                    Ok(id) => guard.id = Some(id),
+                    Ok(id) => (guard.id, fresh) = (Some(id), true),
                     Err(buf) => pending = Some(buf),
                 }
             }
-            // a ring error before the request started ends the call; afterwards the request must still complete
-            if let Err(e) = self.drive(false)
+            // The poll that puts a request in the ring does not call the kernel: the requests of the other tasks
+            // that run before the executor waits then go to the kernel together, in one call ([`UringDevice::wait`],
+            // [`UringDevice::poll`], or the next poll of any request).
+            // A ring error before the request started ends the call; afterwards the request must still complete.
+            if !fresh
+                && let Err(e) = self.drive(false)
                 && let Some(buf) = pending.take()
             {
                 return Poll::Ready((Err(e), buf));
@@ -920,6 +938,37 @@ mod tests {
             }
             ex.run();
         }
+    }
+
+    #[test]
+    fn requests_started_together_go_to_the_kernel_in_one_call() {
+        let tmp = Temp::new("batch");
+        let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+        let before = d.kernel_calls();
+        let mut writes: Vec<_> = (0..16u8)
+            .map(|i| Box::pin(d.write_at(u64::from(i), filled(i, 4096))))
+            .collect();
+        for w in &mut writes {
+            assert!(
+                bt_io::sim::poll_once(w.as_mut()).is_none(),
+                "a request waits for the kernel"
+            );
+        }
+        // the poll that starts a request does not call the kernel: all sixteen wait in the ring
+        assert_eq!(d.kernel_calls(), before);
+        d.wait().unwrap();
+        assert_eq!(d.kernel_calls(), before + 1, "one call for all of them");
+        for w in writes {
+            assert_eq!(block_on(w).0, Ok(()));
+        }
+        for i in 0..16u8 {
+            let (r, buf) = block_on(d.read_at(u64::from(i), d.alloc_for_read(4096)));
+            assert_eq!((r, buf.as_ref()), (Ok(()), &[i; 4096][..]));
+        }
+        // an executor that only polls gets there too: the second poll of a request hands it over
+        let before = d.kernel_calls();
+        assert_eq!(block_on(d.write_at(20, filled(9, 4096))).0, Ok(()));
+        assert_eq!(d.kernel_calls(), before + 1);
     }
 
     #[test]
