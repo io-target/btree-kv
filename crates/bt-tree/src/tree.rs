@@ -186,7 +186,27 @@ impl<D: Device + Clone> Tree<D> {
             chain.push(next.addr);
             next = after;
         }
-        let alloc = Bitmap::from_bytes(&bits, slot.pages).ok_or_else(bad)?;
+        let mut alloc = Bitmap::from_bytes(&bits, slot.pages).ok_or_else(bad)?;
+        // the change lists written since that bitmap: the bits of every run in them are turned over
+        let (mut changes, mut next) = (Vec::new(), slot.changes);
+        for _ in 0..slot.change_pages {
+            if next.addr < 2 || next.addr >= slot.pages {
+                return Err(bad());
+            }
+            let buf = read(next.addr).await?;
+            let (part, after) = meta::decode_bits(buf.as_ref(), next).ok_or_else(bad)?;
+            for run in part.chunks(8) {
+                let run = u64::from_le_bytes(run.try_into().map_err(|_| bad())?);
+                let (addr, len) = crate::alloc::unpack_run(run);
+                if !alloc.toggle(addr, len) {
+                    return Err(bad());
+                }
+            }
+            changes.push(next.addr);
+            next = after;
+        }
+        // read newest first, kept oldest first
+        changes.reverse();
         // the delta directory, then every delta page it names
         let bad = || Error::Corrupt("the delta pages of the checkpoint are damaged".into());
         let (mut list, mut dir, mut next) = (Vec::new(), Vec::new(), slot.deltas);
@@ -230,7 +250,7 @@ impl<D: Device + Clone> Tree<D> {
         }
         Ok(Tree::with(
             dev.clone(),
-            Core::load(dev, cfg, slot, alloc, chain, dir, deltas)?,
+            Core::load(dev, cfg, slot, alloc, (chain, changes), dir, deltas)?,
         ))
     }
 
@@ -1299,10 +1319,72 @@ pub(crate) mod tests {
         let writes = dev.stats().writes;
         t.put(&key(77, 8), b"new").unwrap();
         t.flush();
-        // the change as a delta entry in one delta page, the directory, the whole bitmap, and the root slot: no tree
-        // page at all
-        let bitmap_pages = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64);
-        assert_eq!(dev.stats().writes - writes, 1 + 1 + bitmap_pages + 1);
+        // the change as a delta entry in one delta page, the directory, one page with the list of the bits that
+        // changed, and the root slot: no tree page at all, and not the bitmap, which is three pages here
+        assert_eq!(dev.stats().writes - writes, 1 + 1 + 1 + 1);
+    }
+
+    #[test]
+    fn the_bitmap_is_written_as_change_lists_and_whole_again_when_the_lists_are_as_long() {
+        let (mut t, mut model) = filled(3000, &mut Rng::new(31));
+        let dev = t.dev();
+        let whole = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64) as usize;
+        assert!(whole > 1, "a bitmap of more than one page");
+        let mut rng = Rng::new(32);
+        let (mut lists, mut wholes, mut before) = (0, 0, t.0.core.borrow().bitmap_pages());
+        for round in 0..40 {
+            for _ in 0..rng.below(30) + 1 {
+                let (k, v) = (key(rng.below(5000), 8), rng.bytes_below(700));
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            t.flush();
+            let now = t.0.core.borrow().bitmap_pages();
+            assert_eq!(now.0.len(), whole);
+            assert!(now.1.len() <= whole, "the lists never take more pages than the bitmap");
+            if now.0 == before.0 {
+                assert!(now.1.len() > before.1.len(), "round {round}: a list was added");
+                assert_eq!(now.1[..before.1.len()], before.1[..], "the lists before it are kept");
+                lists += 1;
+            } else {
+                assert!(
+                    now.1.is_empty(),
+                    "round {round}: a whole bitmap takes the place of the lists"
+                );
+                assert!(now.0.iter().all(|a| !before.0.contains(a)), "at new addresses");
+                wholes += 1;
+            }
+            before = now;
+            // what a restart reads, the whole bitmap and every list after it, is the bitmap in memory: the check
+            // counts every page in use
+            let mut again = open(dev.clone());
+            assert_eq!(again.0.core.borrow().bitmap_pages(), before);
+            again.check().unwrap();
+            assert_same(&mut again, &model);
+            t.check().unwrap();
+        }
+        assert!(lists > 20 && wholes > 3, "{lists} lists, {wholes} whole bitmaps");
+    }
+
+    #[test]
+    fn a_damaged_change_list_is_an_error_at_open() {
+        let (mut t, _) = filled(3000, &mut Rng::new(33));
+        t.flush();
+        t.put(&key(1, 8), b"one").unwrap();
+        t.flush();
+        t.put(&key(2, 8), b"two").unwrap();
+        t.flush();
+        let (_, lists) = t.0.core.borrow().bitmap_pages();
+        assert!(lists.len() >= 2, "{lists:?}");
+        // the older list is reached through the newer one
+        for &page in &lists {
+            let dev = t.dev();
+            dev.flip_byte(page * (PSZ as u64 / 4096), 40);
+            let r = block_on(Tree::open(dev.clone(), CFG));
+            assert!(matches!(r, Err(Error::Corrupt(_))), "page {page}");
+            dev.flip_byte(page * (PSZ as u64 / 4096), 40);
+        }
+        open(t.dev()).check().unwrap();
     }
 
     #[test]

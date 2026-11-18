@@ -223,8 +223,14 @@ pub(crate) struct Core<D: Device> {
     /// checkpoint that writes their leaves is done.
     fold_freed: usize,
     fold_skipped: u64,
-    /// The bitmap pages of the latest checkpoint.
+    /// The pages of the latest whole bitmap written.
     chain: Vec<u64>,
+    /// The pages of the change lists written since, the newest list last, and the newest page of them.
+    changes: Vec<u64>,
+    changes_head: ChildRef,
+    /// The bitmap as the latest checkpoint left it on the device: that bitmap with those lists applied. The next
+    /// checkpoint writes how its own bitmap differs from this one.
+    saved: Bitmap,
     /// The number of the latest checkpoint.
     seq: u64,
     /// The caller's bytes of the latest checkpoint.
@@ -308,6 +314,9 @@ impl<D: Device> Core<D> {
             fold_freed: 0,
             fold_skipped: 0,
             chain: Vec::new(),
+            changes: Vec::new(),
+            changes_head: ChildRef::default(),
+            saved: Bitmap::new(geo.blocks / bpp),
             seq: 0,
             meta: Vec::new(),
             bitmap_head: ChildRef::default(),
@@ -360,13 +369,14 @@ impl<D: Device> Core<D> {
         Ok(t)
     }
 
-    /// The tree of the checkpoint that `slot` describes. Its pages are loaded when they are needed.
+    /// The tree of the checkpoint that `slot` describes. Its pages are loaded when they are needed. `alloc`: its
+    /// bitmap, read from the pages of the whole bitmap and of the change lists, given after it.
     pub fn load(
         dev: D,
         cfg: Config,
         slot: Slot,
         alloc: Bitmap,
-        chain: Vec<u64>,
+        (chain, changes): (Vec<u64>, Vec<u64>),
         dir: Vec<u64>,
         mut deltas: LoadedDeltas,
     ) -> Result<Self> {
@@ -376,6 +386,7 @@ impl<D: Device> Core<D> {
             return Err(Error::Corrupt("the root slot does not fit the device".into()));
         }
         (t.root, t.height, t.seq, t.bitmap_head) = (slot.root, slot.height, slot.seq, slot.bitmap);
+        (t.saved, t.changes, t.changes_head) = (alloc.clone(), changes, slot.changes);
         (t.alloc, t.chain, t.meta) = (alloc, chain, slot.meta);
         (t.dir, t.dir_head) = (dir, slot.deltas);
         // the chains, in the order their entries were written
@@ -495,6 +506,12 @@ impl<D: Device> Core<D> {
     pub fn loaded_leaves(&self) -> Vec<u64> {
         let leaf = |&(_, &f): &(&u64, &u32)| page::is_leaf(self.buf(f));
         self.map.iter().filter(leaf).map(|(&a, _)| a).collect()
+    }
+
+    /// The pages of the latest whole bitmap, and of the change lists written since.
+    #[cfg(test)]
+    pub fn bitmap_pages(&self) -> (Vec<u64>, Vec<u64>) {
+        (self.chain.clone(), self.changes.clone())
     }
 
     pub fn pages_in_memory(&self) -> usize {
@@ -1324,7 +1341,8 @@ impl<D: Device> Core<D> {
 
     /// Pages kept back so that a checkpoint can always write its bitmap.
     fn ckpt_reserve(&self) -> u64 {
-        // twice the bitmap, twice the directory of the delta pages, and one delta page
+        // twice the bitmap (a checkpoint writes at most one bitmap, as a whole or as a list, while the pages of the one
+        // before are still in use), twice the directory of the delta pages, and one delta page
         let dir = (self.dpages.len() + 64) * 20 / meta::bits_per_page(self.psz) + 1;
         2 * self.alloc.byte_len().div_ceil(meta::bits_per_page(self.psz)) as u64 + 2 * dir as u64 + 1
     }
@@ -1358,12 +1376,8 @@ impl<D: Device> Core<D> {
         {
             self.dirty_below(root, None, &mut order);
         }
-        let mut retired: Vec<u64> = std::mem::take(&mut self.retired).into_iter().collect();
+        let retired: Vec<u64> = std::mem::take(&mut self.retired).into_iter().collect();
         let clean = order.is_empty() && retired.is_empty() && plan.is_empty() && !dir_due && self.seq > 0;
-        if !clean {
-            // a new bitmap will be written: the pages of the old one are free once this checkpoint is durable
-            retired.extend(std::mem::take(&mut self.chain));
-        }
         let ckpt = Ckpt {
             generation: self.generation,
             order,
@@ -1918,34 +1932,73 @@ impl<D: Device> Core<D> {
         }
     }
 
-    /// After the pages are written: the bitmap pages of this checkpoint, ready to write.
+    /// After the pages are written: what this checkpoint writes about the pages in use, ready to write.
     ///
-    /// The bitmap shows the device as it will be once this checkpoint is durable: the pages in use when it started,
-    /// without those its tree had already given up, and with its own bitmap pages.
+    /// Its bitmap shows the device as it will be once this checkpoint is durable: the pages in use when it started,
+    /// without those its tree had already given up, and with the pages written here.
+    ///
+    /// Written is a **change list**: the runs of pages where this bitmap differs from the one of the checkpoint
+    /// before. Its size follows what the checkpoint changed, not the size of the device. The lists since the latest
+    /// whole bitmap are all read at open, so when they would take more pages than the bitmap itself, the **whole
+    /// bitmap** is written instead and the lists are given up. A device costs at most twice its bitmap to open, and a
+    /// checkpoint never writes more than the bitmap.
     pub fn ckpt_bitmap_pages(&mut self) -> Vec<(u64, D::Buf)> {
         let mut ck = self.ckpt.take().expect("a checkpoint is running");
         let mut out = Vec::new();
         if !ck.clean {
-            let per_page = meta::bits_per_page(self.psz);
-            let count = ck.bitmap.byte_len().div_ceil(per_page);
-            self.chain = (0..count).map(|_| self.alloc_addr()).collect();
             for &addr in &ck.retired {
                 ck.bitmap.clear(addr);
             }
-            for &addr in &self.chain {
-                ck.bitmap.set(addr);
+            let per_page = meta::bits_per_page(self.psz);
+            let whole = ck.bitmap.byte_len().div_ceil(per_page);
+            // Runs in one page. The pages of the list are in use too, and each can add a run to the list: with one
+            // run of room kept in every page, they always fit.
+            let runs_per_page = per_page / 8;
+            let count = ck.bitmap.diff(&self.saved).len().div_ceil(runs_per_page - 1);
+            if !self.chain.is_empty() && self.changes.len() + count <= whole {
+                let pages: Vec<u64> = (0..count).map(|_| self.alloc_addr()).collect();
+                for &addr in &pages {
+                    ck.bitmap.set(addr);
+                }
+                let runs = ck.bitmap.diff(&self.saved);
+                let bytes: Vec<u8> = runs.iter().flat_map(|r| r.to_le_bytes()).collect();
+                // every page is written, also one that the runs did not reach: the newest list comes first, then
+                // the older ones
+                let mut next = self.changes_head;
+                for (i, &addr) in pages.iter().enumerate().rev() {
+                    let part = bytes.chunks(runs_per_page * 8).nth(i).unwrap_or_default();
+                    let mut buf = self.dev.alloc(self.psz);
+                    let crc = meta::encode_bits(buf.as_mut(), addr, next, part);
+                    next = ChildRef { addr, crc };
+                    out.push((addr, buf));
+                }
+                debug_assert!(bytes.len() <= count * runs_per_page * 8);
+                self.changes_head = next;
+                self.changes.extend(pages);
+            } else {
+                // the old bitmap and its lists are free once this checkpoint is durable
+                let old: Vec<u64> = self.chain.drain(..).chain(self.changes.drain(..)).collect();
+                for &addr in &old {
+                    ck.bitmap.clear(addr);
+                }
+                ck.retired.extend(old);
+                self.chain = (0..whole).map(|_| self.alloc_addr()).collect();
+                for &addr in &self.chain {
+                    ck.bitmap.set(addr);
+                }
+                let bits = ck.bitmap.to_bytes();
+                // last page first: each page names the next one and its checksum
+                let mut next = ChildRef::default();
+                for (i, part) in bits.chunks(per_page).enumerate().rev() {
+                    let addr = self.chain[i];
+                    let mut buf = self.dev.alloc(self.psz);
+                    let crc = meta::encode_bits(buf.as_mut(), addr, next, part);
+                    next = ChildRef { addr, crc };
+                    out.push((addr, buf));
+                }
+                self.bitmap_head = next;
+                self.changes_head = ChildRef::default();
             }
-            let bits = ck.bitmap.to_bytes();
-            // last page first: each page names the next one and its checksum
-            let mut next = ChildRef::default();
-            for (i, part) in bits.chunks(per_page).enumerate().rev() {
-                let addr = self.chain[i];
-                let mut buf = self.dev.alloc(self.psz);
-                let crc = meta::encode_bits(buf.as_mut(), addr, next, part);
-                next = ChildRef { addr, crc };
-                out.push((addr, buf));
-            }
-            self.bitmap_head = next;
         }
         self.ckpt = Some(ck);
         out
@@ -1961,6 +2014,8 @@ impl<D: Device> Core<D> {
             pages: self.pages,
             bitmap: self.bitmap_head,
             bitmap_pages: self.chain.len() as u32,
+            changes: self.changes_head,
+            change_pages: self.changes.len() as u32,
             deltas: self.dir_head,
             delta_pages: self.dir.len() as u32,
             meta: meta.to_vec(),
@@ -1975,6 +2030,9 @@ impl<D: Device> Core<D> {
         let ck = self.ckpt.take().expect("a checkpoint is running");
         self.seq += 1;
         self.meta = meta.to_vec();
+        if !ck.clean {
+            self.saved = ck.bitmap;
+        }
         for addr in ck.retired {
             self.alloc.clear(addr);
             // a leaf version that is gone from the device takes its chain with it
@@ -2017,6 +2075,7 @@ impl<D: Device> Core<D> {
             .into_iter()
             .chain(seen)
             .chain(self.chain.iter().copied())
+            .chain(self.changes.iter().copied())
             .chain(deltas);
         let all = known.chain(self.retired.iter().copied()).chain(waiting);
         for addr in all {

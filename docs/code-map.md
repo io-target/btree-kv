@@ -82,9 +82,9 @@ each file.
 | `core/scan.rs` | 135 | `Cursor`, `Core::scan_leaf`, predecessor | A cursor is a key |
 | `tree.rs` | 2,400 | `Tree`, `Config` | Half of the file is tests. `make_available` turns a `Want` into a read or a wait |
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
-| `delta.rs` | 445 | change lists, delta page: `apply`, `merge`, parse | Device content: errors, never panics |
-| `meta.rs` | 240 | root slot, bitmap page chain | Versioned and checksummed |
-| `alloc.rs` | 145 | the bitmap | One bit per page, a search hint, a free count |
+| `delta.rs` | 445 | the changes of a delta entry, delta page: `apply`, `merge`, parse | Device content: errors, never panics |
+| `meta.rs` | 265 | root slot, chain pages (bitmap, its change lists, delta directory) | Versioned and checksummed, with feature bits |
+| `alloc.rs` | 250 | the bitmap | One bit per page, a search hint, a free count; the runs where two bitmaps differ |
 | `addr.rs` | 65 | `AddrMap`, `AddrSet` | A cheap hasher for page addresses |
 | `error.rs` | 45 | `Error` | |
 

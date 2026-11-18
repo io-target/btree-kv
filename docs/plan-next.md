@@ -247,6 +247,6 @@ it; a write through a view writes the right bytes.
 | Idea of the first draft | What ceph-rust does | So |
 |---|---|---|
 | Vectored writes in `Device`, to save one copy per log record | Its device trait writes one buffer per command; a log unit is built by copying header and payload into it (`shard.rs:4945`) | We keep the copy: three copies of a written value |
-| Incremental bitmap of tree pages | Its tree-page bitmap (the "meta image") is rewritten whole whenever anything changed (`tree.rs:4468-4471`) | We keep writing ours whole |
+| Incremental bitmap of tree pages | Its tree-page bitmap (the "meta image") is rewritten whole whenever anything changed (`tree.rs:4468-4471`) | Done differently: a checkpoint writes the list of the bits that changed (`design.md` 36.1) |
 | Leaves smaller than interior pages | One `node_size` for every page (`layout.rs:206`) | One page size |
 | Persist the dead list of range deletes | It does persist it, in the meta image (`tree.rs:3628`) | Ours is reaped before each freeze instead. This is a difference that stays for now; revisit if large deletes make checkpoints slow |

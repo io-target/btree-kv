@@ -356,7 +356,8 @@ A checkpoint makes the tree as it is now the durable one.
        +--------+--------+----------------------------------------------+
 
  root slot:    checkpoint number, root page (address, checksum), height,
-               first bitmap page (address, checksum), caller meta
+               first bitmap page (address, checksum),
+               newest change list page (address, checksum), caller meta
 
  bitmap page:  own address, next bitmap page (address, checksum), bits
 ```
@@ -364,10 +365,12 @@ A checkpoint makes the tree as it is now the durable one.
 - **Root slot.** Checkpoint number `n` is written to slot `n & 1`. On open,
   the valid slot with the greater number wins. A torn or damaged slot
   fails its checksum, and the other slot is used.
-- **Bitmap.** One bit per page: in use or free. It lives in memory and is
-  written whole with each checkpoint, as a chain of pages. The slot names
-  the first page and its checksum; each page names the next. (Writing it
-  whole is simple. For a very large device it should become incremental.)
+- **Bitmap.** One bit per page: in use or free. It lives in memory. On
+  the device it is a chain of pages with the whole bitmap, plus chains
+  of **change lists**: what each checkpoint since then changed. The slot
+  names the first page of each and its checksum; each page names the
+  next. (It was written whole with every checkpoint at first. Section
+  36.1 has the lists.)
 - **Caller meta.** Up to 256 opaque bytes in the root slot. A log uses it
   to say where replay starts.
 
@@ -376,7 +379,7 @@ A checkpoint makes the tree as it is now the durable one.
 | Step | What is written | If a crash happens here |
 |---|---|---|
 | 1 | Dirty tree pages, children first, to addresses the previous checkpoint does not use | The previous checkpoint is whole |
-| 2 | The bitmap pages, also to free addresses | The same |
+| 2 | The change list of the bitmap, or the whole bitmap, also to free addresses | The same |
 | 3 | `sync` | The same |
 | 4 | The root slot | Torn: the previous slot wins. Whole: this checkpoint |
 | 5 | `sync`, then free the retired pages in memory | This checkpoint |
@@ -618,9 +621,10 @@ the checksum too.
 | Given up after the freeze (they belong to this checkpoint's tree) | The next checkpoint is durable |
 | Got an address after the freeze and dropped before being written | At once |
 
-The bitmap a checkpoint writes is a copy of the bitmap at its freeze,
-without the first row and with its own bitmap pages. So after a crash the
-bitmap on the device is exactly the pages of that checkpoint's tree.
+The bitmap of a checkpoint is a copy of the bitmap at its freeze,
+without the first row and with the pages it writes for the bitmap
+itself. So after a crash the bitmap on the device is exactly the pages
+of that checkpoint's tree. (What is written of it: section 36.1.)
 
 ### 11.3 What still waits
 
@@ -2362,3 +2366,101 @@ one run each; tree bytes for each update in brackets.
 
 What the research behind this section found, and what it proposes for
 the format, is in [`improvements.md`](improvements.md).
+
+## 36. Format 2
+
+The format was broken once, on purpose and early, so that later changes
+need not break it. Stores of the formats before are not read: there are
+none to keep.
+
+| Part | Before | Now | Section |
+|---|---|---|---|
+| Bitmap | Written whole at every checkpoint | A list of what changed; the whole bitmap when the lists are as long | 36.1 |
+| Root slot | Version 2, 84 bytes | Version 3, 128 bytes: the change lists, a word of feature bits, room | 36.2 |
+
+### 36.1 The bitmap is written as change lists
+
+**Why.** The bitmap has one bit for each page of the device, so writing
+it whole costs by the size of the device, not by what changed:
+
+| Tree area, 8 KiB pages | Bitmap | Written at every checkpoint, before |
+|---|---|---|
+| 2 GiB (the benchmark) | 31 KiB | 4 pages |
+| 256 GiB | 4 MiB | 514 pages |
+| 1 TiB | 16 MiB | 2 056 pages |
+
+A checkpoint that changed ten pages wrote all of them.
+
+**What is on the device.**
+
+```
+ root slot --> whole bitmap:  page -> page -> ... -> page          as some checkpoint wrote it
+          \
+           --> change lists:  list n -> list n-1 -> ... -> list 1  one for each checkpoint since
+
+ the bitmap of the slot  =  the whole bitmap, with the bits of every run in every list turned over
+```
+
+| Item | Rule |
+|---|---|
+| A run | 8 bytes: the first page in the low 48 bits, the count less one in the high 16 |
+| What a run means | "These bits are the other way round now". Not "taken" or "freed": so the lists can be applied in any order, and a list is the plain difference of two bitmaps |
+| A list | The runs where the bitmap of this checkpoint differs from the bitmap of the one before. Its pages are in use, so they are in it too |
+| Pages | The page format of the bitmap chain. A new list names the newest page of the lists before it |
+| A list or the whole bitmap? | A list, if all lists together then take no more pages than the bitmap. Else the whole bitmap, and the old bitmap and every list are given up |
+
+| Bound | Value |
+|---|---|
+| A checkpoint writes | At most as many pages as the bitmap has |
+| Open reads | At most twice the pages of the bitmap. No walk of the tree |
+| Memory | One more copy of the bitmap: as the latest checkpoint left it (`Core::saved`) |
+| Work in a checkpoint | The two bitmaps are compared word by word. The freeze copied the bitmap before, so this is the same order of work |
+
+New pages get addresses one after the other, so they make few runs. The
+pages a checkpoint gives up lie anywhere, and make about one run each.
+A checkpoint that writes `n` pages has a list of roughly `n` runs: 8
+bytes for each 8 KiB page written.
+
+**Two other ways, not taken.**
+
+| Way | Why not |
+|---|---|
+| Write only the bitmap pages with a changed bit | One bitmap page covers 510 MiB. The pages given up lie anywhere, so most bitmap pages change at every checkpoint |
+| Write nothing, and build the bitmap at open from the tree | Open then reads the whole tree. A storage daemon must be back fast after a crash |
+
+No setting chooses between a list and the whole bitmap: the rule above
+takes whichever is smaller over time.
+
+Tests: the runs between two random bitmaps turn one into the other; a
+run past the last page changes nothing; forty checkpoints of a tree
+whose bitmap has three pages write lists and, in between, whole bitmaps,
+and after each one a restart finds the bitmap of the tree in memory
+(`check` counts every page in use); a damaged list page is `Corrupt` at
+open. The crash tests cover it as they cover every write of a
+checkpoint.
+
+### 36.2 Root slot, version 3
+
+| Offset | Field | New |
+|---|---|---|
+| 0 | `crc`, `magic`, `version` 3, `page_size`, `seq` | |
+| 24 | `incompat` | Yes |
+| 32 | `root`, `height`, `pages` | Moved |
+| 56 | Bitmap chain: address, checksum, pages | Moved |
+| 72 | Change list chain: address, checksum, pages | Yes |
+| 88 | Delta directory chain: address, checksum, pages | Moved |
+| 104 | `meta_len`, then zero up to 128 | Room is new |
+| 128 | `meta` | |
+
+`incompat` has one bit for each feature of the tree's format that a
+reader must know. A slot with a bit this code does not know is not a
+slot it can use, like a slot of another version. No bit is defined. A
+change such as "a reference counts units" or "a page header has flags"
+will be a bit here, and old code will refuse the store instead of
+reading it wrong.
+
+The tree keeps its own word because it does not know the superblock:
+that belongs to `bt-kv` (section 36.3).
+
+Tests: slots of versions 1, 2 and 4 and slots with a feature bit are
+refused; the room after the header is not looked at.

@@ -45,7 +45,7 @@ graph TD
 
  the tree area, in pages:
 
- | slot A | slot B | tree pages, delta pages, directory pages, bitmap pages, in any order |
+ | slot A | slot B | tree pages, delta pages, directory pages, bitmap and change list pages, in any order |
    page 0   page 1
 ```
 
@@ -53,10 +53,11 @@ graph TD
 |---|---|---|
 | Superblock | Magic, version, page size, log size, store id, checksum | Once, at `create` |
 | Log ring | Units: header + records + padding to a whole block | At every commit group |
-| Root slot A / B | Checkpoint number, root page, height, bitmap head, delta directory, caller meta | Last step of a checkpoint; number `n` goes to slot `n & 1` |
+| Root slot A / B | Checkpoint number, root page, height, bitmap head, change list head, delta directory, caller meta | Last step of a checkpoint; number `n` goes to slot `n & 1` |
 | Tree page | Slotted leaf or interior page; 8 KiB by default | At a checkpoint, to a new address |
 | Delta page | Small changes of many leaves, packed | At a checkpoint |
-| Bitmap pages | One bit per page: in use or free | Whole, at each checkpoint |
+| Bitmap pages | One bit per page: in use or free | Whole, when the change lists are as long as the bitmap |
+| Change list pages | The bits of the bitmap that a checkpoint changed, as runs of pages | At a checkpoint |
 
 A `Slice` makes a block range look like a device of its own. So the log
 and the tree could also live on two drives.
@@ -163,7 +164,7 @@ others wait for (8 to 9 ms in the benchmark, 20 ms at most).
         v     commits go on from here: a page the checkpoint still needs
         |     is copied aside before it is changed (copy-before-write)
  write   tree pages, children before parents, to addresses the old checkpoint does not use
- write   delta pages and their directory, then the bitmap pages
+ write   delta pages and their directory, then the change list of the bitmap (or the whole bitmap)
  sync
  wait    wal.durable(L)              the checkpoint must never be ahead of the log
  write   the root slot (A or B)      <- the commit point; then sync
