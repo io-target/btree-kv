@@ -1,13 +1,16 @@
 //! The page: one block-aligned image that is the same in memory and on the device.
 //!
 //! ```text
-//! 0  crc u32 (of bytes 4..)   4 magic u16   6 version u8   7 kind u8   8 level u8   9 reserved
+//! 0  crc u32 (of bytes 4..)   4 magic u16   6 version u8   7 kind u8   8 level u8   9 plen u8
 //! 10 nslots u16   12 heap_lo u16   14 frag u16   16 lsn u64   24 self_addr u64
-//! 32 slots[nslots] u16 ...gap... heap (entries, grows down from the page end)
+//! 32 prefix[plen] | slots[nslots] u16 ...gap... heap (entries, grows down from the page end)
 //!
-//! leaf entry:      klen u16 | vlen u16 | key | value
+//! leaf entry:      klen u16 | vlen u16 | key suffix | value
 //! interior entry:  klen u16 | key | child addr u64 | child crc u32
 //! ```
+//!
+//! A leaf stores the bytes that all its keys start with once, as its prefix (up to 255 bytes); an entry holds the
+//! rest of its key. An interior page has no prefix. A page of version 1 is a page of version 2 without a prefix.
 //!
 //! Slots are sorted by key. An interior entry `i` leads to the child that holds every key from its own key up to the
 //! key of entry `i + 1`; entry 0 also takes every smaller key.
@@ -16,11 +19,14 @@
 //! must pass [`validate`] first, and after that no accessor can panic on it.
 
 use bt_io::crc32c;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 pub const HDR: usize = 32;
 pub const MAGIC: u16 = 0xb7ee;
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
+/// Longest prefix a leaf stores once.
+pub const MAX_PREFIX: usize = 255;
 pub const LEAF: u8 = 1;
 pub const INTERIOR: u8 = 2;
 /// Bytes of a child reference inside an interior entry.
@@ -101,8 +107,22 @@ fn frag(p: &[u8]) -> usize {
     u16_at(p, 14)
 }
 
+fn plen(p: &[u8]) -> usize {
+    p[9] as usize
+}
+
+/// The bytes every key of the page starts with, stored once.
+pub fn prefix(p: &[u8]) -> &[u8] {
+    &p[HDR..HDR + plen(p)]
+}
+
+/// Where the slot array starts.
+fn base(p: &[u8]) -> usize {
+    HDR + plen(p)
+}
+
 fn slot(p: &[u8], i: usize) -> usize {
-    u16_at(p, HDR + 2 * i)
+    u16_at(p, base(p) + 2 * i)
 }
 
 fn entry_len(p: &[u8], off: usize) -> usize {
@@ -114,12 +134,27 @@ fn entry_len(p: &[u8], off: usize) -> usize {
     }
 }
 
-/// The key of entry `i`.
-pub fn key(p: &[u8], i: usize) -> &[u8] {
+/// The key of entry `i` without the prefix of the page.
+pub fn suffix(p: &[u8], i: usize) -> &[u8] {
     let off = slot(p, i);
     let klen = u16_at(p, off);
     let at = off + if is_leaf(p) { 4 } else { 2 };
     &p[at..at + klen]
+}
+
+/// The key of entry `i`. It is a copy only if the page has a prefix.
+pub fn key(p: &[u8], i: usize) -> Cow<'_, [u8]> {
+    match plen(p) {
+        0 => Cow::Borrowed(suffix(p, i)),
+        _ => Cow::Owned([prefix(p), suffix(p, i)].concat()),
+    }
+}
+
+/// The key of entry `i`, written to `out`.
+pub fn key_into(p: &[u8], i: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(prefix(p));
+    out.extend_from_slice(suffix(p, i));
 }
 
 /// The value of entry `i` of a leaf.
@@ -151,10 +186,15 @@ pub fn set_child(p: &mut [u8], i: usize, c: ChildRef) {
 
 /// Where `k` is (`Ok`) or where it would be inserted (`Err`).
 pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
+    let pre = prefix(p);
+    let Some(k) = k.strip_prefix(pre) else {
+        // every key starts with the prefix and `k` does not: it is below all of them or above all of them
+        return Err(if k < pre { 0 } else { nslots(p) });
+    };
     let (mut lo, mut hi) = (0, nslots(p));
     while lo < hi {
         let mid = (lo + hi) / 2;
-        match key(p, mid).cmp(k) {
+        match suffix(p, mid).cmp(k) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => return Ok(mid),
@@ -173,34 +213,97 @@ pub fn route(p: &[u8], k: &[u8]) -> usize {
 
 /// Bytes a new entry may take, its slot included.
 pub fn free_space(p: &[u8]) -> usize {
-    heap_lo(p) - (HDR + 2 * nslots(p)) + frag(p)
+    heap_lo(p) - (base(p) + 2 * nslots(p)) + frag(p)
 }
 
-/// Bytes in use by entries and their slots.
+/// Bytes in use by the prefix, the entries and their slots.
 pub fn used(p: &[u8]) -> usize {
     p.len() - HDR - free_space(p)
 }
 
-/// Move the entries together so that all free space is in the gap.
-fn compact(p: &mut [u8]) {
-    let n = nslots(p);
-    let mut heap = Vec::with_capacity(p.len() - heap_lo(p));
+/// Bytes the page would use without a prefix. Never less than [`used`] with any prefix, for a page with an entry.
+pub fn full_used(p: &[u8]) -> usize {
+    used(p) - plen(p) + nslots(p) * plen(p)
+}
+
+/// Bytes the page would use with a prefix of `q` bytes.
+fn used_with(p: &[u8], q: usize) -> usize {
+    full_used(p) + q - nslots(p) * q
+}
+
+fn lcp(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
+/// The longest prefix a leaf can have: what all its keys share, and `extra` too. A page with one key has none.
+fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
+    let (n, old) = (nslots(p), plen(p));
+    if !is_leaf(p) || n == 0 || n + usize::from(extra.is_some()) < 2 {
+        return 0;
+    }
+    // the keys are sorted: what the first and the last share, all share
+    let mut q = old + lcp(suffix(p, 0), suffix(p, n - 1));
+    if n == 1 {
+        q = old + suffix(p, 0).len();
+    }
+    if let Some(k) = extra {
+        q = q.min(match k.strip_prefix(prefix(p)) {
+            Some(rest) => old + lcp(suffix(p, 0), rest),
+            None => lcp(prefix(p), k),
+        });
+    }
+    q.min(MAX_PREFIX)
+}
+
+/// Write the page again with a prefix of `q` bytes, and with all free space in the gap. Every key must share `q`
+/// bytes, and the result must fit: see [`used_with`].
+fn rebuild(p: &mut [u8], q: usize) {
+    let (n, old) = (nslots(p), plen(p));
+    let hdr = if is_leaf(p) { 4 } else { 2 };
+    let mut pre = prefix(p).to_vec();
+    // bytes of the old prefix that go back into every entry, or bytes of every entry that go into the prefix
+    let (back, cut) = (pre[q.min(old)..].to_vec(), q.saturating_sub(old));
+    if q > old {
+        pre.extend_from_slice(&suffix(p, 0)[..cut]);
+    }
+    pre.truncate(q);
+    let mut heap = Vec::with_capacity(p.len());
     let mut lens = Vec::with_capacity(n);
     for i in 0..n {
         let off = slot(p, i);
-        let len = entry_len(p, off);
-        heap.extend_from_slice(&p[off..off + len]);
-        lens.push(len);
+        let (len, klen) = (entry_len(p, off), u16_at(p, off));
+        let start = heap.len();
+        heap.extend_from_slice(&((klen + back.len() - cut) as u16).to_le_bytes());
+        heap.extend_from_slice(&p[off + 2..off + hdr]);
+        heap.extend_from_slice(&back);
+        heap.extend_from_slice(&p[off + hdr + cut..off + len]);
+        lens.push(heap.len() - start);
     }
+    p[9] = q as u8;
+    p[HDR..HDR + q].copy_from_slice(&pre);
     let mut at = p.len();
     let mut from = heap.len();
     for i in (0..n).rev() {
         at -= lens[i];
         from -= lens[i];
         p[at..at + lens[i]].copy_from_slice(&heap[from..from + lens[i]]);
-        put_u16(p, HDR + 2 * i, at);
+        put_u16(p, HDR + q + 2 * i, at);
     }
     put_u16(p, 12, at);
+    put_u16(p, 14, 0);
+}
+
+/// Move the entries together so that all free space is in the gap.
+fn compact(p: &mut [u8]) {
+    rebuild(p, plen(p));
+}
+
+/// Make the page empty again.
+fn reset(p: &mut [u8]) {
+    let end = p.len();
+    p[9] = 0;
+    put_u16(p, 10, 0);
+    put_u16(p, 12, end);
     put_u16(p, 14, 0);
 }
 
@@ -210,27 +313,44 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
     if free_space(p) < len + 2 {
         return None;
     }
-    if heap_lo(p) - (HDR + 2 * n) < len + 2 {
+    let base = base(p);
+    if heap_lo(p) - (base + 2 * n) < len + 2 {
         compact(p);
     }
     let off = heap_lo(p) - len;
-    p.copy_within(HDR + 2 * i..HDR + 2 * n, HDR + 2 * i + 2);
-    put_u16(p, HDR + 2 * i, off);
+    p.copy_within(base + 2 * i..base + 2 * n, base + 2 * i + 2);
+    put_u16(p, base + 2 * i, off);
     put_u16(p, 10, n + 1);
     put_u16(p, 12, off);
     Some(off)
 }
 
 /// Insert a leaf entry at index `i`. `false`: it does not fit and the page is unchanged.
+///
+/// "Fit" does not depend on the prefix the page has now: if the entry does not fit as the page is, the page is
+/// written again with the longest prefix its keys and `k` share, which is the smallest form it has.
 pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
     debug_assert!(is_leaf(p));
-    let Some(off) = open_entry(p, i, 4 + k.len() + v.len()) else {
-        return false;
+    let old = plen(p);
+    let put = |p: &mut [u8], off: usize, k: &[u8]| {
+        put_u16(p, off, k.len());
+        put_u16(p, off + 2, v.len());
+        p[off + 4..off + 4 + k.len()].copy_from_slice(k);
+        p[off + 4 + k.len()..off + 4 + k.len() + v.len()].copy_from_slice(v);
     };
-    put_u16(p, off, k.len());
-    put_u16(p, off + 2, v.len());
-    p[off + 4..off + 4 + k.len()].copy_from_slice(k);
-    p[off + 4 + k.len()..off + 4 + k.len() + v.len()].copy_from_slice(v);
+    if k.starts_with(prefix(p))
+        && let Some(off) = open_entry(p, i, 4 + k.len() - old + v.len())
+    {
+        put(p, off, &k[old..]);
+        return true;
+    }
+    let q = best_prefix(p, Some(k));
+    if q == old || used_with(p, q) + 2 + 4 + k.len() - q + v.len() > p.len() - HDR {
+        return false;
+    }
+    rebuild(p, q);
+    let off = open_entry(p, i, 4 + k.len() - q + v.len()).expect("it was counted");
+    put(p, off, &k[q..]);
     true
 }
 
@@ -250,46 +370,66 @@ pub fn insert_child(p: &mut [u8], i: usize, k: &[u8], c: ChildRef) -> bool {
 pub fn remove(p: &mut [u8], i: usize) {
     let n = nslots(p);
     let len = entry_len(p, slot(p, i));
-    p.copy_within(HDR + 2 * (i + 1)..HDR + 2 * n, HDR + 2 * i);
+    let base = base(p);
+    p.copy_within(base + 2 * (i + 1)..base + 2 * n, base + 2 * i);
     put_u16(p, 10, n - 1);
     let f = frag(p);
     put_u16(p, 14, f + len);
     if n == 1 {
-        // empty again: take the whole heap back
-        let end = p.len();
-        put_u16(p, 12, end);
-        put_u16(p, 14, 0);
+        // empty again: take the whole heap back, and forget the prefix
+        reset(p);
     }
 }
 
-/// Move the upper half of `left` (by bytes) into the empty page `right`. Both keep at least one entry.
-pub fn split(left: &mut [u8], right: &mut [u8]) {
-    let n = nslots(left);
-    debug_assert!(n >= 2 && nslots(right) == 0 && kind(left) == kind(right));
-    let half = used(left) / 2;
-    let (mut sum, mut at) = (0, n - 1);
+/// Where to split `p` to make room for the key `k`: the entries from the returned index on move away.
+///
+/// By bytes in the middle, as a rule. A key outside the prefix of the page lies below all its keys or above all of
+/// them, and gets a page of its own: the split is at an end, and one side is empty for it.
+pub fn split_point(p: &[u8], k: &[u8]) -> usize {
+    let n = nslots(p);
+    if !k.starts_with(prefix(p)) {
+        return if k < prefix(p) { 0 } else { n };
+    }
+    let half = (used(p) - plen(p)) / 2;
+    let mut sum = 0;
     for i in 0..n - 1 {
-        sum += entry_len(left, slot(left, i)) + 2;
+        sum += entry_len(p, slot(p, i)) + 2;
         if sum >= half {
-            at = i + 1;
-            break;
+            return i + 1;
         }
     }
+    n - 1
+}
+
+/// Move the entries of `left` from index `at` on into the empty page `right`. Then each page gets the longest prefix
+/// its keys share.
+pub fn split(left: &mut [u8], right: &mut [u8], at: usize) {
+    let (n, q) = (nslots(left), plen(left));
+    debug_assert!(nslots(right) == 0 && plen(right) == 0 && kind(left) == kind(right));
+    // with the same prefix the entries move as they are
+    right[9] = q as u8;
+    right[HDR..HDR + q].copy_from_slice(&left[HDR..HDR + q]);
     for i in at..n {
         let off = slot(left, i);
         let len = entry_len(left, off);
-        let to = open_entry(right, i - at, len).expect("an empty page takes half a page");
+        let to = open_entry(right, i - at, len).expect("an empty page takes what a page held");
         right[to..to + len].copy_from_slice(&left[off..off + len]);
     }
     let moved: usize = (at..n).map(|i| entry_len(left, slot(left, i))).sum();
     put_u16(left, 10, at);
     let f = frag(left);
     put_u16(left, 14, f + moved);
-    compact(left);
+    for p in [left, right] {
+        match nslots(p) {
+            0 => reset(p),
+            _ => rebuild(p, best_prefix(p, None)),
+        }
+    }
 }
 
 /// Stamp the page with its address and LSN and set its checksum. Returns the checksum.
 pub fn seal(p: &mut [u8], addr: u64, lsn: u64) -> u32 {
+    p[6] = VERSION;
     p[16..24].copy_from_slice(&lsn.to_le_bytes());
     p[24..32].copy_from_slice(&addr.to_le_bytes());
     let crc = crc32c(0, &p[4..]);
@@ -305,7 +445,7 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
     if stored_crc(p) != crc32c(0, &p[4..]) {
         return Err("checksum mismatch");
     }
-    if u16_at(p, 4) != MAGIC as usize || p[6] != VERSION {
+    if u16_at(p, 4) != MAGIC as usize || !(1..=VERSION).contains(&p[6]) {
         return Err("not a page of this format");
     }
     if u64::from_le_bytes(p[24..32].try_into().unwrap()) != addr {
@@ -316,8 +456,11 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
         (INTERIOR, 1..) => false,
         _ => return Err("kind and level do not agree"),
     };
+    if plen(p) > 0 && (!leaf || p[6] == 1) {
+        return Err("a prefix where there is none");
+    }
     let (n, lo) = (nslots(p), heap_lo(p));
-    if HDR + 2 * n > lo || lo > p.len() || frag(p) > p.len() {
+    if base(p) + 2 * n > lo || lo > p.len() || frag(p) > p.len() - lo {
         return Err("slot array and heap overlap");
     }
     if !leaf && n == 0 {
@@ -330,10 +473,10 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
         if off < lo || off + min > p.len() {
             return Err("an entry lies outside the heap");
         }
-        if u16_at(p, off) > max_key(p.len()) || off + entry_len(p, off) > p.len() {
+        if plen(p) + u16_at(p, off) > max_key(p.len()) || off + entry_len(p, off) > p.len() {
             return Err("an entry is too long");
         }
-        let k = key(p, i);
+        let k = suffix(p, i);
         if prev.is_some_and(|prev| prev >= k) {
             return Err("keys are not in order");
         }
@@ -453,7 +596,7 @@ mod tests {
         assert_eq!(child(&p, 1), ChildRef { addr: 11, crc: 1 });
         set_child(&mut p, 1, ChildRef { addr: 99, crc: 5 });
         assert_eq!(child(&p, 1), ChildRef { addr: 99, crc: 5 });
-        assert_eq!(key(&p, 1), b"g");
+        assert_eq!(&*key(&p, 1), b"g");
     }
 
     #[test]
@@ -464,7 +607,8 @@ mod tests {
         }
         let all = entries(&l);
         let mut r = leaf();
-        split(&mut l, &mut r);
+        let at = split_point(&l, b"");
+        split(&mut l, &mut r, at);
         assert!(nslots(&l) >= 15 && nslots(&r) >= 15, "about half each");
         let mut joined = entries(&l);
         joined.extend(entries(&r));
@@ -478,7 +622,8 @@ mod tests {
         put(&mut l, b"a", &[0; 1000]);
         put(&mut l, b"b", &[0; 1000]);
         let mut r = leaf();
-        split(&mut l, &mut r);
+        let at = split_point(&l, b"");
+        split(&mut l, &mut r, at);
         assert_eq!((nslots(&l), nslots(&r)), (1, 1));
     }
 
@@ -552,11 +697,18 @@ mod tests {
             let mut p = if round % 2 == 0 { leaf() } else { interior() };
             for i in 0..1 + rng.below(30) as usize {
                 let k = [i as u8; 3];
-                if is_leaf(&p) {
+                if round % 4 == 0 {
+                    insert_leaf(&mut p, i, &[b"shared/", &k[..]].concat(), &rng.bytes_below(50));
+                } else if is_leaf(&p) {
                     insert_leaf(&mut p, i, &k, &rng.bytes_below(50));
                 } else {
                     insert_child(&mut p, i, &k, ChildRef::default());
                 }
+            }
+            if round % 4 == 0 {
+                let q = best_prefix(&p, None);
+                rebuild(&mut p, q);
+                assert!(nslots(&p) == 1 || plen(&p) >= 7);
             }
             for _ in 0..1 + rng.below(4) {
                 // mostly the header and the slot array, where damage matters
@@ -579,9 +731,162 @@ mod tests {
                         let _ = child(&p, i);
                     }
                 }
-                let _ = search(&p, b"\x05\x05\x05");
-                let _ = free_space(&p);
+                let mut out = Vec::new();
+                for k in [&b"\x05\x05\x05"[..], b"shared/\x05\x05\x05", b"shared", b"zzz"] {
+                    let _ = search(&p, k);
+                    let _ = split_point(&p, k);
+                }
+                if nslots(&p) > 0 {
+                    key_into(&p, 0, &mut out);
+                }
+                let _ = (free_space(&p), used(&p), full_used(&p));
             }
         }
+    }
+
+    // ---------------------------------------------------------------- the prefix
+
+    /// Keys of a few families with long shared beginnings, and now and then a key of its own.
+    fn family_key(rng: &mut Rng) -> Vec<u8> {
+        let n = rng.below(40);
+        match rng.below(200) {
+            0 => format!("{n}").into_bytes(),
+            1..=30 => format!("pool/0007/object-{n:04}").into_bytes(),
+            _ => format!("pool/0007/object-00{n:02}/attr").into_bytes(),
+        }
+    }
+
+    #[test]
+    fn random_operations_on_keys_with_shared_beginnings_match_a_model() {
+        let mut with_prefix = 0;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut p = leaf();
+            let mut model = std::collections::BTreeMap::new();
+            for _ in 0..1500 {
+                let k = family_key(&mut rng);
+                if rng.below(3) == 0 {
+                    if let Ok(i) = search(&p, &k) {
+                        remove(&mut p, i);
+                    }
+                    model.remove(&k);
+                } else {
+                    let v = rng.bytes_below(150);
+                    let old = search(&p, &k).ok().map(|i| value(&p, i).to_vec());
+                    if put(&mut p, &k, &v) {
+                        model.insert(k, v);
+                    } else if let Some(old) = old {
+                        assert!(put(&mut p, &k, &old));
+                    }
+                }
+                let want: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                assert_eq!(entries(&p), want);
+                // every key shares the prefix, and a search finds each key and no other
+                assert!(model.keys().all(|k| k.starts_with(prefix(&p))));
+                assert!(model.keys().enumerate().all(|(i, k)| search(&p, k) == Ok(i)));
+                for probe in [&b""[..], b"0", b"pool", b"pool/0007/object-0017", b"pool/1", b"zz"] {
+                    let at = model.keys().filter(|k| k.as_slice() < probe).count();
+                    let found = if model.contains_key(probe) { Ok(at) } else { Err(at) };
+                    assert_eq!(search(&p, probe), found);
+                }
+                assert!(nslots(&p) == 0 || used(&p) <= full_used(&p));
+                with_prefix += usize::from(plen(&p) > 0);
+            }
+            seal(&mut p, 3, 0);
+            assert_eq!(validate(&p, 3), Ok(()));
+        }
+        assert!(with_prefix > 1000, "pages got a prefix: {with_prefix}");
+    }
+
+    #[test]
+    fn a_leaf_takes_what_fits_with_the_longest_prefix_and_no_more() {
+        // 100-byte keys that differ in the last four bytes, with 20-byte values: 126 bytes each without a prefix
+        let key = |n: usize| [&[b'k'; 96][..], format!("{n:04}").as_bytes()].concat();
+        let mut p = leaf();
+        let mut n = 0;
+        while insert_leaf(&mut p, n, &key(n), &[7; 20]) {
+            n += 1;
+        }
+        // the keys share 97 bytes ("kkk...0"): an entry takes 4 + 3 + 20 bytes and a slot
+        assert_eq!(n, (PSZ - HDR - 97) / 29, "{n} entries");
+        assert!(n > 4 * (PSZ / 126));
+        assert_eq!(prefix(&p), [&[b'k'; 96][..], b"0"].concat());
+        // a key from elsewhere needs the prefix gone: it does not fit, and the page is as it was
+        let before = p.clone();
+        assert!(!insert_leaf(&mut p, 0, b"a", b""));
+        assert_eq!(p, before);
+        // after some removes it fits, and every key is still there
+        for _ in 0..n * 4 / 5 {
+            remove(&mut p, 1);
+        }
+        assert!(insert_leaf(&mut p, 0, b"a", b""));
+        assert_eq!(prefix(&p), b"");
+        assert_eq!(&*key(0), &*super::key(&p, 1));
+        assert_eq!(nslots(&p), n - n * 4 / 5 + 1);
+    }
+
+    #[test]
+    fn a_key_outside_the_prefix_splits_at_an_end() {
+        let key = |n: usize| [&[b'k'; 96][..], format!("{n:04}").as_bytes()].concat();
+        let full = || {
+            let mut p = leaf();
+            let mut n = 0;
+            while insert_leaf(&mut p, n, &key(n), &[7; 20]) {
+                n += 1;
+            }
+            (p, n)
+        };
+        // a key inside the prefix: the middle
+        let (mut l, n) = full();
+        let at = split_point(&l, &[&key(50)[..], b"x"].concat());
+        assert!(at > n / 3 && at < 2 * n / 3);
+        let all = entries(&l);
+        let mut r = leaf();
+        split(&mut l, &mut r, at);
+        assert_eq!([entries(&l), entries(&r)].concat(), all);
+        assert!(
+            prefix(&l).len() >= 97 && prefix(&r).len() >= 97,
+            "each half has the prefix of its keys"
+        );
+        // a key above every key: the right page is empty for it
+        let (mut l, n) = full();
+        assert_eq!(split_point(&l, b"z"), n);
+        let mut r = leaf();
+        split(&mut l, &mut r, n);
+        assert_eq!((nslots(&l), nslots(&r)), (n, 0));
+        assert!(insert_leaf(&mut r, 0, b"z", &[1; 900]));
+        // a key below every key: all entries move, the left page is empty for it
+        let (mut l, n) = full();
+        assert_eq!(split_point(&l, b"a"), 0);
+        let mut r = leaf();
+        split(&mut l, &mut r, 0);
+        assert_eq!((nslots(&l), nslots(&r)), (0, n));
+        assert_eq!(entries(&r), all);
+        assert!(insert_leaf(&mut l, 0, b"a", &[1; 900]));
+        for p in [&mut l, &mut r] {
+            seal(p, 9, 0);
+            assert_eq!(validate(p, 9), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_version_1_page_is_read_and_a_prefix_in_it_is_refused() {
+        let mut p = leaf();
+        put(&mut p, b"a", b"1");
+        seal(&mut p, 5, 0);
+        let stamp = |p: &mut [u8]| {
+            let crc = crc32c(0, &p[4..]);
+            p[0..4].copy_from_slice(&crc.to_le_bytes());
+        };
+        p[6] = 1;
+        stamp(&mut p);
+        assert_eq!(validate(&p, 5), Ok(()));
+        assert_eq!(entries(&p), vec![(b"a".to_vec(), b"1".to_vec())]);
+        p[9] = 1;
+        stamp(&mut p);
+        assert!(validate(&p, 5).is_err());
+        p[6] = 3;
+        stamp(&mut p);
+        assert!(validate(&p, 5).is_err(), "a later version");
     }
 }

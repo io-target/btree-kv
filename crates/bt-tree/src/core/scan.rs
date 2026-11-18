@@ -16,6 +16,8 @@ pub struct Cursor {
     done: bool,
     /// Scratch: the lowest key of the leaf after the current one.
     fence: Vec<u8>,
+    /// Scratch: the key being delivered, put together from the prefix of its leaf and its own bytes.
+    key: Vec<u8>,
 }
 
 impl Cursor {
@@ -26,6 +28,7 @@ impl Cursor {
             end: end.map(<[u8]>::to_vec),
             done: end.is_some_and(|end| end <= start),
             fence: Vec::new(),
+            key: Vec::new(),
         }
     }
 
@@ -52,7 +55,7 @@ impl<D: Device> Core<D> {
             let i = page::route(p, &cur.next);
             if i + 1 < page::nslots(p) {
                 cur.fence.clear();
-                cur.fence.extend_from_slice(page::key(p, i + 1));
+                cur.fence.extend_from_slice(page::suffix(p, i + 1));
                 has_fence = true;
             }
             let child = page::child(p, i);
@@ -64,10 +67,13 @@ impl<D: Device> Core<D> {
         }
         let p = self.buf(frame);
         let from = page::search(p, &cur.next).unwrap_or_else(|i| i);
+        let mut key = std::mem::take(&mut cur.key);
         for i in from..page::nslots(p) {
-            let k = page::key(p, i);
+            page::key_into(p, i, &mut key);
+            let k = key.as_slice();
             if cur.end.as_deref().is_some_and(|end| k >= end) {
                 cur.done = true;
+                cur.key = key;
                 return Ok(ControlFlow::Continue(()));
             }
             if f(k, page::value(p, i)).is_break() {
@@ -75,9 +81,11 @@ impl<D: Device> Core<D> {
                 cur.next.clear();
                 cur.next.extend_from_slice(k);
                 cur.next.push(0);
+                cur.key = key;
                 return Ok(ControlFlow::Break(()));
             }
         }
+        cur.key = key;
         if has_fence && cur.end.as_deref().is_none_or(|end| cur.fence.as_slice() < end) {
             std::mem::swap(&mut cur.next, &mut cur.fence);
         } else {

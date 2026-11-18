@@ -11,7 +11,7 @@ use crate::batch::{Batch, Ops};
 use crate::core::{Base, Core, Cursor, PageState, Stop, Want};
 use crate::delta;
 use crate::meta::{self, Slot};
-use crate::page::ChildRef;
+use crate::page::{self, ChildRef};
 use crate::{Error, Result};
 use bt_io::{Device, Event};
 use std::cell::{Cell, RefCell};
@@ -66,6 +66,8 @@ pub struct Tree<D: Device> {
     writes: Cell<u64>,
     /// The longest freeze step so far.
     freeze_max: Cell<std::time::Duration>,
+    /// Scratch for the key a predecessor read delivers.
+    key: RefCell<Vec<u8>>,
 }
 
 /// How one try to start a checkpoint ended.
@@ -115,6 +117,8 @@ impl<D: Device + Clone> Tree<D> {
             reads: Cell::new(0),
             writes: Cell::new(0),
             freeze_max: Cell::default(),
+            // room for the longest key of the largest page: it never grows
+            key: RefCell::new(Vec::with_capacity(page::max_key(page::MAX_PAGE))),
         }
     }
 
@@ -252,7 +256,7 @@ impl<D: Device + Clone> Tree<D> {
             let want = {
                 let core = self.core.borrow();
                 match core.find(key) {
-                    Ok(pos) => return Ok(pos.map(|pos| f(core.entry(pos).1))),
+                    Ok(pos) => return Ok(pos.map(|pos| f(core.value(pos)))),
                     Err(want) => want,
                 }
             };
@@ -276,8 +280,12 @@ impl<D: Device + Clone> Tree<D> {
                 match core.find_le(key) {
                     Ok(pos) => {
                         return Ok(pos.map(|pos| {
-                            let (k, v) = core.entry(pos);
-                            f(k, v)
+                            // the key is put together in a buffer that is kept, so a read allocates nothing
+                            let mut key = self.key.take();
+                            core.key_into(pos, &mut key);
+                            let r = f(&key, core.value(pos));
+                            self.key.replace(key);
+                            r
                         }));
                     }
                     Err(want) => want,
@@ -1900,6 +1908,83 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(t.check(), Ok(4000 - 900));
+    }
+
+    // ---------------------------------------------------------------- key prefixes
+
+    /// Keys of families with long shared beginnings, and now and then a key of its own.
+    fn family_key(rng: &mut Rng, keys: u64) -> Vec<u8> {
+        let n = rng.below(keys);
+        match rng.below(100) {
+            0 => format!("{n}").into_bytes(),
+            1..=40 => format!("pool/0007/object-{n:06}").into_bytes(),
+            41..=70 => format!("pool/0007/object-{:06}/attr-{}", n / 8, n % 8).into_bytes(),
+            _ => format!("pool/0012/snapshot/{n:06}").into_bytes(),
+        }
+    }
+
+    #[test]
+    fn keys_with_shared_beginnings_match_a_model_through_splits_merges_deltas_and_restarts() {
+        for (seed, cfg) in [(1, CFG), (2, SMALL)] {
+            let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));
+            let mut t = T(block_on(Tree::create(dev.clone(), cfg)).unwrap());
+            let (mut rng, mut model) = (Rng::new(seed), Model::new());
+            for round in 0..60 {
+                // rounds that mostly put, and rounds that mostly delete, so that leaves split and merge
+                let deletes = if round % 6 >= 4 { 80 } else { 15 };
+                for _ in 0..400 {
+                    let k = family_key(&mut rng, 3000);
+                    if rng.below(100) < deletes {
+                        block_on(t.0.del(&k)).unwrap();
+                        model.remove(&k);
+                    } else {
+                        let v = rng.bytes_below(120);
+                        t.put(&k, &v).unwrap();
+                        model.insert(k, v);
+                    }
+                }
+                if round % 3 == 2 {
+                    t.flush();
+                }
+                if round % 12 == 11 {
+                    assert_same(&mut t, &model);
+                    let mut got = Vec::new();
+                    t.scan(
+                        &mut Cursor::new(b"pool/0007/object-0010", Some(b"pool/0012")),
+                        |k, v| {
+                            got.push((k.to_vec(), v.to_vec()));
+                            ControlFlow::Continue(())
+                        },
+                    );
+                    let want: Vec<_> = model
+                        .range(b"pool/0007/object-0010".to_vec()..b"pool/0012".to_vec())
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    assert_eq!(got, want, "a scan delivers whole keys");
+                    t.flush();
+                    assert_same(
+                        &mut T(block_on(Tree::open(Rc::new(dev.restart()), cfg)).unwrap()),
+                        &model,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_beginning_is_stored_once_per_leaf() {
+        // 2000 keys of 70 bytes that share 64 of them, with values of 30 bytes: 104 bytes each without a prefix
+        let mut t = tree();
+        let before = t.0.free_pages();
+        for n in 0..2000 {
+            t.put(format!("{:/<64}{n:06}", "bucket/with/a/long/name").as_bytes(), &[1; 30])
+                .unwrap();
+        }
+        t.flush();
+        let pages = before - t.0.free_pages();
+        // without prefixes the keys alone would fill 2000 * 104 / 4096 = 51 leaves that are full to the last byte
+        assert!(pages < 40, "{pages} pages");
+        assert_eq!(t.check(), Ok(2000));
     }
 
     // ---------------------------------------------------------------- leaf deltas

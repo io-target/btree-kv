@@ -104,6 +104,7 @@ the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
 | Free space | A removed entry leaves a hole (`frag`). An insert that needs the hole first moves the entries together |
 | Split | The upper half, by bytes, moves to an empty page. Both sides keep at least one entry |
 | Seal | Before a page is written: stamp its address and LSN, then set the checksum over bytes 4 to the end |
+| Prefix | Since page version 2 a leaf stores the first bytes that all its keys share once, between the header and the slots. See section 24 |
 
 **Checks on load.** `page::validate` runs on every page read from a
 device. It checks the checksum, magic, version, own address, that kind
@@ -1265,3 +1266,102 @@ and adds to one sum.
   hook that forgets what it gave when asked again (checked by hand).
 - A put without a log record is visible, is gone after a restart, and
   stays after a checkpoint.
+
+## 24. Key prefixes in leaves (19a)
+
+Keys of a storage engine start alike: the pool, the object name, then the
+part that differs. A leaf now stores what all its keys share **once**.
+
+```
+ page version 1 and interior pages          leaf of version 2
+ +--------+----------------+------+         +--------+--------+--------------+------+
+ | header | slots ->   <- entries |         | header | prefix | slots -> <- entries |
+ +--------+----------------+------+         +--------+--------+--------------+------+
+                                              byte 9 of the header: length of the prefix (0..255)
+ entry: klen | vlen | key | value            entry: klen | vlen | rest of the key | value
+```
+
+A version 1 page is a version 2 page with a prefix of length 0, so old
+pages are read as they are. A page is stamped version 2 when it is
+written. Interior pages have no prefix; they get their own dense form in
+19b.
+
+### 24.1 The rules
+
+| Event | What the page does |
+|---|---|
+| Search | The key must start with the prefix. If not, it is below all keys or above all keys of this leaf; one comparison says which |
+| Insert, key starts with the prefix, there is room | Store the rest of the key. Nothing else changes |
+| Insert that does not fit as the page is | Write the page again with the **longest** prefix its keys and the new key share. If it fits then, insert. If not, the page is full and unchanged |
+| Split | The entries move as they are. Then each half gets the longest prefix of its own keys. This is where prefixes come from |
+| Last entry removed | The prefix is forgotten |
+
+**"Fits" does not depend on the prefix a page happens to have.** A set of
+keys fits a leaf exactly when it fits with its longest prefix. Two things
+rest on this:
+
+- *Delta chains.* A chain is applied to the base page as it is on the
+  device, whose prefix may differ from the one the leaf had in memory.
+  The result is the same set of keys the leaf held in memory, and that
+  set did fit; so applying always fits.
+- *Merging two leaves.* They may have different prefixes. The check
+  counts both without prefixes, which is never too little.
+
+### 24.2 A key outside the prefix
+
+A put can bring a key that does not share the prefix. It then sorts
+before every key of the leaf or after every key.
+
+```
+ try: shorten the prefix to what the new key shares, insert        fits?  done
+ else: split at that end                                            the key gets a page of its own
+
+   key above all:   [ k k k k k k ]   ->   [ k k k k k k ]  [ new ]
+   key below all:   [ k k k k k k ]   ->   [ new ]  [ k k k k k k ]
+```
+
+Why not split in the middle as usual? A half of the page, written with
+the short prefix the new key needs, may still be larger than a page. A
+page for the new key alone always works, and it keeps "one split is
+enough". For keys that only grow (a new object name after the last one),
+it also leaves the old leaf full instead of half full.
+
+A key that shares the prefix splits in the middle as before. Counted
+with the old prefix, the halves are as large as they were without this
+change, so the old proof that the insert then fits still holds.
+
+### 24.3 Reading keys
+
+A key in a prefixed leaf is no longer one run of bytes in the page.
+
+| Read | How it gets the key |
+|---|---|
+| `get_with` | Needs no key: the value is handed out in place, as before |
+| `scan` | Puts prefix and rest together in a buffer of the cursor, one copy of the key per entry, no allocation |
+| `get_le_with` | A buffer the tree keeps, sized once for the longest key |
+
+The allocation budget (section 16) still holds: no allocation per read.
+
+### 24.4 Tests and numbers
+
+- The page against a model with keys of several families and a few lone
+  keys: content, order, every search result, and "never larger than
+  without a prefix" after each step.
+- A leaf takes exactly what fits with its longest prefix; a key from
+  elsewhere that does not fit leaves the page as it was.
+- A split in the middle, at the upper end, at the lower end.
+- A version 1 page is read; a prefix in a version 1 page or in an
+  interior page is refused; damaged prefixed pages never panic.
+- The tree against a model with those key families, through splits,
+  merges, delta chains, a small cache, scans and restarts.
+
+| 2,000 keys of 70 bytes sharing 64, values of 30 bytes | Pages |
+|---|---|
+| Before | 109 |
+| With prefixes | 39 |
+
+The benchmark of section 18 has keys of 9 bytes that share about 6, in
+entries of about 230 bytes, so it gains little (tree bytes per update,
+cap 64 MiB): create 1339 to 1317, uniform overwrite in the cache 3127 to
+2960, with a quarter cache 4054 to 3780. Prefixes pay with long keys, not
+with these.

@@ -775,10 +775,14 @@ impl<D: Device> Core<D> {
         Ok(found.map(|index| Pos { frame, index }))
     }
 
-    /// The key and value at `pos`, in place.
-    pub fn entry(&self, pos: Pos) -> (&[u8], &[u8]) {
-        let p = self.buf(pos.frame);
-        (page::key(p, pos.index), page::value(p, pos.index))
+    /// The key at `pos`, written to `out`: its leaf may store the first bytes of its keys only once.
+    pub fn key_into(&self, pos: Pos, out: &mut Vec<u8>) {
+        page::key_into(self.buf(pos.frame), pos.index, out);
+    }
+
+    /// The value at `pos`, in place.
+    pub fn value(&self, pos: Pos) -> &[u8] {
+        page::value(self.buf(pos.frame), pos.index)
     }
 
     // ------------------------------------------------------------ writes
@@ -1011,8 +1015,13 @@ impl<D: Device> Core<D> {
             self.log_key(leaf, key);
             return;
         }
-        let right = self.split_page(leaf);
-        let sep = page::key(self.buf(right), 0).to_vec();
+        let at = page::split_point(self.buf(leaf), key);
+        let right = self.split_page(leaf, at);
+        // the lowest key of the right page: the key itself, if it got that page for itself
+        let sep = match page::nslots(self.buf(right)) {
+            0 => key.to_vec(),
+            _ => page::key(self.buf(right), 0).into_owned(),
+        };
         let into = if key < sep.as_slice() { leaf } else { right };
         let p = self.buf_mut(into);
         let at = page::search(p, key).expect_err("the key was removed");
@@ -1020,8 +1029,8 @@ impl<D: Device> Core<D> {
         self.add_child(self.path.len(), &sep, right);
     }
 
-    /// Move the upper half of `left` to a new page and return that page.
-    fn split_page(&mut self, left: u32) -> u32 {
+    /// Move the entries of `left` from index `at` on to a new page and return that page.
+    fn split_page(&mut self, left: u32, at: usize) -> u32 {
         let (kind, level) = (page::kind(self.buf(left)), page::level(self.buf(left)));
         let right = self.new_page(kind, level);
         self.frame_mut(left).whole = true;
@@ -1030,7 +1039,7 @@ impl<D: Device> Core<D> {
             .get_disjoint_mut([left as usize, right as usize])
             .expect("two different frames");
         let (l, r) = (l.as_mut().unwrap(), r.as_mut().unwrap());
-        page::split(l.buf.as_mut().unwrap().as_mut(), r.buf.as_mut().unwrap().as_mut());
+        page::split(l.buf.as_mut().unwrap().as_mut(), r.buf.as_mut().unwrap().as_mut(), at);
         right
     }
 
@@ -1053,8 +1062,9 @@ impl<D: Device> Core<D> {
         if page::insert_child(self.buf_mut(parent), index + 1, sep, right_ref) {
             return;
         }
-        let uncle = self.split_page(parent);
-        let up = page::key(self.buf(uncle), 0).to_vec();
+        let at = page::split_point(self.buf(parent), sep);
+        let uncle = self.split_page(parent, at);
+        let up = page::key(self.buf(uncle), 0).into_owned();
         let into = if sep < up.as_slice() { parent } else { uncle };
         let p = self.buf_mut(into);
         let at = page::search(p, sep).expect_err("a new separator");
@@ -1118,10 +1128,11 @@ impl<D: Device> Core<D> {
         let Some(&Hop { frame: parent, index }) = self.path.last() else {
             return;
         };
-        let used = page::used(self.buf(leaf));
-        if used == 0 || used >= Self::thin(self.psz) {
+        if page::nslots(self.buf(leaf)) == 0 || page::used(self.buf(leaf)) >= Self::thin(self.psz) {
             return;
         }
+        // counted without prefixes: the two pages may not share theirs
+        let used = page::full_used(self.buf(leaf));
         let room = (self.psz - page::HDR) * 65 / 100;
         let n = page::nslots(self.buf(parent));
         // (left, right) as entries of the parent: the leaf with the neighbour before it, or after it
@@ -1133,7 +1144,7 @@ impl<D: Device> Core<D> {
             let Some(&of) = self.map.get(&page::child(self.buf(parent), other).addr) else {
                 continue;
             };
-            if self.frame(of).buf.is_none() || used + page::used(self.buf(of)) > room {
+            if self.frame(of).buf.is_none() || used + page::full_used(self.buf(of)) > room {
                 continue;
             }
             let (lf, rf) = if l == index { (leaf, of) } else { (of, leaf) };
@@ -1153,7 +1164,7 @@ impl<D: Device> Core<D> {
             for i in 0..page::nslots(right) {
                 let at = page::nslots(left);
                 assert!(
-                    page::insert_leaf(left, at, page::key(right, i), page::value(right, i)),
+                    page::insert_leaf(left, at, &page::key(right, i), page::value(right, i)),
                     "it fits"
                 );
             }
@@ -1472,7 +1483,7 @@ impl<D: Device> Core<D> {
                 };
                 let frame = self.frame(f);
                 if !frame.dirty && frame.base == Some(base) && page::nslots(self.buf(f)) > 0 {
-                    let key = page::key(self.buf(f), 0).to_vec();
+                    let key = page::key(self.buf(f), 0).into_owned();
                     let leaf = self.locate(&key)?;
                     if leaf == f {
                         self.touch_path(leaf);
@@ -1651,7 +1662,7 @@ impl<D: Device> Core<D> {
             // the tree in memory still uses this page: its parent there must name the written version too
             let p = buf.as_ref();
             let key = if page::nslots(p) > 0 {
-                page::key(p, 0).to_vec()
+                page::key(p, 0).into_owned()
             } else {
                 Vec::new()
             };
@@ -1859,8 +1870,8 @@ impl<D: Device> Core<D> {
             let mut keys = 0;
             for i in 0..n {
                 // entry 0 also takes the keys below its own key, so its range starts where the parent's does
-                let from = if i == 0 { low } else { Some(page::key(p, i)) };
-                if i > 0 && low.is_some_and(|low| page::key(p, i) <= low) {
+                let from = if i == 0 { low } else { Some(page::suffix(p, i)) };
+                if i > 0 && low.is_some_and(|low| page::suffix(p, i) <= low) {
                     return Err(bad("separator below its range"));
                 }
                 keys += self.check_page(page::child(p, i), level - 1, from, last, seen)?;
@@ -1869,6 +1880,7 @@ impl<D: Device> Core<D> {
         }
         for i in 0..n {
             let k = page::key(p, i);
+            let k = &*k;
             if low.is_some_and(|low| k < low) {
                 return Err(bad("key below its range"));
             }

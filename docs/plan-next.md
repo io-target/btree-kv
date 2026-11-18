@@ -184,7 +184,7 @@ entries and 5-byte child addresses, about 13 bytes per child instead of
 
 | Commit | Adds | Rule |
 |---|---|---|
-| 19a | Prefix compression | Page version 2: the prefix after the header, entries hold suffixes. Version 1 pages stay readable; a page is written in version 2 when it is next written whole. `max_key` and `max_entry` keep counting the full key |
+| 19a | Prefix compression. **Done for leaves** (`design.md` 24); interior pages are left to 19b, which gives them their own form | Page version 2: the prefix after the header, entries hold suffixes. Version 1 pages stay readable; a page is written in version 2 when it is next written whole. `max_key` and `max_entry` keep counting the full key |
 | 19b | Compact interior pages | A second interior format, chosen when a page is rebuilt. Only after 19a is measured |
 
 A delta entry holds whole keys, so it applies to a base page of either
