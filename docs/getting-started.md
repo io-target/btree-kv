@@ -17,7 +17,8 @@ You need current stable Rust (2024 edition). `bt-uring` needs Linux.
 | Benchmark in memory | `cargo run --release -p bt-kv --example bench` |
 | Benchmark on a file or drive | `cargo run --release -p bt-uring --example bench_uring -- <path> [mode]` |
 
-`bench_uring` **overwrites** `<path>`: 2 GiB from its start.
+`bench_uring` **overwrites** `<path>`: 2 GiB from its start, or
+`BT_STORE_GB` gibibytes.
 
 ## 2. Add it to your project
 
@@ -243,6 +244,7 @@ Environment variables of both benchmarks:
 | `BT_OBJECTS`, `BT_UPDATES` | Objects created, commits per run | 200,000 each |
 | `BT_CACHE_PAGES`, `BT_DELTA_CAP_MB` | Override cache and delta cap | |
 | `BT_PAGE_SIZE` | Bytes of a tree page; the cache keeps its size in bytes | 8192 |
+| `BT_STORE_GB` | Size of the device in GiB. The data does not grow with it; the bitmap does | 2 |
 | `BT_CREATE_ONLY` | Stop after the create run | |
 | `BT_ARENA_MB` (`bench_uring`) | Memory registered with the ring | 0 |
 | `BT_POLL=1` (`bench_uring`) | Never sleep; look for completions in a loop | off |

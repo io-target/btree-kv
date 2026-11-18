@@ -4,7 +4,7 @@
 //! cargo run --release -p bt-uring --example bench_uring -- <path> [buffered|sync|write-through|fua]
 //! ```
 //!
-//! `<path>` is created if it is not there, and **overwritten** if it is: 2 GiB from its start. The second argument
+//! `<path>` is created if it is not there, and **overwritten** if it is: 2 GiB from its start, or `BT_STORE_GB` gibibytes. The second argument
 //! says how writes become durable (see `bt_uring::Durability`); all but `buffered` use direct I/O. The default is
 //! `sync`: direct I/O with an `fdatasync` at every durability point, which is right for any drive.
 
@@ -144,9 +144,9 @@ fn main() {
     eprintln!("{} with {opts:?}", path.display());
     common::bench("Updates/s", || {
         if !path.exists() {
-            drop(UringDevice::create_with(&path, common::BLOCK, common::BLOCKS, opts).unwrap());
+            drop(UringDevice::create_with(&path, common::BLOCK, common::blocks(), opts).unwrap());
         }
-        let dev = Rc::new(UringDevice::open_with(&path, common::BLOCK, common::BLOCKS, opts).unwrap());
+        let dev = Rc::new(UringDevice::open_with(&path, common::BLOCK, common::blocks(), opts).unwrap());
         eprintln!("  arena registered: {}", dev.arena_registered());
         (dev.clone(), Waiting(dev, std::env::var_os("BT_POLL").is_some()))
     });

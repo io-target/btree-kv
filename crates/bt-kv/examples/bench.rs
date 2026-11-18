@@ -40,6 +40,6 @@ impl Runner for Sim {
 
 fn main() {
     common::bench("Updates/s (CPU only)", || {
-        (Rc::new(SimDevice::new(common::BLOCK, common::BLOCKS, 0)), Sim)
+        (Rc::new(SimDevice::new(common::BLOCK, common::blocks(), 0)), Sim)
     });
 }

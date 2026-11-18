@@ -14,7 +14,16 @@ const UPDATES: u64 = 200_000;
 const VALUE: usize = 200;
 /// The device: 2 GiB of 4 KiB blocks.
 pub const BLOCK: u32 = 4096;
+/// Blocks of a store of 2 GiB, the default size.
 pub const BLOCKS: u64 = 1 << 19;
+
+/// Blocks of the device: `BT_STORE_GB` gibibytes, or [`BLOCKS`]. A larger device has a larger bitmap, which is what
+/// this is for: the data of the benchmark does not grow with it.
+pub fn blocks() -> u64 {
+    let gb = std::env::var("BT_STORE_GB").ok().and_then(|v| v.parse::<u64>().ok());
+    gb.filter(|&gb| gb > 0)
+        .map_or(BLOCKS, |gb| gb << 30 >> BLOCK.trailing_zeros())
+}
 
 pub type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
