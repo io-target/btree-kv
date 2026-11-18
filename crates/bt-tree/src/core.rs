@@ -1595,14 +1595,19 @@ impl<D: Device> Core<D> {
             return Ok(());
         }
         if self.fold_queue.is_empty() {
-            // the next one to fold is at the end
-            let age = |c: &Chain| c.entries.first().map(|(_, page)| self.dpages[page].checkpoint);
-            let mut all: Vec<_> = self
-                .chains
-                .values()
-                .flatten()
-                .filter_map(|c| Some((age(c)?, c.bytes, c.base)))
-                .collect();
+            // The next one to fold is at the end. The queue is built for every freeze that folds, and with a small
+            // cache there are a hundred freezes a second: the order by length looks at each chain and at nothing
+            // else. (It also asked for the age of each chain, a look-up that this order does not use; that was a
+            // tenth of the time of such a run. Keeping the queue across freezes instead was tried and was worse:
+            // chains that are no longer the longest get folded, which takes more folds and so more page reads.)
+            let mut all: Vec<(u64, usize, Base)> = if long {
+                let live = self.chains.values().flatten().filter(|c| !c.entries.is_empty());
+                live.map(|c| (0, c.bytes, c.base)).collect()
+            } else {
+                let age = |c: &Chain| c.entries.first().map(|(_, page)| self.dpages[page].checkpoint);
+                let aged = self.chains.values().flatten();
+                aged.filter_map(|c| Some((age(c)?, c.bytes, c.base))).collect()
+            };
             if long {
                 all.sort_unstable_by_key(|&(_, bytes, base)| (bytes, base.at.addr));
             } else {

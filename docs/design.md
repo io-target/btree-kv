@@ -2249,6 +2249,7 @@ changed.
 |---|---|---|
 | Every put went down the tree twice: once to see that its pages are in memory, once to change them | 15% of an in-cache run was the search of interior pages | The prepare phase keeps each way it found. The apply phase goes that way again while the shape of the tree is the one it was found in |
 | A delta entry was built in a vector that grew as it was filled | 5% in `malloc` and `realloc` | It is built in a buffer the core keeps, and copied once at its size |
+| The queue of chains to fold asked for the age of every chain, a look-up the order by length does not use | 12% with a small cache, where there are a hundred freezes a second | The order by length looks at each chain and at nothing else |
 
 ### 35.1 The way of the prepare phase is used again
 
@@ -2273,3 +2274,13 @@ most inserts never get there.
 Test: one batch of 2 000 operations that splits leaves and interior
 pages many times, and deletes and overwrites between the splits, equals
 the model, also after a restart.
+
+### 35.3 A queue that was kept, and was worse
+
+The first try for the fold queue kept it across freezes, so that it was
+seldom built. That saved the time and lost more: a queue that is a few
+freezes old names chains that are no longer the longest. Folding those
+frees less room for each leaf that is read and written, so more leaves
+are folded. Page reads went from 2.31 to 2.61 for each update and the
+run with a small cache from 28 K to 23 K. The queue is built for every
+freeze again, only cheaper.
