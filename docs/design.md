@@ -2359,3 +2359,6 @@ one run each; tree bytes for each update in brackets.
   fewer, larger pages mean fewer pages to settle, fold and look up.
 - **With a small cache the page size hardly matters** for the rate, and
   4 KiB pages write the fewest bytes.
+
+What the research behind this section found, and what it proposes for
+the format, is in [`improvements.md`](improvements.md).
