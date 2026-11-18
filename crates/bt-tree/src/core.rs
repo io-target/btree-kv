@@ -256,6 +256,8 @@ pub(crate) struct Core<D: Device> {
     /// The paths the prepare phase of [`Core::apply`] found, one after the other, and the leaf each one ends in.
     plan: Vec<Hop>,
     plan_leaf: Vec<u32>,
+    /// Scratch for [`Core::entry_changes`], so that an entry is allocated once, at its size.
+    scratch: Vec<u8>,
     /// Keys whose delete left an empty leaf; [`Core::finish`] removes those leaves.
     emptied: Vec<Vec<u8>>,
     /// Keys whose delete left a leaf under a third full; [`Core::finish`] tries to merge those leaves.
@@ -322,6 +324,7 @@ impl<D: Device> Core<D> {
             shape: 0,
             plan: Vec::new(),
             plan_leaf: Vec::new(),
+            scratch: Vec::new(),
             emptied: Vec::new(),
             thinned: Vec::new(),
         })
@@ -1438,19 +1441,24 @@ impl<D: Device> Core<D> {
 
     /// The delta entry of the leaf in frame `f`: the net change of every key in its log, which is its value now, or
     /// that it is gone.
-    fn entry_changes(&self, f: u32) -> Vec<u8> {
+    fn entry_changes(&mut self, f: u32) -> Vec<u8> {
+        // built in a buffer that is kept, then copied once at its size: growing a new vector for every entry was a
+        // tenth of the time of a run of overwrites
+        let mut changes = std::mem::take(&mut self.scratch);
+        changes.clear();
         let (p, frame) = (self.buf(f), self.frame(f));
         let mut keys: Vec<&[u8]> = frame.log.iter().map(Vec::as_slice).collect();
         keys.sort_unstable();
         keys.dedup();
-        let mut changes = Vec::new();
         for key in keys {
             match page::search(p, key) {
                 Ok(i) => delta::push_put(&mut changes, key, page::value(p, i)),
                 Err(_) => delta::push_del(&mut changes, key),
             }
         }
-        changes
+        let entry = changes.as_slice().to_vec();
+        self.scratch = changes;
+        entry
     }
 
     /// Build the delta entries of up to `budget` dirty leaves ahead of the freeze, so that the freeze finds them

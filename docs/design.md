@@ -2248,6 +2248,7 @@ changed.
 | What the profile showed | Share | The change |
 |---|---|---|
 | Every put went down the tree twice: once to see that its pages are in memory, once to change them | 15% of an in-cache run was the search of interior pages | The prepare phase keeps each way it found. The apply phase goes that way again while the shape of the tree is the one it was found in |
+| A delta entry was built in a vector that grew as it was filled | 5% in `malloc` and `realloc` | It is built in a buffer the core keeps, and copied once at its size |
 
 ### 35.1 The way of the prepare phase is used again
 
