@@ -2140,3 +2140,20 @@ We are now level with ceph-rust on plain puts with the tree in memory,
 and ahead in the other runs. The lead with a small cache is the least
 sure, as said in 31.4. On the raw drive, without the loop device, the
 plain-put runs give the same numbers (create 444 K).
+
+## 33. `Tree::check` on a tree that is on the device
+
+`Core::check` walks the tree in memory and stops at the first page that
+is not there. `Tree::check` loaded that page and started the walk again
+from the root. On a tree that is mostly on the device that is one walk
+for every page: 500 s for the tree of the benchmark, which is why the
+benchmark stopped calling it (section 27).
+
+Now the tree is brought in first, level by level. `Core::absent` lists
+the pages that are not in memory while their parent is; `Tree::check`
+reads them all, 32 at a time, and asks again, once for each level. The
+walk that checks then finds every page. It still loads a page it misses,
+because a call that ran meanwhile may have changed the tree.
+
+Test: a tree of over 3 000 pages and three levels is checked after a
+reopen. Each page is read once, and it takes 0.2 s where it took 11 s.

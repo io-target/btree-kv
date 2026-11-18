@@ -1905,6 +1905,27 @@ impl<D: Device> Core<D> {
         Ok(keys)
     }
 
+    /// The pages of the tree that are not in memory while their parent is: where a walk of the whole tree would
+    /// stop. Loading them all brings the next level of the tree in.
+    pub fn absent(&self) -> Vec<Want> {
+        let mut out = Vec::new();
+        self.absent_below(self.root, self.height - 1, &mut out);
+        out
+    }
+
+    fn absent_below(&self, child: ChildRef, level: u8, out: &mut Vec<Want>) {
+        match self.resident(child, level) {
+            Err(want) => out.push(want),
+            Ok(f) if level > 0 => {
+                let p = self.buf(f);
+                for i in 0..page::nslots(p) {
+                    self.absent_below(page::child(p, i), level - 1, out);
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+
     fn alloc_without_hint(&self) -> Bitmap {
         Bitmap::from_bytes(&self.alloc.to_bytes(), self.pages).expect("its own bytes")
     }

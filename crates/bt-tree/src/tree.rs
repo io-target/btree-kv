@@ -669,23 +669,40 @@ impl<D: Device + Clone> Tree<D> {
     /// Walk the whole tree, loading what is not in memory, and check its shape. Returns the number of keys.
     ///
     /// The check needs every page in memory at once, so the cache limit does not apply while it runs.
+    ///
+    /// The tree is brought in level by level first, many pages at a time. The walk that checks starts again from
+    /// the root whenever it meets a page that is not in memory, so on a tree that is mostly on the device it would
+    /// otherwise walk once for every page.
     pub async fn check(&self) -> Result<usize> {
         self.reap().await?;
         let limit = self.core.borrow_mut().set_cache_pages(usize::MAX);
-        let r = loop {
-            let step = self.core.borrow().check();
-            match step {
-                Ok(keys) => break Ok(keys),
-                Err(Stop::Err(e)) => break Err(e),
-                Err(Stop::Want(want)) => {
-                    if let Err(e) = self.make_available(want).await {
-                        break Err(e);
-                    }
-                }
-            }
-        };
+        let r = self.load_and_check().await;
         self.core.borrow_mut().set_cache_pages(limit);
         r
+    }
+
+    async fn load_and_check(&self) -> Result<usize> {
+        loop {
+            let absent = self.core.borrow().absent();
+            if absent.is_empty() {
+                break;
+            }
+            let mut absent = absent.into_iter();
+            self.in_flight(absent.len(), |_| {
+                let want = absent.next().expect("counted");
+                self.make_available(want)
+            })
+            .await?;
+        }
+        // a call that ran meanwhile may have changed the tree: the walk still loads what it misses
+        loop {
+            let step = self.core.borrow().check();
+            match step {
+                Ok(keys) => return Ok(keys),
+                Err(Stop::Err(e)) => return Err(e),
+                Err(Stop::Want(want)) => self.make_available(want).await?,
+            }
+        }
     }
 
     /// Levels of the tree: 1 when the root is a leaf.
@@ -2264,6 +2281,28 @@ pub(crate) mod tests {
         assert!(dev.stats().write_bytes - writes < 40 * PSZ as u64);
         assert_eq!(t.get(&key(10, 8)), Some(vec![6; 150]));
         assert_eq!(t.reopen().get(&key(10, 8)), Some(vec![6; 150]));
+    }
+
+    #[test]
+    fn a_check_of_a_tree_on_the_device_reads_each_page_once_and_walks_few_times() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 16, 0));
+        let mut t = on(dev.clone());
+        for n in 0..40_000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let pages = t.0.pages_in_memory() as u64;
+        assert!(pages > 3000 && t.height() >= 3);
+        let mut t = t.reopen();
+        let reads = dev.stats().reads;
+        let start = std::time::Instant::now();
+        assert_eq!(t.check(), Ok(40_000));
+        assert_eq!(dev.stats().reads - reads, pages);
+        // 0.2 s in a debug build; with a walk from the root for every missing page it was 11 s
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

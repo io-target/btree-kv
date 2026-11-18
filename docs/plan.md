@@ -321,7 +321,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 22 | Licence files | Done: MIT or Apache-2.0, as the ioutgt project: `LICENSE-MIT` and `LICENSE-APACHE` |
 | 22 | Batch size limit by the pages a batch misses | Done. See `design.md` 12.2 |
 | 22 | Benchmark on a disk | Done on a virtual disk (`design.md` 27, 30). Done on a real NVMe drive set to write-through, with a profile and ceph-rust next to it (`design.md` 31). A drive with power-loss protection is still to do |
-| - | `Tree::check` on a cold tree is quadratic | Not done (`design.md` 27) |
+| - | `Tree::check` on a cold tree is quadratic | Done: the tree is loaded level by level first (`design.md` 33) |
 
 ## 8. Conventions
 
