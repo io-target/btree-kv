@@ -33,44 +33,52 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Poll, Waker};
 
 /// The address every buffer is aligned to: a memory page, which is a multiple of every drive's sector.
 const ALIGN: usize = 4096;
 
+/// Where the memory of a buffer comes from, which says what happens to it when the buffer goes.
+enum Origin {
+    /// An allocation of its own: freed.
+    Heap,
+    /// A piece of the arena of a device: given back to the arena.
+    Arena(Arc<Arena>),
+    /// A view of shared bytes ([`Device::view`]): nothing; the bytes own the memory. Never written.
+    #[cfg(feature = "bytes")]
+    Shared(bytes::Bytes),
+}
+
 /// Zeroed memory at an aligned address, as direct I/O needs it.
+///
+/// A buffer from [`Device::alloc`] is a piece of the device's registered arena when the device has one and it has
+/// room; then the kernel reads and writes it without pinning its pages for every request.
 ///
 /// With the feature `bytes` a buffer can also be a view of shared bytes ([`Device::view`]): it then reads that memory
 /// and never writes it. Asking such a buffer for `&mut` makes it a buffer of its own first, with a copy.
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
-    /// The owner of the memory, if the buffer is a view. `None`: the buffer owns it.
-    #[cfg(feature = "bytes")]
-    shared: Option<bytes::Bytes>,
+    origin: Origin,
 }
 
-// SAFETY: a buffer is the only owner of its memory, or a view of `Bytes`, which is `Send` and never written through.
-// Nothing in it is tied to a thread.
+// SAFETY: a buffer is the only user of its memory (its own allocation, or its piece of an arena, which is `Sync`), or
+// a view of `Bytes`, which is `Send` and never written through. Nothing in it is tied to a thread.
 #[cfg(feature = "bytes")]
 unsafe impl Send for AlignedBuf {}
 
 impl AlignedBuf {
-    fn from_raw(ptr: NonNull<u8>, len: usize) -> AlignedBuf {
-        AlignedBuf {
-            ptr,
-            len,
-            #[cfg(feature = "bytes")]
-            shared: None,
-        }
-    }
-
     /// A buffer of `len` zero bytes.
     pub fn new(len: usize) -> AlignedBuf {
         if len == 0 {
             // nothing is allocated: an aligned address that is never read or written
             let ptr = NonNull::new(std::ptr::without_provenance_mut(ALIGN)).expect("not null");
-            return AlignedBuf::from_raw(ptr, 0);
+            return AlignedBuf {
+                ptr,
+                len: 0,
+                origin: Origin::Heap,
+            };
         }
         let layout = Layout::from_size_align(len, ALIGN).expect("a buffer length");
         // SAFETY: the layout has a size that is not zero.
@@ -78,7 +86,11 @@ impl AlignedBuf {
         #[cfg(test)]
         tests::LIVE.with(|live| live.set(live.get() + 1));
         match NonNull::new(ptr) {
-            Some(ptr) => AlignedBuf::from_raw(ptr, len),
+            Some(ptr) => AlignedBuf {
+                ptr,
+                len,
+                origin: Origin::Heap,
+            },
             None => std::alloc::handle_alloc_error(layout),
         }
     }
@@ -90,37 +102,48 @@ impl AlignedBuf {
         buf
     }
 
-    /// True if the memory belongs to this buffer alone.
-    fn owned(&self) -> bool {
+    /// True if the buffer is a view of bytes that others share.
+    fn shared(&self) -> bool {
         #[cfg(feature = "bytes")]
-        return self.shared.is_none();
+        return matches!(self.origin, Origin::Shared(_));
         #[cfg(not(feature = "bytes"))]
-        true
+        false
     }
 
     /// Make a view a buffer of its own, with a copy of the bytes: only then may the memory be written.
     fn unshare(&mut self) {
-        if !self.owned() {
+        if self.shared() {
             *self = AlignedBuf::from_slice(self.as_ref());
         }
+    }
+
+    /// True if the buffer is a piece of `arena`.
+    fn is_in(&self, arena: &Arc<Arena>) -> bool {
+        matches!(&self.origin, Origin::Arena(mine) if Arc::ptr_eq(mine, arena))
     }
 }
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        if self.len > 0 && self.owned() {
-            #[cfg(test)]
-            tests::LIVE.with(|live| live.set(live.get() - 1));
-            // SAFETY: the memory came from `alloc_zeroed` with this same layout, and nothing else frees it.
-            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.len, ALIGN)) };
+        match &self.origin {
+            Origin::Heap if self.len > 0 => {
+                #[cfg(test)]
+                tests::LIVE.with(|live| live.set(live.get() - 1));
+                // SAFETY: the memory came from `alloc_zeroed` with this same layout, and nothing else frees it.
+                unsafe { std::alloc::dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.len, ALIGN)) };
+            }
+            Origin::Heap => {}
+            Origin::Arena(arena) => arena.give(self.ptr, self.len),
+            #[cfg(feature = "bytes")]
+            Origin::Shared(_) => {}
         }
     }
 }
 
 impl AsRef<[u8]> for AlignedBuf {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: `ptr` is valid for `len` initialised bytes: its own zeroed memory, or the memory of the `Bytes` it
-        // holds. `self` is borrowed.
+        // SAFETY: `ptr` is valid for `len` initialised bytes: its own zeroed memory, its piece of an arena (zeroed
+        // when it was taken), or the memory of the `Bytes` it holds. `self` is borrowed.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -140,17 +163,109 @@ impl std::fmt::Debug for AlignedBuf {
 }
 
 impl IoBuf for AlignedBuf {
-    /// No copy: the bytes own the buffer, and its memory is freed when their last owner drops them.
+    /// No copy: the bytes own the buffer, and its memory is freed, or given back to its arena, when their last owner
+    /// drops them.
     #[cfg(feature = "bytes")]
     fn into_shared(mut self) -> bytes::Bytes {
-        match self.shared.take() {
+        match std::mem::replace(&mut self.origin, Origin::Heap) {
             // a view: hand its bytes back. The memory is theirs, so the buffer must not free it when it goes
-            Some(bytes) => {
+            Origin::Shared(bytes) => {
                 self.len = 0;
                 bytes
             }
-            None => bytes::Bytes::from_owner(self),
+            origin => {
+                self.origin = origin;
+                bytes::Bytes::from_owner(self)
+            }
         }
+    }
+}
+
+/// One region of memory that a device registers with its ring once, as fixed buffer 0. Buffers are pieces of it.
+///
+/// A piece is a whole number of 4 KiB units. A piece that comes back is kept for the next request of the same length;
+/// pieces are never joined. The engine asks for few lengths (a page, a block, log units), so little is lost, and a
+/// request the arena cannot serve gets memory of its own instead.
+struct Arena {
+    ptr: NonNull<u8>,
+    len: usize,
+    state: Mutex<ArenaState>,
+}
+
+#[derive(Default)]
+struct ArenaState {
+    /// Everything from here on was never handed out.
+    next: usize,
+    /// Pieces that came back, by their length.
+    free: HashMap<usize, Vec<usize>>,
+}
+
+// SAFETY: the region is handed out in pieces that do not overlap, each to one buffer; the bookkeeping is behind a
+// mutex. So it can be shared and sent like the buffers themselves.
+unsafe impl Send for Arena {}
+// SAFETY: as above.
+unsafe impl Sync for Arena {}
+
+impl Arena {
+    fn new(len: usize) -> Arc<Arena> {
+        let len = len.next_multiple_of(ALIGN);
+        let layout = Layout::from_size_align(len, ALIGN).expect("an arena length");
+        // SAFETY: the layout has a size that is not zero: the caller makes no arena of 0 bytes.
+        let Some(ptr) = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }) else {
+            std::alloc::handle_alloc_error(layout)
+        };
+        Arc::new(Arena {
+            ptr,
+            len,
+            state: Mutex::default(),
+        })
+    }
+
+    /// A zeroed piece of `len` bytes. `None`: the arena has no such piece left.
+    fn take(self: &Arc<Self>, len: usize) -> Option<AlignedBuf> {
+        let size = len.next_multiple_of(ALIGN);
+        if len == 0 {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (at, used) = match state.free.get_mut(&size).and_then(Vec::pop) {
+            Some(at) => (at, true),
+            None if self.len - state.next >= size => {
+                state.next += size;
+                (state.next - size, false)
+            }
+            None => return None,
+        };
+        drop(state);
+        // SAFETY: `at + size` lies inside the region, and this piece belongs to nobody else: it was just taken from
+        // the free list or from the part never handed out.
+        let ptr = unsafe {
+            let ptr = self.ptr.add(at);
+            if used {
+                ptr.write_bytes(0, len);
+            }
+            ptr
+        };
+        Some(AlignedBuf {
+            ptr,
+            len,
+            origin: Origin::Arena(self.clone()),
+        })
+    }
+
+    /// Take back the piece at `ptr`, which was handed out for `len` bytes.
+    fn give(&self, ptr: NonNull<u8>, len: usize) {
+        let at = ptr.as_ptr() as usize - self.ptr.as_ptr() as usize;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.free.entry(len.next_multiple_of(ALIGN)).or_default().push(at);
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // SAFETY: the region came from `alloc_zeroed` with this layout. Every buffer holds the arena, so none is left.
+        // A ring that registered the region holds its pages by itself until it is closed.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.len, ALIGN)) };
     }
 }
 
@@ -176,6 +291,12 @@ pub struct Options {
     /// Open with `O_DIRECT`.
     pub direct: bool,
     pub durability: Durability,
+    /// Bytes of memory to register with the ring, once, for the buffers of [`Device::alloc`]; 0: none. The kernel
+    /// then reads and writes those buffers without pinning their pages for every request, which pays with direct
+    /// I/O. A buffer the arena has no room for gets memory of its own and works as without an arena. The memory is
+    /// locked: it counts against `RLIMIT_MEMLOCK` for a process without `CAP_IPC_LOCK`. If the kernel refuses to
+    /// register it, the device works without; see [`UringDevice::arena_registered`].
+    pub arena: usize,
 }
 
 /// A request in flight.
@@ -195,6 +316,10 @@ pub struct UringDevice {
     file: File,
     geo: Geometry,
     opts: Options,
+    /// The registered arena, if there is one: fixed buffer 0 of the ring.
+    arena: Option<Arc<Arena>>,
+    /// Requests that went as fixed-buffer reads and writes.
+    fixed: Cell<u64>,
     ring: RefCell<IoUring>,
     slots: RefCell<HashMap<u64, Slot>>,
     next_id: Cell<u64>,
@@ -274,14 +399,36 @@ impl UringDevice {
             blocks,
             max_transfer: 256,
         };
+        let ring = IoUring::new(256).map_err(io)?;
+        let arena = (opts.arena > 0).then(|| Arena::new(opts.arena)).filter(|arena| {
+            let region = libc::iovec {
+                iov_base: arena.ptr.as_ptr().cast(),
+                iov_len: arena.len,
+            };
+            // SAFETY: the region is valid memory of that length, and it lives as long as the device and every buffer
+            // from it; the kernel keeps its pages by itself until the ring is closed.
+            unsafe { ring.submitter().register_buffers(&[region]) }.is_ok()
+        });
         Ok(UringDevice {
             file,
             geo,
             opts,
-            ring: RefCell::new(IoUring::new(256).map_err(io)?),
+            arena,
+            fixed: Cell::new(0),
+            ring: RefCell::new(ring),
             slots: RefCell::default(),
             next_id: Cell::new(1),
         })
+    }
+
+    /// True if the device has an arena that the kernel accepted (see [`Options::arena`]).
+    pub fn arena_registered(&self) -> bool {
+        self.arena.is_some()
+    }
+
+    /// Number of requests that went as fixed-buffer reads and writes so far.
+    pub fn fixed_requests(&self) -> u64 {
+        self.fixed.get()
     }
 
     /// Put a request in the ring. `None`: the ring is full right now; the caller tries again at its next poll.
@@ -289,22 +436,26 @@ impl UringDevice {
         let id = self.next_id.get();
         let fd = types::Fd(self.file.as_raw_fd());
         let bs = u64::from(self.geo.block_size);
+        // a piece of this device's arena lies in fixed buffer 0 of this ring: no pinning of its pages
+        let fixed = self.arena.as_ref().is_some_and(|arena| buf.is_in(arena));
+        // with `Fua` the write itself is durable when it completes
+        let flags = if self.opts.durability == Durability::Fua {
+            libc::RWF_DSYNC
+        } else {
+            0
+        };
+        let (ptr, len) = (buf.ptr.as_ptr(), buf.len as u32);
         let entry = match op {
-            Op::Read(block) => opcode::Read::new(fd, buf.ptr.as_ptr(), buf.len as u32)
+            Op::Read(block) if fixed => opcode::ReadFixed::new(fd, ptr, len, 0).offset(block * bs).build(),
+            Op::Read(block) => opcode::Read::new(fd, ptr, len).offset(block * bs).build(),
+            Op::Write(block) if fixed => opcode::WriteFixed::new(fd, ptr, len, 0)
                 .offset(block * bs)
+                .rw_flags(flags)
                 .build(),
-            Op::Write(block) => {
-                // with `Fua` the write itself is durable when it completes
-                let flags = if self.opts.durability == Durability::Fua {
-                    libc::RWF_DSYNC
-                } else {
-                    0
-                };
-                opcode::Write::new(fd, buf.ptr.as_ptr(), buf.len as u32)
-                    .offset(block * bs)
-                    .rw_flags(flags)
-                    .build()
-            }
+            Op::Write(block) => opcode::Write::new(fd, ptr, len)
+                .offset(block * bs)
+                .rw_flags(flags)
+                .build(),
             Op::Sync => opcode::Fsync::new(fd).flags(types::FsyncFlags::DATASYNC).build(),
         };
         // SAFETY: the entry points into the memory of `buf`. The buffer is moved into the slot below and its memory
@@ -314,6 +465,7 @@ impl UringDevice {
             return Err(buf);
         }
         self.next_id.set(id + 1);
+        self.fixed.set(self.fixed.get() + u64::from(fixed));
         let slot = Slot {
             buf,
             result: None,
@@ -432,7 +584,8 @@ impl Device for UringDevice {
     }
 
     fn alloc(&self, len: usize) -> AlignedBuf {
-        AlignedBuf::new(len)
+        let piece = self.arena.as_ref().and_then(|arena| arena.take(len));
+        piece.unwrap_or_else(|| AlignedBuf::new(len))
     }
 
     async fn read_at(&self, block: u64, mut buf: AlignedBuf) -> IoResult<AlignedBuf> {
@@ -471,7 +624,7 @@ impl Device for UringDevice {
         fits.then(|| AlignedBuf {
             ptr,
             len: bytes.len(),
-            shared: Some(bytes.clone()),
+            origin: Origin::Shared(bytes.clone()),
         })
     }
 }
@@ -534,7 +687,7 @@ mod tests {
     #[test]
     fn a_write_can_borrow_shared_bytes_and_never_changes_them() {
         let live = || LIVE.with(Cell::get);
-        for (m, opts) in MODES.into_iter().enumerate() {
+        for (m, opts) in modes().into_iter().enumerate() {
             let tmp = Temp::new(&format!("view{m}"));
             let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
             let bytes = filled(6, 8192).into_shared();
@@ -569,25 +722,114 @@ mod tests {
         AlignedBuf::from_slice(&vec![byte; len])
     }
 
-    /// The modes to test: through the page cache, and direct with each way to be durable.
-    const MODES: [Options; 4] = [
-        Options {
-            direct: false,
-            durability: Durability::Sync,
-        },
-        Options {
+    /// The modes to test: through the page cache, and direct with each way to be durable; each without and with a
+    /// registered arena of 1 MiB.
+    fn modes() -> Vec<Options> {
+        let mut modes = Vec::new();
+        for arena in [0, 1 << 20] {
+            let mode = |direct, durability| Options {
+                direct,
+                durability,
+                arena,
+            };
+            modes.push(mode(false, Durability::Sync));
+            modes.push(mode(true, Durability::Sync));
+            modes.push(mode(true, Durability::WriteThrough));
+            modes.push(mode(true, Durability::Fua));
+        }
+        modes
+    }
+
+    #[test]
+    fn buffers_come_from_the_arena_and_go_back_to_it() {
+        let tmp = Temp::new("arena");
+        let opts = Options {
             direct: true,
-            durability: Durability::Sync,
-        },
-        Options {
+            arena: 64 << 10,
+            ..Options::default()
+        };
+        let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
+        assert!(d.arena_registered());
+        let live = || LIVE.with(Cell::get);
+        // 64 KiB: seven pieces of 8 KiB and one of 4 KiB fit; nothing of its own is allocated
+        let mut pieces: Vec<AlignedBuf> = (0..7).map(|_| d.alloc(8192)).collect();
+        pieces.push(d.alloc(4096));
+        assert_eq!(live(), 0);
+        let mut at: Vec<usize> = pieces.iter().map(|b| b.as_ref().as_ptr() as usize).collect();
+        at.sort_unstable();
+        assert!(at.windows(2).all(|w| w[1] - w[0] >= 4096) && at.iter().all(|a| a % ALIGN == 0));
+        // the arena is full: the next buffer has memory of its own, and works the same
+        let own = d.alloc(8192);
+        assert_eq!(live(), 1);
+        // a piece that comes back is used again for the same length, and is zero again
+        let mut first = pieces.remove(0);
+        first.as_mut().fill(0xee);
+        let was = first.as_ref().as_ptr();
+        drop(first);
+        let again = d.alloc(8192);
+        assert_eq!(again.as_ref().as_ptr(), was);
+        assert!(again.as_ref().iter().all(|&b| b == 0));
+        // both kinds of buffer read and write; only the pieces go as fixed requests
+        let mut piece = again;
+        piece.as_mut().fill(3);
+        let mut plain = own;
+        plain.as_mut().fill(4);
+        block_on(d.write_at(0, piece)).0.unwrap();
+        assert_eq!(d.fixed_requests(), 1);
+        block_on(d.write_at(2, plain)).0.unwrap();
+        assert_eq!(d.fixed_requests(), 1);
+        drop(pieces);
+        for (block, byte) in [(0, 3), (2, 4)] {
+            let (r, buf) = block_on(d.read_at(block, d.alloc(8192)));
+            assert_eq!((r, buf.as_ref()), (Ok(()), &[byte; 8192][..]));
+        }
+        assert_eq!(d.fixed_requests(), 3);
+        // pieces are never joined: a length the arena has no piece for gets memory of its own
+        let (r, buf) = block_on(d.read_at(0, d.alloc(16384)));
+        assert_eq!(
+            (r, &buf.as_ref()[..8192], d.fixed_requests()),
+            (Ok(()), &[3; 8192][..], 3)
+        );
+        drop(buf);
+        // a piece of another device's arena is not in this ring's fixed buffer: it goes as a plain request
+        let tmp2 = Temp::new("arena2");
+        let other = UringDevice::create_with(&tmp2.0, 4096, 64, opts).unwrap();
+        let mut foreign = other.alloc(4096);
+        foreign.as_mut().fill(5);
+        block_on(d.write_at(9, foreign)).0.unwrap();
+        assert_eq!((d.fixed_requests(), other.fixed_requests()), (3, 0));
+        let (r, buf) = block_on(d.read_at(9, d.alloc(4096)));
+        assert_eq!((r, buf.as_ref()), (Ok(()), &[5; 4096][..]));
+        // a buffer may live longer than its device
+        let late = d.alloc(4096);
+        drop(d);
+        assert!(late.as_ref().iter().all(|&b| b == 0));
+    }
+
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn shared_bytes_of_an_arena_piece_give_it_back_with_their_last_owner() {
+        let tmp = Temp::new("arena-bytes");
+        let opts = Options {
             direct: true,
-            durability: Durability::WriteThrough,
-        },
-        Options {
-            direct: true,
-            durability: Durability::Fua,
-        },
-    ];
+            arena: 8192,
+            ..Options::default()
+        };
+        let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
+        let piece = d.alloc(8192);
+        let was = piece.as_ref().as_ptr();
+        let shared = piece.into_shared();
+        let second = shared.clone();
+        drop(shared);
+        // the arena has one piece, and an owner still holds it
+        assert_ne!(d.alloc(8192).as_ref().as_ptr(), was);
+        // bytes of a piece are aligned whole blocks: a write can borrow them, but as a plain request
+        let view = d.view(&second).unwrap();
+        block_on(d.write_at(0, view)).0.unwrap();
+        assert_eq!(d.fixed_requests(), 0);
+        drop(second);
+        assert_eq!(d.alloc(8192).as_ref().as_ptr(), was);
+    }
 
     #[test]
     fn a_buffer_is_aligned_zeroed_and_keeps_what_is_written_to_it() {
@@ -609,6 +851,7 @@ mod tests {
             let opts = Options {
                 direct: false,
                 durability,
+                arena: 0,
             };
             assert!(UringDevice::create_with(&tmp.0, 4096, 8, opts).is_err());
             assert!(!tmp.0.exists(), "nothing was made");
@@ -616,6 +859,7 @@ mod tests {
         let opts = Options {
             direct: true,
             durability: Durability::Sync,
+            arena: 0,
         };
         assert!(
             UringDevice::create_with(&tmp.0, 1000, 8, opts).is_err(),
@@ -625,7 +869,7 @@ mod tests {
 
     #[test]
     fn a_write_is_read_back_and_survives_reopen() {
-        for (n, opts) in MODES.into_iter().enumerate() {
+        for (n, opts) in modes().into_iter().enumerate() {
             let tmp = Temp::new(&format!("rw{n}"));
             {
                 let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
@@ -646,7 +890,7 @@ mod tests {
 
     #[test]
     fn many_requests_in_flight_complete_with_their_own_data() {
-        for (m, opts) in MODES.into_iter().enumerate() {
+        for (m, opts) in modes().into_iter().enumerate() {
             let tmp = Temp::new(&format!("many{m}"));
             let d = UringDevice::create_with(&tmp.0, 4096, 1024, opts).unwrap();
             let mut ex = Executor::new(1);
@@ -681,7 +925,7 @@ mod tests {
 
     #[test]
     fn the_store_runs_on_it() {
-        for (m, opts) in MODES.into_iter().enumerate() {
+        for (m, opts) in modes().into_iter().enumerate() {
             the_store_runs(&format!("store{m}"), opts);
         }
     }
@@ -699,7 +943,7 @@ mod tests {
         let mut model = BTreeMap::new();
         {
             let dev = Rc::new(UringDevice::create_with(&tmp.0, 4096, 1 << 14, opts).unwrap());
-            let s = block_on(Store::create(dev, cfg)).unwrap();
+            let s = block_on(Store::create(dev.clone(), cfg)).unwrap();
             let mut rng = Rng::new(1);
             for _ in 0..3000 {
                 let mut b = s.batch(&[]);
@@ -715,6 +959,8 @@ mod tests {
                 block_on(s.commit(b)).unwrap();
             }
             assert!(s.checkpointed_lsn() > 0, "the log wrapped and checkpoints ran");
+            // with an arena the engine's own buffers are pieces of it: its requests go as fixed ones
+            assert_eq!(dev.fixed_requests() > 0, opts.arena > 0, "{opts:?}");
         }
         // a new process would do this: open the file and recover
         let dev = Rc::new(UringDevice::open_with(&tmp.0, 4096, 1 << 14, opts).unwrap());

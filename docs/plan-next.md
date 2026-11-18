@@ -208,7 +208,7 @@ gets FUA on every write (`crates/nvme/src/lib.rs:118-120`).
 | Open | `O_DIRECT`. The device reports blocks of 4 KiB; on a drive with 512-byte sectors one block is eight sectors |
 | Torn blocks | On such a drive a 4 KiB block can tear. Page and log checksums catch it, as in ceph-rust |
 | Durability | Write-through drive: `sync` does nothing. Volatile cache: every write carries FUA, and `sync` still does nothing |
-| Registered buffers | A pool registered with the ring; `ReadFixed` and `WriteFixed`. **Not built in 20a**: to decide after the run on a real drive |
+| Registered buffers | A pool registered with the ring; `ReadFixed` and `WriteFixed`. **Done in 20b** (`design.md` 28), in the shape of ceph-rust's kernel backend: one arena as fixed buffer 0, plain requests for buffers outside it |
 | State | 20a done: `AlignedBuf`, `Options::direct`, `Durability::{Sync, WriteThrough, Fua}` (`design.md` 25) |
 
 Tests: the `bt-uring` and store tests with `O_DIRECT`; a run on a real

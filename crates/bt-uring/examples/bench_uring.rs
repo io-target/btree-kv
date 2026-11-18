@@ -95,19 +95,31 @@ fn main() {
         eprintln!("usage: bench_uring <path> [buffered|sync|write-through|fua]   (the path is overwritten)");
         std::process::exit(2);
     };
+    // megabytes to register with the ring for the buffers of the engine: `BT_ARENA_MB=0` registers nothing
+    let arena = std::env::var("BT_ARENA_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        << 20;
     let opts = match args.next().as_deref().unwrap_or("sync") {
-        "buffered" => Options::default(),
+        "buffered" => Options {
+            arena,
+            ..Options::default()
+        },
         "sync" => Options {
             direct: true,
             durability: Durability::Sync,
+            arena,
         },
         "write-through" => Options {
             direct: true,
             durability: Durability::WriteThrough,
+            arena,
         },
         "fua" => Options {
             direct: true,
             durability: Durability::Fua,
+            arena,
         },
         other => panic!("unknown mode {other}"),
     };
@@ -117,6 +129,7 @@ fn main() {
             drop(UringDevice::create_with(&path, common::BLOCK, common::BLOCKS, opts).unwrap());
         }
         let dev = Rc::new(UringDevice::open_with(&path, common::BLOCK, common::BLOCKS, opts).unwrap());
+        eprintln!("  arena registered: {}", dev.arena_registered());
         (dev.clone(), Waiting(dev))
     });
 }

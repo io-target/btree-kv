@@ -1405,9 +1405,7 @@ the simple way to be correct on the others: every write pays for a
 flush. Batching flushes instead (the "write cache" mode of the plan) is
 a change in the engine, not here.
 
-Not built: buffers registered with the ring (`ReadFixed`, `WriteFixed`).
-To decide after a run on a real drive shows what the kernel spends on
-pinning buffers.
+Buffers registered with the ring: section 28.
 
 Tests: every test of the crate runs in four modes (buffered; direct with
 `Sync`, `WriteThrough`, `Fua`), the store included; the buffer is
@@ -1478,3 +1476,49 @@ real drive.
 500 seconds here: it starts its walk again after every page it loads, so
 its cost grows with the square of the tree. It is a tool for tests, and
 the benchmark no longer calls it, but it should load pages as it goes.
+
+## 28. A registered arena in `bt-uring` (20b)
+
+With direct I/O the kernel must hold the pages of a buffer while a
+request uses it. For a plain buffer it looks them up and pins them at
+every request. A buffer **registered** with the ring is pinned once.
+
+```
+ Options::arena = N bytes
+
+ at open:     one region of N bytes, registered with the ring as fixed buffer 0
+ alloc(len):  a piece of the region, zeroed          no room?  memory of its own, as before
+ read/write:  the buffer is a piece of this device's region?
+                 yes -> ReadFixed / WriteFixed (buffer 0): no pinning
+                 no  -> Read / Write: pinned for this request
+ drop:        the piece goes back to the region
+```
+
+This is the shape of ceph-rust's kernel backend: one arena as fixed
+buffer 0 of each ring, and a plain read or write for every buffer that
+is not in it (`crates/nvme/src/kdev.rs`).
+
+| Point | Rule |
+|---|---|
+| Who gets pieces | Whatever calls `Device::alloc`: tree pages, log units, root slots. The engine did not change |
+| The pieces | Whole 4 KiB units. A piece that comes back is kept for the next request of the same length; pieces are never joined. The engine asks for few lengths, and a request with no piece gets memory of its own |
+| Zeroed | `alloc` promises zeroes, so a piece that is used again is cleared |
+| A buffer of another device | Its piece is not in this ring's fixed buffer: it goes as a plain request |
+| A view of shared bytes (section 26) | Plain request |
+| `into_shared` of a piece | No copy; the piece goes back to the arena when the last owner drops the bytes |
+| A buffer that lives longer than its device | Fine: every piece holds the arena |
+| The kernel refuses to register (`RLIMIT_MEMLOCK`) | The device works without an arena; `arena_registered()` says so |
+| Across threads | A ring is used by one thread, and each device has its own arena. The arena's bookkeeping is behind a mutex only so that shared bytes of a piece may be dropped on another thread |
+
+`fixed_requests()` counts the requests that went the fixed way.
+
+Tests: pieces fill the arena exactly, do not overlap, come back and are
+zero again; a full arena falls back; pieces go as fixed requests and
+other buffers do not, both with the right data; a piece of another
+device's arena; a buffer that outlives its device; with `bytes`, the
+piece returns with the last owner. Every other test of the crate now
+runs in eight modes: the four of section 25, each without and with an
+arena. In the store's run the engine's requests are fixed ones whenever
+there is an arena.
+
+What it saves has not been measured yet.
