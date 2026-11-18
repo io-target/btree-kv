@@ -385,6 +385,16 @@ impl<D: Device> Core<D> {
         if slot.pages != t.pages || alloc.pages() != t.pages || !used(0) || !used(1) || !used(slot.root.addr) {
             return Err(Error::Corrupt("the root slot does not fit the device".into()));
         }
+        // The pages of the chains are in use, each once. A list could say otherwise, and then a page of the bitmap
+        // would be given out again while the checkpoint still needs it.
+        let mut seen = AddrSet::default();
+        for &addr in chain.iter().chain(&changes).chain(&dir) {
+            if !used(addr) || !seen.insert(addr) {
+                return Err(Error::Corrupt(
+                    "a page of the bitmap or the directory is not in use, or used twice".into(),
+                ));
+            }
+        }
         (t.root, t.height, t.seq, t.bitmap_head) = (slot.root, slot.height, slot.seq, slot.bitmap);
         (t.saved, t.changes, t.changes_head) = (alloc.clone(), changes, slot.changes);
         (t.alloc, t.chain, t.meta) = (alloc, chain, slot.meta);
@@ -1972,7 +1982,10 @@ impl<D: Device> Core<D> {
                     next = ChildRef { addr, crc };
                     out.push((addr, buf));
                 }
-                debug_assert!(bytes.len() <= count * runs_per_page * 8);
+                assert!(
+                    bytes.len() <= count * runs_per_page * 8,
+                    "a list fits the pages counted for it"
+                );
                 self.changes_head = next;
                 self.changes.extend(pages);
             } else {

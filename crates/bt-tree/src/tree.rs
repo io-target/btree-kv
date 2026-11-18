@@ -175,6 +175,11 @@ impl<D: Device + Clone> Tree<D> {
         }
         let slot = slot.ok_or_else(|| Error::Corrupt("no valid root slot".into()))?;
         let bad = || Error::Corrupt("the bitmap of the checkpoint is damaged".into());
+        // No writer makes more bitmap pages than the device has pages, or lists longer than the bitmap. A slot that
+        // says so could send this around a chain that names itself.
+        if u64::from(slot.bitmap_pages) > slot.pages || slot.change_pages > slot.bitmap_pages {
+            return Err(bad());
+        }
         let (mut bits, mut chain, mut next) = (Vec::new(), Vec::new(), slot.bitmap);
         for _ in 0..slot.bitmap_pages {
             if next.addr < 2 || next.addr >= slot.pages {
@@ -209,6 +214,9 @@ impl<D: Device + Clone> Tree<D> {
         changes.reverse();
         // the delta directory, then every delta page it names
         let bad = || Error::Corrupt("the delta pages of the checkpoint are damaged".into());
+        if u64::from(slot.delta_pages) > slot.pages {
+            return Err(bad());
+        }
         let (mut list, mut dir, mut next) = (Vec::new(), Vec::new(), slot.deltas);
         for _ in 0..slot.delta_pages {
             if next.addr < 2 || next.addr >= slot.pages {
@@ -1364,6 +1372,54 @@ pub(crate) mod tests {
             t.check().unwrap();
         }
         assert!(lists > 20 && wholes > 3, "{lists} lists, {wholes} whole bitmaps");
+    }
+
+    #[test]
+    fn a_slot_whose_chains_do_not_fit_its_bitmap_is_an_error_at_open() {
+        let (mut t, _) = filled(3000, &mut Rng::new(34));
+        t.flush();
+        t.put(&key(1, 8), b"one").unwrap();
+        t.flush();
+        let dev = t.dev();
+        let (chain, lists) = t.0.core.borrow().bitmap_pages();
+        let read = |page: u64| block_on(dev.read_at(page, dev.alloc(PSZ))).1;
+        let at = [0, 1]
+            .into_iter()
+            .max_by_key(|&a| Slot::decode(read(a).as_ref()).map(|s| s.seq))
+            .unwrap();
+        let slot = Slot::decode(read(at).as_ref()).unwrap();
+        let write = |slot: &Slot| {
+            let mut buf = dev.alloc(PSZ);
+            slot.encode(buf.as_mut());
+            block_on(dev.write_at(at, buf)).0.unwrap();
+        };
+        let refused = || matches!(block_on(Tree::open(dev.clone(), CFG)), Err(Error::Corrupt(_)));
+        // more list pages than bitmap pages: no checkpoint writes that
+        let mut bad = slot.clone();
+        bad.change_pages = bad.bitmap_pages + 1;
+        write(&bad);
+        assert!(refused(), "too many list pages");
+        // a list, valid as a page, that frees a page of the bitmap chain: the chain would be given out again
+        let newest = *lists.last().unwrap();
+        let page = read(newest);
+        let (runs, next) = meta::decode_bits(page.as_ref(), slot.changes).unwrap();
+        let mut runs = runs.to_vec();
+        runs.extend(chain[0].to_le_bytes());
+        let mut buf = dev.alloc(PSZ);
+        let crc = meta::encode_bits(buf.as_mut(), newest, next, &runs);
+        block_on(dev.write_at(newest, buf)).0.unwrap();
+        let mut bad = slot.clone();
+        bad.changes.crc = crc;
+        write(&bad);
+        assert!(refused(), "a chain page that the bitmap calls free");
+        // the list chain led onto a page of the bitmap chain: one page, used twice
+        block_on(dev.write_at(newest, page)).0.unwrap();
+        let mut bad = slot.clone();
+        (bad.changes, bad.change_pages) = (bad.bitmap, 1);
+        write(&bad);
+        assert!(refused(), "a page in two chains");
+        write(&slot);
+        open(dev.clone()).check().unwrap();
     }
 
     #[test]

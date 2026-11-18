@@ -394,7 +394,7 @@ The bitmap itself, all payloads put together:
 | Case | What happens |
 |---|---|
 | A checkpoint whose change list no longer pays (8.1) | The whole bitmap is written to free addresses: a copy as of the freeze, without the pages the old checkpoint alone used, plus its own pages. The chain is built last page first, since each page holds the checksum of the next. The old bitmap and all change lists are free once the root slot is durable |
-| Open | Follow the chain from the root slot for `bitmap pages` pages. Each page must have the named address and checksum, an address from 2 to `pages - 1`, and `len` of at most `page_size - 32`. The total must be exactly the bitmap's length. Then the change lists are applied (8.1); after that the bits of page 0, page 1 and the root page must be set |
+| Open | Follow the chain from the root slot for `bitmap pages` pages. Each page must have the named address and checksum, an address from 2 to `pages - 1`, and `len` of at most `page_size - 32`. The total must be exactly the bitmap's length. Then the change lists are applied (8.1). After that the bits of page 0, page 1 and the root page must be set, and every page of the bitmap, the lists and the delta directory must be in use and in one chain only |
 | A page is replaced | Its bit stays set until the next root slot is durable. So a page the durable tree uses is never overwritten |
 | A page is freed | Nothing is written to it. A free page may still hold an old image with a good checksum; only a name from the root slot makes a page live |
 
@@ -429,7 +429,7 @@ list of 8-byte **runs**:
 |---|---|
 | Checkpoint | If all lists together, with the new one, take no more pages than the whole bitmap: write the new list. Else write the whole bitmap (section 8) and start again with no list |
 | Checkpoint with nothing changed | Nothing is written but the slot |
-| Open | After the whole bitmap, follow this chain for `change list pages` pages and turn the bits of every run over. A run that reaches past the last page is `Corrupt` |
+| Open | After the whole bitmap, follow this chain for `change list pages` pages and turn the bits of every run over. `Corrupt`: more list pages than bitmap pages (no checkpoint writes that), or a run that reaches past the last page |
 | Cost | A checkpoint never writes more pages than the bitmap has. Open reads at most twice the bitmap |
 
 ## 9. Delta directory page

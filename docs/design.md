@@ -2437,7 +2437,8 @@ run past the last page changes nothing; forty checkpoints of a tree
 whose bitmap has three pages write lists and, in between, whole bitmaps,
 and after each one a restart finds the bitmap of the tree in memory
 (`check` counts every page in use); a damaged list page is `Corrupt` at
-open. The crash tests cover it as they cover every write of a
+open, and so is a slot with more list pages than bitmap pages, a list
+that frees a page of the bitmap, and a page in two chains. The crash tests cover it as they cover every write of a
 checkpoint.
 
 ### 36.2 Root slot, version 3
@@ -2490,7 +2491,7 @@ that readers must then carry for ever: spare bytes are zero and mean
 nothing.
 
 ```
- create:  ... log, tree, two checkpoints ...   then block 1, block 0, sync
+ create:  ... log, tree, two checkpoints ...   then block 1, sync, block 0, sync
  open:    block 0 whole (magic, checksum)?   yes -> use it      no, or not readable -> block 1
           then: version, feature bits, checksum type, the caller's Config, places inside the device
 ```
