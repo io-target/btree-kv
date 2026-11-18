@@ -383,22 +383,41 @@ pub fn remove(p: &mut [u8], i: usize) {
 
 /// Where to split `p` to make room for the key `k`: the entries from the returned index on move away.
 ///
-/// By bytes in the middle, as a rule. A key outside the prefix of the page lies below all its keys or above all of
-/// them, and gets a page of its own: the split is at an end, and one side is empty for it.
+/// By bytes in the middle, as a rule. These cases split elsewhere, and one side has much room for the key:
+///
+/// * A key outside the prefix of the page lies below all its keys or above all of them: the split is at that end.
+/// * A key above every key of a leaf: at the end. Keys that come in rising order always meet this case, and with a
+///   split in the middle each of their leaves would stay half full for ever.
+/// * A key that goes on a run of keys which other keys follow in the same leaf: at its place, if that is in the
+///   second half. This is the same rising order, where the run is not the last thing in the leaf. The key goes on a
+///   run when it shares at least two bytes more with the key before it than with the key after it. Keys in random
+///   order seldom do.
 pub fn split_point(p: &[u8], k: &[u8]) -> usize {
     let n = nslots(p);
     if !k.starts_with(prefix(p)) {
         return if k < prefix(p) { 0 } else { n };
     }
     let half = (used(p) - plen(p)) / 2;
-    let mut sum = 0;
+    let (mut sum, mut mid) = (0, n - 1);
     for i in 0..n - 1 {
         sum += entry_len(p, slot(p, i)) + 2;
         if sum >= half {
-            return i + 1;
+            mid = i + 1;
+            break;
         }
     }
-    n - 1
+    if kind(p) == LEAF {
+        let at = search(p, k).unwrap_or_else(|i| i);
+        if at == n {
+            return n;
+        }
+        let shared = |a: &[u8], b: &[u8]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let k = &k[plen(p)..];
+        if at >= mid && at > 0 && shared(suffix(p, at - 1), k) >= shared(k, suffix(p, at)) + 2 {
+            return at;
+        }
+    }
+    mid
 }
 
 /// Move the entries of `left` from index `at` on into the empty page `right`. Then each page gets the longest prefix
@@ -888,5 +907,41 @@ mod tests {
         p[6] = 3;
         stamp(&mut p);
         assert!(validate(&p, 5).is_err(), "a later version");
+    }
+
+    #[test]
+    fn a_key_that_goes_on_a_run_splits_the_leaf_at_its_place() {
+        // a run of keys "a...", then other keys "e..." in the same leaf
+        let mut p = vec![0u8; 4096];
+        init(&mut p, LEAF, 0);
+        let key = |kind: u8, n: usize| [&[kind][..], &(n as u64).to_be_bytes()].concat();
+        let mut n = 0;
+        while n < 24 && insert_leaf(&mut p, n, &key(b'a', n), &[7; 100]) {
+            n += 1;
+        }
+        let mut m = 0;
+        while insert_leaf(&mut p, n + m, &key(b'e', 2 * m), &[7; 100]) {
+            m += 1;
+        }
+        assert!(n == 24 && m > 4 && m < n);
+        // the next key of the run: it opens the right page, and the run stays in the left one
+        assert_eq!(split_point(&p, &key(b'a', n)), n);
+        // a key among the other keys shares as much with both its neighbours: by bytes in the middle
+        let mid = split_point(&p, &key(b'e', 3));
+        assert!(mid > (n + m) / 3 && mid < 2 * (n + m) / 3, "{mid} of {}", n + m);
+        // a key above every key: the leaf stays as it is
+        assert_eq!(split_point(&p, &key(b'e', 2 * m)), n + m);
+        // a run in the first half is not reason enough: the right page would be more than half full
+        let mut p = vec![0u8; 4096];
+        init(&mut p, LEAF, 0);
+        for i in 0..4 {
+            assert!(insert_leaf(&mut p, i, &key(b'a', i), &[7; 100]));
+        }
+        let mut m = 0;
+        while insert_leaf(&mut p, 4 + m, &key(b'e', m), &[7; 100]) {
+            m += 1;
+        }
+        let at = split_point(&p, &key(b'a', 4));
+        assert!(at > (4 + m) / 3 && at < 2 * (4 + m) / 3);
     }
 }

@@ -1031,12 +1031,21 @@ impl<D: Device> Core<D> {
         }
         let at = page::split_point(self.buf(leaf), key);
         let right = self.split_page(leaf, at);
-        // the lowest key of the right page: the key itself, if it got that page for itself
-        let sep = match page::nslots(self.buf(right)) {
-            0 => key.to_vec(),
-            _ => page::key(self.buf(right), 0).into_owned(),
+        // The key lies between the two pages if the split was at its place. Then it may go to either, and it goes to
+        // the one with more room: the right one becomes its page, and the separator is the key itself.
+        let (l, r) = (self.buf(leaf), self.buf(right));
+        let first = (page::nslots(r) > 0).then(|| page::key(r, 0).into_owned());
+        let above_left = page::nslots(l) == 0 || page::key(l, page::nslots(l) - 1).as_ref() < key;
+        let to_right = match &first {
+            None => true,
+            Some(first) if key >= first.as_slice() => true,
+            Some(_) => above_left && page::free_space(r) > page::free_space(l),
         };
-        let into = if key < sep.as_slice() { leaf } else { right };
+        let sep = match first {
+            Some(first) if !to_right || key >= first.as_slice() => first,
+            _ => key.to_vec(),
+        };
+        let into = if to_right { right } else { leaf };
         let p = self.buf_mut(into);
         let at = page::search(p, key).expect_err("the key was removed");
         assert!(page::insert_leaf(p, at, key, val), "an entry fits after one split");

@@ -1859,3 +1859,37 @@ What this says:
   of ceph-rust in this mode is therefore not comparable line by line.
 - The create run of ceph-rust differed between the two rounds of one
   process (399 K and 532 K), so its numbers move by that much.
+
+## 32. Closing two gaps to ceph-rust
+
+Section 31.4 left two gaps with the tree in memory: we wrote almost
+twice the bytes for uniform overwrites, and our tree was twice as large
+after the create run. Three changes, one commit each.
+
+### 32.1 Keys in rising order leave full leaves
+
+A leaf was always split by bytes in the middle. Keys that come in rising
+order (a log, ids given one after the other) only ever fill the right
+half, so every leaf of such a run stayed half full: twice the pages to
+cache, to write and to fold.
+
+`page::split_point` now knows two more cases:
+
+| The new key | Split | Why |
+|---|---|---|
+| Above every key of the leaf | At the end: the key gets the new page | The leaf stays full, the next keys fill the new page |
+| Goes on a run that other keys follow in the same leaf, in the second half | At its place: the keys after it move, the key opens the new page | The same, when the run is not the last thing in the leaf |
+| Anything else | By bytes in the middle | As before |
+
+"Goes on a run" means the key shares at least two bytes more with the
+key before it than with the key after it. This is ceph-rust's rule
+(`run_end_split`). Keys in random order seldom meet it, so they still
+split in the middle.
+
+After a split at the key's place the key lies between the two pages and
+may go to either. `Core::put` sends it to the page with more room; if
+that is the right page, the separator is the key itself.
+
+Tests: one run, and three runs side by side, give leaves that are over
+80% full; random order still gives the density of a split in the middle;
+the page test checks each case of the table.

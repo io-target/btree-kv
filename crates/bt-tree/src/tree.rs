@@ -1967,7 +1967,8 @@ pub(crate) mod tests {
             assert!(t.del(&key(n, 8)));
         }
         let after = t.0.pages_in_memory();
-        assert!(after * 3 < before, "{before} pages before, {after} after");
+        // the keys came in rising order, so the leaves were full before: a fifth of the keys cannot need half of them
+        assert!(after * 2 < before, "{before} pages before, {after} after");
         assert_eq!(t.check(), Ok(1600));
         for n in (0..8000).step_by(5) {
             assert_eq!(t.get(&key(n, 8)), Some(vec![0; 300]));
@@ -2214,6 +2215,38 @@ pub(crate) mod tests {
         assert!(most_pages <= 64 && most_pages > 8, "{most_pages} delta pages");
         assert!(most_bytes <= 64 << 10, "{most_bytes} bytes of chains");
         assert!(low > 1500, "free pages fell to {low}");
+    }
+
+    #[test]
+    fn keys_in_rising_order_leave_full_leaves() {
+        // 8000 entries of 314 bytes are 615 full pages of 4 KiB
+        let mut t = tree();
+        for n in 0..8000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        assert!(t.0.pages_in_memory() < 680, "{} pages", t.0.pages_in_memory());
+        // three runs that rise side by side, as the records of three kinds for each new object: the leaf at the
+        // end of a run holds the start of the next run too
+        let mut t = tree();
+        for n in 0..2700u64 {
+            for kind in *b"aeo" {
+                t.put(&[&[kind][..], &key(n, 8)].concat(), &[0; 300]).unwrap();
+            }
+        }
+        // 8100 entries of 315 bytes are 623 full pages; a split in the middle gives twice as many
+        assert!(t.0.pages_in_memory() < 760, "{} pages", t.0.pages_in_memory());
+        assert_eq!(t.check(), Ok(8100));
+        // random order still gives leaves that are two thirds full or more
+        let (mut t, mut rng) = (tree(), Rng::new(140));
+        let mut ids: Vec<u64> = (0..8000).collect();
+        for i in (1..ids.len()).rev() {
+            ids.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        for n in ids {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        assert!(t.0.pages_in_memory() < 1000, "{} pages", t.0.pages_in_memory());
+        assert_eq!(t.check(), Ok(8000));
     }
 
     #[test]
