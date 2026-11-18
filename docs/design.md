@@ -1780,8 +1780,8 @@ What the numbers say, and what they do not:
   10 KiB of tree per uniform update with the default cap, and check every
   page that is read. ceph-rust's CRC code also uses wider instructions
   (AVX-512).
-- **Our kernel time is higher.** Half of it is what the arena removes
-  (31.1); the rest is the number of writes.
+- **Our kernel time is higher.** The arena removes about a fifth of it
+  (31.1); the rest follows the number and size of the writes.
 
 What to look at next, from these profiles: `page::search` and
 `page::suffix` (the key compare with a prefix), `Wal::check_room`,
