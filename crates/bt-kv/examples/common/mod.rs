@@ -235,7 +235,17 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
         if cache_pages == 0 {
             // size the cache from the tree as it is: a quarter of its pages
             let store = runner.block_on(Store::open(dev.clone(), cfg, |_, _| {})).unwrap();
-            cfg.cache_pages = ((empty - store.free_pages()) / 4).max(64) as usize;
+            // `BT_CACHE_PAGES` sets the size instead, to compare two builds whose trees differ in size
+            let quarter = ((empty - store.free_pages()) / 4).max(64) as usize;
+            cfg.cache_pages = std::env::var("BT_CACHE_PAGES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(quarter);
+            eprintln!(
+                "  cache: {} pages, the tree has {}",
+                cfg.cache_pages,
+                empty - store.free_pages()
+            );
             lap("open");
         }
         let store = runner.block_on(Store::open(dev, cfg, |_, _| {})).unwrap();

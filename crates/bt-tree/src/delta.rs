@@ -66,8 +66,10 @@ fn next_change<'a>(b: &mut &'a [u8]) -> Option<Change<'a>> {
 }
 
 /// Apply a list of changes to the leaf `p`. First every changed key is removed, then the puts are inserted: so the
-/// page never holds more than it does at the end, and changes that fit at the end fit on the way. An error means the
-/// changes are damaged or do not fit: the page is then in an unknown state and must not be used.
+/// page never holds more than it does at the end, and changes that fit at the end fit on the way. A put of a value as
+/// long as the one that is there is written in place in the first pass, and needs no room at all: in a full leaf
+/// the other way moves every entry of the page. An error means the changes are damaged or do not fit: the page is
+/// then in an unknown state and must not be used.
 pub(crate) fn apply(p: &mut [u8], changes: &[u8]) -> Result<(), &'static str> {
     for insert in [false, true] {
         let mut rest = changes;
@@ -77,12 +79,15 @@ pub(crate) fn apply(p: &mut [u8], changes: &[u8]) -> Result<(), &'static str> {
                 return Err("a key is too long");
             }
             match (insert, page::search(p, key), val) {
+                (false, Ok(i), Some(val)) if page::set_value(p, i, val) => {}
                 (false, Ok(i), _) => page::remove(p, i),
                 (true, Err(i), Some(val)) => {
                     if !page::insert_leaf(p, i, key, val) {
                         return Err("the changes do not fit the page");
                     }
                 }
+                // written in place by the first pass
+                (true, Ok(i), Some(val)) if page::value(p, i) == val => {}
                 // a key that is put twice in one list: the entry is damaged
                 (true, Ok(_), Some(_)) => return Err("a key is changed twice"),
                 _ => {}
@@ -272,6 +277,39 @@ mod tests {
         push_put(&mut changes, &[2], &[2; 100]);
         assert_eq!(apply(&mut p, &changes), Ok(()));
         assert_eq!(content(&p)[&vec![1u8]].len(), 1700);
+    }
+
+    #[test]
+    fn a_value_of_the_same_length_is_applied_in_place() {
+        // a full page: 4 entries of 905 bytes and their slots leave no room for a fifth
+        let mut model = BTreeMap::new();
+        for k in 0..4u8 {
+            model.insert(vec![k], vec![k; 900]);
+        }
+        let mut p = leaf(&model);
+        // a hole that is not at the free end: an insert would have to move the entries to use it
+        let mut changes = Vec::new();
+        push_del(&mut changes, &[3]);
+        apply(&mut p, &changes).unwrap();
+        model.remove(&vec![3]);
+        let free = page::free_space(&p);
+        let image = p.clone();
+        let mut changes = Vec::new();
+        push_put(&mut changes, &[0], &[7; 900]);
+        push_put(&mut changes, &[2], &[8; 900]);
+        apply(&mut p, &changes).unwrap();
+        model.insert(vec![0], vec![7; 900]);
+        model.insert(vec![2], vec![8; 900]);
+        assert_eq!(content(&p), model);
+        assert_eq!(page::free_space(&p), free);
+        // nothing moved: only the bytes of the two values differ
+        let differ = p.iter().zip(&image).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 1800);
+        // the same key twice with different values is still found as damage
+        let mut changes = Vec::new();
+        push_put(&mut changes, &[1], &[5; 900]);
+        push_put(&mut changes, &[1], &[6; 900]);
+        assert_eq!(apply(&mut p, &changes), Err("a key is changed twice"));
     }
 
     #[test]

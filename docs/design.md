@@ -1964,7 +1964,37 @@ tree together.
   ahead of ceph-rust in one run (uniform, OSD shape). ceph-rust still
   leads the others, by 1.2 to 2 times.
 - **The OSD shape with a small cache got slower** (28 K to 20 K, 52 K to
-  41 K), while it writes fewer bytes. The reason is not found yet. One
-  thing that changed with it: "a quarter of the tree" is a quarter of a
-  smaller tree now, so the cache has fewer pages, and a checkpoint starts
-  when an eighth of them is dirty.
+  41 K), while it writes fewer bytes. Section 32.5 finds the reason and
+  removes it.
+
+### 32.5 Replaying a delta onto a full leaf
+
+The small-cache runs of the OSD shape were slower after 32.1 to 32.3.
+Two things had changed, so they were taken apart:
+
+- "A quarter of the tree" is a quarter of a smaller tree now (15 162
+  pages, before 18 306), so the cache had fewer pages. `BT_CACHE_PAGES`
+  gives both builds the same cache. The new build was still slower: 21 K
+  against 26 K transactions a second with 3 790 pages.
+- A profile of both builds showed `page::rebuild` at 11% of the CPU in
+  the new one and 1% in the old one.
+
+The cause is the one of 32.2, in another place. When a leaf is loaded,
+the entries of its chain are replayed onto it (`delta::apply`): every
+changed key is removed, then the puts are inserted. In a full leaf the
+first insert must move every entry to join the holes. With a small cache
+nearly every transaction loads leaves, so this ran all the time.
+
+`delta::apply` now writes a put in place in its first pass when the
+value there has the same length. The check for a key that is put twice
+in one list still holds for different values.
+
+The OSD shape with a cache of 3 790 pages, transactions a second:
+
+| Run | Before section 32 | After 32.3 | Now |
+|---|---|---|---|
+| Overwrite, uniform | 26 K | 21 K | 29 K |
+| Overwrite, skewed | 48 K | 42 K | 49 K |
+
+Test: two values are replayed onto a full leaf with a hole; only the
+bytes of the two values change.
