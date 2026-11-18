@@ -51,6 +51,14 @@ fn osd() -> bool {
     std::env::var("BT_WORKLOAD").is_ok_and(|v| v == "osd")
 }
 
+/// Objects to create: `BT_OBJECTS`, or [`OBJECTS`]. With many more the device of [`BLOCKS`] blocks is too small.
+fn objects() -> u64 {
+    std::env::var("BT_OBJECTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(OBJECTS)
+}
+
 /// Commits in each measured run: `BT_UPDATES`, or [`UPDATES`].
 fn updates() -> u64 {
     std::env::var("BT_UPDATES")
@@ -187,9 +195,10 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
     println!("| Run | Cache | {rate} | Payload B | Log B | Tree B | Tree / payload | Page reads |");
     println!("|---|---|---|---|---|---|---|---|");
     // a rank with most of the weight on a small part of the objects
-    let skew =
-        |rng: &mut Rng| ((rng.below(1 << 20) as f64 / (1u64 << 20) as f64).powi(8) * OBJECTS as f64) as u64 % OBJECTS;
-    let uniform = |rng: &mut Rng| rng.below(OBJECTS);
+    let skew = |rng: &mut Rng| {
+        ((rng.below(1 << 20) as f64 / (1u64 << 20) as f64).powi(8) * objects() as f64) as u64 % objects()
+    };
+    let uniform = |rng: &mut Rng| rng.below(objects());
     for (label, cache_pages) in [("larger than the tree", 1 << 16), ("a quarter of the tree", 0)] {
         let (dev, runner) = make();
         let phase = Cell::new(Instant::now());
@@ -225,13 +234,17 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
             let store = runner.block_on(Store::create(dev.clone(), cfg)).unwrap();
             let empty = store.free_pages();
             if cache_pages != 0 {
-                report("Create", run(&store, &runner, OBJECTS, true, &create), OBJECTS);
+                report("Create", run(&store, &runner, objects(), true, &create), objects());
             } else {
-                run(&store, &runner, OBJECTS, true, &create);
+                run(&store, &runner, objects(), true, &create);
             }
             empty
         };
         lap("create");
+        // `BT_CREATE_ONLY`: stop here, to profile the create run alone
+        if std::env::var("BT_CREATE_ONLY").is_ok() {
+            return;
+        }
         if cache_pages == 0 {
             // size the cache from the tree as it is: a quarter of its pages
             let store = runner.block_on(Store::open(dev.clone(), cfg, |_, _| {})).unwrap();

@@ -100,10 +100,20 @@ struct Group {
     bytes: usize,
 }
 
+impl State {
+    /// Add a unit at the end of the ring.
+    fn push(&mut self, unit: Unit) {
+        self.used += unit.blocks;
+        self.units.push_back(unit);
+    }
+}
+
 #[derive(Debug)]
 struct State {
     /// Units in the ring, oldest first.
     units: VecDeque<Unit>,
+    /// Blocks of all units in the ring: kept as a sum, because every append asks for it.
+    used: u64,
     /// Where the next unit goes, and how it chains.
     head: Position,
     /// Records not yet written, oldest group first. Only the last group still takes records.
@@ -164,6 +174,7 @@ impl<D: Device> Wal<D> {
             max_unit: unit_blocks as usize * bs - HDR,
             st: RefCell::new(State {
                 units: VecDeque::new(),
+                used: 0,
                 head: Position::START,
                 groups: VecDeque::new(),
                 next_lsn: 1,
@@ -200,7 +211,7 @@ impl<D: Device> Wal<D> {
                 rest = &rest[4 + len..];
             }
             at = wal.after(&unit, u32_at(b, 0));
-            wal.st.borrow_mut().units.push_back(unit);
+            wal.st.borrow_mut().push(unit);
         }
         {
             let mut st = wal.st.borrow_mut();
@@ -284,7 +295,9 @@ impl<D: Device> Wal<D> {
 
     /// Blocks of the ring that are free.
     pub fn free_blocks(&self) -> u64 {
-        self.blocks - self.st.borrow().units.iter().map(|u| u.blocks).sum::<u64>()
+        let st = self.st.borrow();
+        debug_assert_eq!(st.used, st.units.iter().map(|u| u.blocks).sum::<u64>());
+        self.blocks - st.used
     }
 
     /// Blocks the waiting records need in the worst case (a pad before each unit), if a record of `len` bytes joins.
@@ -311,8 +324,7 @@ impl<D: Device> Wal<D> {
                 max: self.max_record(),
             });
         }
-        let used: u64 = st.units.iter().map(|u| u.blocks).sum();
-        if used + self.needed(&st, 4 + len) > self.blocks {
+        if st.used + self.needed(&st, 4 + len) > self.blocks {
             Err(Error::Full)
         } else {
             Ok(())
@@ -414,7 +426,7 @@ impl<D: Device> Wal<D> {
             let mut buf = self.dev.alloc(self.bs);
             let crc = self.encode(buf.as_mut(), &unit, PAD, &[]);
             st.head = self.after(&unit, crc);
-            st.units.push_back(unit);
+            st.push(unit);
             pad = Some(buf);
         }
         let unit = Unit {
@@ -428,7 +440,7 @@ impl<D: Device> Wal<D> {
         st.head = self.after(&unit, crc);
         st.written += blocks + u64::from(pad.is_some());
         // in the ring from now on, so that a position taken during the write does not skip it
-        st.units.push_back(unit);
+        st.push(unit);
         (pad, unit, buf)
     }
 
@@ -484,7 +496,8 @@ impl<D: Device> Wal<D> {
     pub fn release(&self, pos: Position) {
         let mut st = self.st.borrow_mut();
         while st.units.front().is_some_and(|u| u.at != pos) {
-            st.units.pop_front();
+            let unit = st.units.pop_front().expect("it was looked at");
+            st.used -= unit.blocks;
         }
     }
 }
