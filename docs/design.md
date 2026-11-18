@@ -1786,3 +1786,76 @@ What the numbers say, and what they do not:
 What to look at next, from these profiles: `page::search` and
 `page::suffix` (the key compare with a prefix), `Wal::check_room`,
 allocations in the commit path, and the freeze.
+
+### 31.4 The same operations on both engines
+
+The table in 31.3 compares two different operations. For a fair
+comparison both engines must do the same calls. The part of ceph-rust
+that matches `bt-kv` is one **shard**: a tree, a log and checkpoints
+behind `Shard::submit` (puts and deletes), `Shard::get` and
+`Shard::poll`, with no object layer above. `bench/ceph-rust/kv.rs` adds
+a mode to ceph-rust's tool that drives one shard with the workload of
+our benchmark:
+
+```text
+croit-flashstore-tool bench --kv [--kv-osd] --dev kernel:/dev/loop0 --wal-mib 64
+BT_TASKS=64 [BT_WORKLOAD=osd] bench_uring /dev/loop0 sync
+```
+
+The same on both sides: the keys and values, 200 000 objects, 200 000
+transactions in each run, 64 in flight, a 64 MiB log, 8 KiB pages, a
+cache of 65 536 pages or of a quarter of the tree, a checkpoint at the
+end of each run inside the measured time, one core, the same loop device
+on the drive set to write-through.
+
+**Three puts of 200-byte values** (our usual benchmark):
+
+| Run | Cache | `bt-kv` txn/s | ceph-rust txn/s | `bt-kv` B written / txn | ceph-rust B written / txn |
+|---|---|---|---|---|---|
+| Create | larger than the tree | 206 K | 399 K to 532 K | 2 040 | 1 504 |
+| Overwrite, uniform | larger than the tree | 47 K | 74 K | 9 646 | 5 178 |
+| Overwrite, skewed | larger than the tree | 121 K | 188 K | 2 750 | 2 511 |
+| Overwrite, uniform | a quarter of the tree | 23 K | 16 K | 10 824 | 8 798 |
+| Overwrite, skewed | a quarter of the tree | 50 K | 43 K | 5 985 | 3 548 |
+| The whole benchmark | | 20.4 s | 22.5 s | | |
+
+**A transaction shaped like a metadata-only write of an OSD**
+(`BT_WORKLOAD=osd`, `--kv-osd`): 6 gets, then 3 puts and 1 delete. The
+shape was traced with `bpftrace` from ceph-rust's store benchmark with
+its data write turned off: keys of 88, 11, 17, 10 and 34 bytes, values of
+251, 33 and 181 bytes, a log of changes for each of 32 groups.
+
+| Run | Cache | `bt-kv` txn/s | ceph-rust txn/s | `bt-kv` B written / txn | ceph-rust B written / txn |
+|---|---|---|---|---|---|
+| Create | larger than the tree | 138 K | 193 K to 222 K | 1 510 | 1 496 |
+| Overwrite, uniform | larger than the tree | 66 K | 72 K | 4 760 | 2 919 |
+| Overwrite, skewed | larger than the tree | 113 K | 139 K | 1 369 | 1 872 |
+| Overwrite, uniform | a quarter of the tree | 28 K | 9 K | 5 562 | 6 385 |
+| Overwrite, skewed | a quarter of the tree | 52 K | 20 K | 2 798 | 3 298 |
+| The whole benchmark | | 18.5 s | 37.6 s | | |
+
+Bytes written are log and tree together. Page reads per transaction are
+the same on both sides (2.3 and 0.7 to 0.8 with the small cache).
+
+What this says:
+
+- **With the tree in memory, ceph-rust is faster**: 1.5 to 2.5 times
+  with plain puts, 1.1 to 1.6 times with the OSD shape. The create run
+  shows it best: it does a transaction of three puts in about 2 µs of one
+  core, where we need 5.
+- **With a small cache, we are faster**: 1.2 to 1.5 times with plain
+  puts, about 3 times with the OSD shape. A get or a put that misses a
+  page is refused by the shard and tried again after a poll; the
+  benchmark spins in between, where an OSD would park the operation. Our
+  tasks wait for the page in an `await`. So part of this difference is
+  how the benchmark drives the shard, not the tree.
+- **ceph-rust writes fewer bytes for uniform overwrites of plain puts**
+  (5.2 KiB against 9.6 KiB a transaction). Why is not looked at yet; the
+  delta cap and the distance between checkpoints are the first things to
+  compare.
+- **The two wait in different ways.** ceph-rust's benchmark polls the
+  device in a loop and never sleeps. Ours sleeps in `io_uring_enter` when
+  nothing is ready, which is 36% of our CPU as kernel time. The profile
+  of ceph-rust in this mode is therefore not comparable line by line.
+- The create run of ceph-rust differed between the two rounds of one
+  process (399 K and 532 K), so its numbers move by that much.

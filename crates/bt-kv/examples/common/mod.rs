@@ -44,13 +44,89 @@ fn tasks() -> u64 {
         .unwrap_or(8)
 }
 
-/// Run `updates` commits of three puts each from [`tasks`] tasks, with the background task. `pick` chooses the object.
+/// `BT_WORKLOAD=osd`: each commit is shaped like a metadata-only transaction of the reference store, as its tree sees
+/// it (traced with `bpftrace`: the number of gets, puts and deletes, and the lengths of their keys and values). The
+/// default is three puts of [`VALUE`] bytes.
+fn osd() -> bool {
+    std::env::var("BT_WORKLOAD").is_ok_and(|v| v == "osd")
+}
+
+/// Commits in each measured run: `BT_UPDATES`, or [`UPDATES`].
+fn updates() -> u64 {
+    std::env::var("BT_UPDATES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(UPDATES)
+}
+
+/// The objects of the `osd` workload are spread over this many groups, each with its own log of changes.
+const GROUPS: u64 = 32;
+/// A group keeps this many entries of its log; an update adds one and removes the oldest.
+const LOG_KEPT: u64 = 300;
+
+/// A key of `N` bytes: the kind, then `id`, then filler. `N` is at least 9.
+fn long_key<const N: usize>(kind: u8, id: u64) -> [u8; N] {
+    let mut k = [kind; N];
+    k[1..9].copy_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// The key of an object's name, 88 bytes: names sort by a hash, so objects made one after the other are far apart.
+fn name_key(id: u64) -> [u8; 88] {
+    let h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    long_key(b'n', h ^ (h >> 29))
+}
+
+/// The key of entry `seq` in the log of `group`, 34 bytes.
+fn log_key(group: u64, seq: u64) -> [u8; 34] {
+    let mut k = [b'0'; 34];
+    k[0] = b'l';
+    k[1] = group as u8;
+    k[2..10].copy_from_slice(&seq.to_be_bytes());
+    k
+}
+
+/// One transaction of the `osd` workload on object `id`. The reads come first, as a store reads what it is about to
+/// change. `create`: the object is new, so its name and the counters of its group are written too.
+async fn osd_txn<D: Device + Clone>(store: &Store<D>, id: u64, seq: u64, create: bool) -> u64 {
+    let group = id % GROUPS;
+    let (name, node, ext) = (name_key(id), long_key::<11>(b'o', id), long_key::<17>(b'x', id));
+    let stat = long_key::<10>(b'p', group);
+    let found = store.get_with(&name, |_| ()).await.unwrap().is_some();
+    assert_eq!(found, !create);
+    store.get_with(&stat, |_| ()).await.unwrap();
+    for _ in 0..2 {
+        store.get_with(&node, |_| ()).await.unwrap();
+        store.get_with(&ext, |_| ()).await.unwrap();
+    }
+    let mut b = store.batch(&[]);
+    b.put(&node, &[b'o'; 251]).put(&ext, &[b'x'; 33]);
+    if create {
+        b.put(&name, &id.to_be_bytes())
+            .put(&long_key::<15>(b'q', group), &[b'q'; 29])
+            .put(&stat, &[b'p'; 13]);
+    } else {
+        b.put(&log_key(group, seq), &[b'l'; 181]);
+        if seq >= LOG_KEPT {
+            b.del(&log_key(group, seq - LOG_KEPT));
+        }
+    }
+    let len = b.as_bytes().len() as u64;
+    store.commit(b).await.unwrap();
+    len
+}
+
+/// Run `updates` commits from [`tasks`] tasks, with the background task. `pick` chooses the object; `create`: the
+/// objects are new (only the `osd` workload does something else for them).
 fn run<D: Device + Clone>(
     store: &Store<D>,
     runner: &impl Runner,
     updates: u64,
+    create: bool,
     pick: &dyn Fn(&mut Rng) -> u64,
 ) -> (Stats, f64, u64) {
+    let osd = osd();
+    let seqs = std::cell::RefCell::new(vec![0u64; GROUPS as usize]);
     let clock = runner.clock();
     let before = store.stats();
     let payload = Cell::new(0u64);
@@ -59,11 +135,21 @@ fn run<D: Device + Clone>(
     let start = Instant::now();
     let mut tasks: Vec<Task<'_>> = vec![Box::pin(store.run(&clock))];
     for task in 0..count {
-        let (payload, left) = (&payload, &left);
+        let (payload, left, seqs) = (&payload, &left, &seqs);
         tasks.push(Box::pin(async move {
             let mut rng = Rng::new(task);
             for _ in 0..updates / count {
                 let id = pick(&mut rng);
+                if osd {
+                    let seq = {
+                        let seq = &mut seqs.borrow_mut()[(id % GROUPS) as usize];
+                        *seq += 1;
+                        *seq - 1
+                    };
+                    let len = osd_txn(store, id, seq, create).await;
+                    payload.set(payload.get() + len);
+                    continue;
+                }
                 let mut b = store.batch(&[]);
                 for kind in *b"aeo" {
                     b.put(&key(kind, id), &[kind; VALUE]);
@@ -139,9 +225,9 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
             let store = runner.block_on(Store::create(dev.clone(), cfg)).unwrap();
             let empty = store.free_pages();
             if cache_pages != 0 {
-                report("Create", run(&store, &runner, OBJECTS, &create), OBJECTS);
+                report("Create", run(&store, &runner, OBJECTS, true, &create), OBJECTS);
             } else {
-                run(&store, &runner, OBJECTS, &create);
+                run(&store, &runner, OBJECTS, true, &create);
             }
             empty
         };
@@ -154,9 +240,17 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
         }
         let store = runner.block_on(Store::open(dev, cfg, |_, _| {})).unwrap();
         lap("open");
-        report("Overwrite, uniform", run(&store, &runner, UPDATES, &uniform), UPDATES);
+        report(
+            "Overwrite, uniform",
+            run(&store, &runner, updates(), false, &uniform),
+            updates(),
+        );
         lap("uniform");
-        report("Overwrite, skewed", run(&store, &runner, UPDATES, &skew), UPDATES);
+        report(
+            "Overwrite, skewed",
+            run(&store, &runner, updates(), false, &skew),
+            updates(),
+        );
         lap("skewed");
         eprintln!(
             "  delta pages, chain bytes, chains not folded: {:?}; longest freeze: {} us",
