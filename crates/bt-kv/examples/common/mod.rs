@@ -34,7 +34,17 @@ fn key(kind: u8, id: u64) -> [u8; 9] {
     k
 }
 
-/// Run `updates` commits of three puts each from eight tasks, with the background task. `pick` chooses the object.
+/// Tasks that commit at the same time: `BT_TASKS`, 8 if it is not set. On a device, each commit waits for a log write,
+/// so this is what lets commits share one.
+fn tasks() -> u64 {
+    std::env::var("BT_TASKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(8)
+}
+
+/// Run `updates` commits of three puts each from [`tasks`] tasks, with the background task. `pick` chooses the object.
 fn run<D: Device + Clone>(
     store: &Store<D>,
     runner: &impl Runner,
@@ -44,14 +54,15 @@ fn run<D: Device + Clone>(
     let clock = runner.clock();
     let before = store.stats();
     let payload = Cell::new(0u64);
-    let left = Cell::new(8);
+    let count = tasks();
+    let left = Cell::new(count);
     let start = Instant::now();
     let mut tasks: Vec<Task<'_>> = vec![Box::pin(store.run(&clock))];
-    for task in 0..8 {
+    for task in 0..count {
         let (payload, left) = (&payload, &left);
         tasks.push(Box::pin(async move {
             let mut rng = Rng::new(task);
-            for _ in 0..updates / 8 {
+            for _ in 0..updates / count {
                 let id = pick(&mut rng);
                 let mut b = store.batch(&[]);
                 for kind in *b"aeo" {
@@ -86,7 +97,7 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
-    eprintln!("delta cap: {cap_mb} MiB");
+    eprintln!("delta cap: {cap_mb} MiB, {} tasks", tasks());
     println!("| Run | Cache | {rate} | Payload B | Log B | Tree B | Tree / payload | Page reads |");
     println!("|---|---|---|---|---|---|---|---|");
     // a rank with most of the weight on a small part of the objects

@@ -317,10 +317,10 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 19b | Compact interior pages | Put off: interior pages are 0.3 % of the benchmark tree (`plan-next.md` 19) |
 | 21 | `bytes` conversions for device buffers | Done, behind the feature `bytes`. See `design.md` section 26 |
 | 20a | Direct I/O with aligned buffers in `bt-uring`, durability modes | Done. See `design.md` section 25 |
-| 20b | Buffers registered with the ring | Done: `Options::arena`. See `design.md` section 28. Its gain is not measured yet |
+| 20b | Buffers registered with the ring | Done: `Options::arena`. See `design.md` section 28. No gain shows on the slow virtual disk (`design.md` 30.2); it needs a fast drive to be measured |
 | 22 | Licence files | Done: MIT or Apache-2.0, as the ioutgt project: `LICENSE-MIT` and `LICENSE-APACHE` |
 | 22 | Batch size limit by the pages a batch misses | Done. See `design.md` 12.2 |
-| 22 | Benchmark on a real drive | The benchmark runs on `bt-uring` (`design.md` 27). The run on the NVMe drive of the test host is not done: the host was not reachable |
+| 22 | Benchmark on a disk | Done on a virtual disk (`design.md` 27, 30). A run on a real NVMe drive with power-loss protection is still to do |
 | - | `Tree::check` on a cold tree is quadratic | Not done (`design.md` 27) |
 
 ## 8. Conventions

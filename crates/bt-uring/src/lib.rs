@@ -483,7 +483,8 @@ impl UringDevice {
         let in_flight = self.slots.borrow().values().any(|s| s.result.is_none());
         if wait && in_flight {
             ring.submit_and_wait(1).map_err(io)?;
-        } else {
+        } else if !ring.submission().is_empty() {
+            // only new requests need the kernel: completions are read from memory the ring shares with it
             ring.submit().map_err(io)?;
         }
         let mut slots = self.slots.borrow_mut();

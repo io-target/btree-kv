@@ -1468,9 +1468,7 @@ Both print, to stderr, the seconds each phase took.
 (tmpfs) with direct I/O: it works, bytes per update are as on the
 simulated device, and the log writes fewer bytes per update (1180 to
 1404 against 1460 to 1533), because commits that wait for the device
-share log units. A run on the NVMe drive of the test host is **not done
-yet**: the host was not reachable. No number in this document is from a
-real drive.
+share log units. Numbers from a disk: section 30.
 
 **Found on the way.** `Tree::check` on a tree that is not in memory took
 500 seconds here: it starts its walk again after every page it loads, so
@@ -1553,3 +1551,84 @@ flight done. `SimDevice::delay_up_to(n)` now gives every request a
 random number of polls: requests end in any order, and a crash finds any
 subset done. The crash-at-every-write test of the checkpoint runs with
 and without it, and the store's two crash tests with tasks run with it.
+
+## 30. First numbers from a disk
+
+`bench_uring` on `/dev/nvme0n1` of the test machine c28, raw, with
+direct I/O. **This is a virtual machine and the disk is an emulated
+NVMe drive: a write takes about 4 ms and a flush 6 to 11 ms.** The
+numbers say how the engine behaves on a slow disk with a volatile write
+cache. They are not the numbers of an NVMe drive.
+
+64 tasks commit (`BT_TASKS=64`; the default stays 8), delta cap 16 MiB,
+with the checkpoint writing 32 pages at once (section 29). Updates per
+second:
+
+| Run | Cache | `sync` | `fua` | `write-through` |
+|---|---|---|---|---|
+| Create | larger than the tree | 3 K | 15 K | 15 K |
+| Overwrite, uniform | larger than the tree | 2 K | 3 K | 3 K |
+| Overwrite, skewed | larger than the tree | 3 K | 8 K | 10 K |
+| Overwrite, uniform | a quarter of the tree | 1 K | 1 K | 1 K |
+| Overwrite, skewed | a quarter of the tree | 2 K | 4 K | 3 K |
+| The whole run | | 9 min 56 s | 5 min 16 s | 5 min 20 s |
+
+Bytes per update, `fua` (the other modes are within a few percent):
+
+| Run | Cache | Log B | Tree B | Page reads |
+|---|---|---|---|---|
+| Create | larger than the tree | 759 | 1281 | 0.00 |
+| Overwrite, uniform | larger than the tree | 739 | 8565 | 0.16 |
+| Overwrite, skewed | larger than the tree | 758 | 1933 | 0.00 |
+| Overwrite, uniform | a quarter of the tree | 815 | 9753 | 2.31 |
+| Overwrite, skewed | a quarter of the tree | 763 | 5171 | 0.73 |
+
+What they say:
+
+- **The log writes half as much per update as on the simulated device**
+  (about 750 bytes against about 1500): 64 commits that wait for the
+  disk share log units. The payload is 658 bytes, so the log is now
+  close to it.
+- **`sync` pays a flush at every durability point**, and on this disk
+  that is the cost of the whole run. `write-through` is not correct on
+  this disk (its write cache is volatile); it is here to show the speed
+  of the path. `fua` is the correct fast mode for it.
+- **Uniform overwrites are held back by the disk.** They write 8 to 10
+  KiB of tree per update with the default cap; at 4 ms a write the disk
+  takes no more. A larger delta cap (section 22) is what would help.
+- **`write-through` is not on a drive with power-loss protection here.**
+  That run, on a real NVMe drive, is still to do.
+
+### 30.1 What the first runs found
+
+| Found | Sign | Fix |
+|---|---|---|
+| A checkpoint wrote one page at a time | 6 % CPU, two requests in flight, the disk 96 % busy | 32 writes in flight (section 29) |
+| The device made a system call at every poll of every waiting task | Seen in the code | `io_uring_enter` only when a new request is queued; completions are read from the memory the ring shares with the kernel. **No effect that this disk can show**: see below |
+| Eight committing tasks cannot use a disk | With 10 ms for a log write and a flush, eight tasks make at most 800 commits a second | The benchmark takes `BT_TASKS` |
+
+### 30.2 System time, and the registered arena
+
+Two more `fua` runs, after the system-call fix, without and with an
+arena of 700 MiB (enough for the whole cache and the log units):
+
+| | First `fua` run | After the fix, no arena | After the fix, arena |
+|---|---|---|---|
+| The whole run | 5 min 16 s | 5 min 25 s | 5 min 19 s |
+| User time | 1 min 20 s | 1 min 12 s | 1 min 14 s |
+| System time | 3 min 05 s | 3 min 24 s | 3 min 10 s |
+| Create, updates per second | 15 K | 11 K | 10 K |
+| Uniform overwrite in the cache | 3 K | 3 K | 2 K |
+| Skewed overwrite in the cache | 8 K | 11 K | 9 K |
+
+- **Runs differ from each other by more than the changes do.** Neither
+  the system-call fix nor the arena shows on this disk.
+- **System time is 2.5 times user time in every run**, and did not move
+  with the fix. So it is not our system calls. A likely reason, **not
+  checked**: the disk is emulated, and the time the hypervisor spends on
+  each request is counted as system time of the guest. About a million
+  requests in three minutes is about 190 microseconds each. A profile on
+  that machine, or a run on a real drive, would settle it.
+- **The arena's gain is not known.** With 4 ms a write, the pinning it
+  saves (well under a microsecond a page) cannot show. It needs a fast
+  drive to be measured.
