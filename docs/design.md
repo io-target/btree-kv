@@ -1660,3 +1660,129 @@ tasks:
   one mode in section 30.2.
 - The uniform overwrites are held back by the disk's 4 ms a write, as
   before. System time is again about 2.5 times user time.
+
+## 31. A profile on a real NVMe drive, and ceph-rust next to it
+
+The machine: 64 CPUs, 62 GB, a Samsung 9100 PRO 2 TB (a consumer drive,
+512-byte sectors, no power-loss protection). For the test the block layer
+was told that the drive keeps its writes
+(`echo "write through" > /sys/block/<drive>/queue/write_cache`), and the
+setting was put back afterwards. Everything below is `bench_uring` with
+64 tasks and the default 16 MiB delta cap, `sync` mode.
+
+### 31.1 The first run: the CPU is the limit, not the drive
+
+On the virtual disk of section 30 the disk held everything back. Here
+the three durability modes ran in 76.2 s, 75.6 s and 75.0 s, with 69 s of
+user time each: one core was busy the whole time. `perf` showed where:
+
+| Share of CPU | Where | What it was |
+|---|---|---|
+| 24% | `Core::dirty_pages` | `Store::commit` asks for the number of dirty pages, and the answer was a walk over every frame of the cache |
+| 32% | `page::seal`, `page::validate` | CRC-32C from a table, one byte per step |
+| about 10% (of the rest) | `HashMap` of `std` | The lookup of a page's frame by its address, with a hasher made to resist chosen keys |
+
+Three commits fix them, one each:
+
+- the number of dirty pages is a count, kept where the dirty mark changes
+  (debug builds compare it with the walk);
+- CRC-32C comes from the `crc32c` crate, which uses the CRC instructions
+  of the CPU (ceph-rust uses the same crate);
+- maps keyed by a page address use one multiplication as the hash
+  (`addr.rs`).
+
+Updates per second before and after, on the raw drive:
+
+| Run | Cache | Before | After |
+|---|---|---|---|
+| Create | larger than the tree | 33 K | 215 K |
+| Overwrite, uniform | larger than the tree | 11 K | 48 K |
+| Overwrite, skewed | larger than the tree | 17 K | 120 K |
+| Overwrite, uniform | a quarter of the tree | 8 K | 24 K |
+| Overwrite, skewed | a quarter of the tree | 18 K | 53 K |
+| The whole run | | 76 s | 19.6 s |
+| User / system time | | 69 s / 6.6 s | 13.8 s / 5.5 s |
+
+The bytes written per update did not change (they are in section 30).
+
+The registered arena of section 28 can now be measured too. With
+`BT_ARENA_MB=256` the whole run takes 17.9 s instead of 20.1 s, system
+time falls from 6.0 s to 4.7 s, and the create run rises from 213 K to
+267 K updates per second.
+
+### 31.2 Where the CPU goes now
+
+After the fixes one update (three puts, with its share of the log and of
+the checkpoints) costs 16.7 µs of CPU. The profile is flat:
+
+| µs per update | Share | Where |
+|---|---|---|
+| 6.1 | 37% | The kernel: `io_uring_enter`, the block layer, pinning the pages of direct I/O |
+| 4.1 | 25% | The tree: search and insert in pages 2.1, descent, apply, freeze and settle 2.0 |
+| 1.4 | 9% | CRC-32C, now with the CPU's instructions |
+| 1.2 | 7% | `memcpy`, `memset`, `memcmp` |
+| 1.1 | 7% | `malloc` and `free` |
+| 0.5 | 3% | The log |
+| 0.5 | 3% | `bt-uring` in user space |
+| 0.4 | 2% | Hashing that is left (`std`) |
+| 1.4 | 8% | The rest |
+
+The single functions on top: the CRC 8%, `page::search` 6%,
+`Wal::check_room` 2.9%, `Core::freeze` 2.9%, `page::suffix` 2.9%.
+
+### 31.3 ceph-rust on the same drive
+
+ceph-rust has no benchmark of its tree alone. The nearest thing is the
+store benchmark of `croit-flashstore-tool`, which runs the store in the
+process, on one core, without network:
+
+```text
+croit-flashstore-tool bench --dev kernel:/dev/loop0 --cold --nobj 200000 \
+    --cache-pages 100000 --qds 64 --secs 20 --wal-mib 64
+```
+
+It creates 200 000 small objects and then sends transactions to random
+objects, 64 at a time. One transaction writes 4 KiB of data, two
+attributes, a log key and a trim. The cache holds the whole tree. The
+store wants 4 KiB sectors, so it ran on a loop device with direct I/O
+over the drive; the `bt-kv` profile of 31.2 was taken on the same loop
+device.
+
+| | `bt-kv` (`bench_uring`) | ceph-rust store (`cold4k:64`) |
+|---|---|---|
+| What one operation is | 3 puts of 200 B values | A 4 KiB data write, 2 attributes, a log key, a trim |
+| Operations per second, cache holds the tree | 49 K uniform, 115 K skewed | 37 K to 40 K uniform |
+| CPU per operation, all of it | 16.7 µs | 23.1 µs |
+| of it in the tree | 4.1 µs | 6.9 µs |
+| of it CRC | 1.4 µs | 0.5 µs |
+| of it in the kernel | 6.1 µs | 4.0 µs |
+| of it in the store above the tree | 0.5 µs (the log) | 5.5 µs (objects, extents, space) |
+| Tree calls in one operation | 3 puts | 5.3 puts, 4.1 gets, 0.3 deletes |
+| Tree CPU per tree call | 1.4 µs | 0.7 µs |
+
+The tree calls of ceph-rust were counted with `bpftrace` on
+`Tree::put_inner`, `Tree::get` and `Tree::del_slot`.
+
+What the numbers say, and what they do not:
+
+- **The two operations are not the same work.** ceph-rust's transaction
+  also writes data, finds space for it, and keeps the object layer. So
+  the lines "operations per second" and "CPU, all of it" compare two
+  stores, not two trees.
+- **Per tree call, ceph-rust's tree uses about half the CPU of ours.**
+  This is the line that compares the trees, and it is rough: 4 of its 10
+  calls are gets, which are cheaper than puts; its keys and values have
+  other sizes; and the tree CPU of both sides includes freeze and
+  checkpoint work, which depends on how far apart the checkpoints are.
+  The shares come from the names of functions, and inlining moves time
+  between names.
+- **Our CRC costs three times as much per operation.** We write 8 to
+  10 KiB of tree per uniform update with the default cap, and check every
+  page that is read. ceph-rust's CRC code also uses wider instructions
+  (AVX-512).
+- **Our kernel time is higher.** Half of it is what the arena removes
+  (31.1); the rest is the number of writes.
+
+What to look at next, from these profiles: `page::search` and
+`page::suffix` (the key compare with a prefix), `Wal::check_room`,
+allocations in the commit path, and the freeze.
