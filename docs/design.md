@@ -2057,3 +2057,32 @@ the tree in memory, level or ahead on the OSD shape, and ahead with a
 small cache. The small-cache numbers of ceph-rust depend on how the
 benchmark drives a shard after a miss (31.4), so that lead is the least
 sure of these.
+
+### 32.8 The same settings on both sides
+
+Two settings of our benchmark did not match ceph-rust's:
+
+| Setting | ceph-rust's benchmark | Ours so far | Like for like |
+|---|---|---|---|
+| Waiting for the device | Looks at it in a loop, never sleeps | Sleeps in `io_uring_enter` | `BT_POLL=1`: `UringDevice::poll` in a loop |
+| Flush | None: it takes only drives that keep their writes | `sync` mode: an `fdatasync` at every durability point | `write-through` mode |
+| Buffers | A registered arena | The heap | `BT_ARENA_MB=256` |
+
+`UringDevice::poll` is new: it takes the completions that are there and
+does not block, for an executor that never sleeps.
+
+What each setting is worth, create run of plain puts, transactions a
+second:
+
+| Mode | Arena | Sleeps | Looks in a loop |
+|---|---|---|---|
+| `sync` | no | 281 K | |
+| `sync` | yes | 365 K | 371 K |
+| `write-through` | yes | 418 K | 423 K |
+
+- **Looking in a loop gains nothing.** The benchmark is busy all the
+  time and seldom sleeps, so the sleep and the wake-up were not what the
+  kernel time was. The default stays the executor that sleeps.
+- **The flush was the difference.** On a drive set to write-through the
+  flush does nothing on the drive, but it is still a request that goes to
+  the kernel and comes back at every durability point.

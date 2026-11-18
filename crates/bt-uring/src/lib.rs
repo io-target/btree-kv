@@ -514,6 +514,13 @@ impl UringDevice {
         self.drive(true)
     }
 
+    /// Take the completions that are there, and wake the tasks that wait for them, without blocking. For an executor
+    /// that never sleeps and looks at the device in a loop. That costs a whole core, and saves the sleep and the
+    /// wake-up of [`UringDevice::wait`].
+    pub fn poll(&self) -> Result<()> {
+        self.drive(false)
+    }
+
     /// Run one request to its end. `expect`: the byte count that means success.
     async fn request(&self, op: Op, buf: AlignedBuf, expect: usize) -> IoResult<AlignedBuf> {
         let mut pending = Some(buf);

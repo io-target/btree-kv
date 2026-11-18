@@ -56,7 +56,25 @@ impl Wake for Woken {
 }
 
 /// Polls every task, and when none of them was woken meanwhile, sleeps until the device completes a request.
-struct Waiting(Rc<UringDevice>);
+/// With `BT_POLL=1` it does not sleep: it looks at the device in a loop until a task is woken.
+struct Waiting(Rc<UringDevice>, bool);
+
+impl Waiting {
+    /// Let the device complete something: by sleeping until it does, or by looking at it a number of times. Either
+    /// way the caller polls its tasks again afterwards, which is also what makes a sleep of [`WallClock`] end.
+    fn idle(&self, woken: &Woken) {
+        if !self.1 {
+            return self.0.wait().unwrap();
+        }
+        for _ in 0..256 {
+            self.0.poll().unwrap();
+            if woken.0.load(Ordering::Relaxed) {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
 
 impl Runner for Waiting {
     type Clock = WallClock;
@@ -72,7 +90,7 @@ impl Runner for Waiting {
         while !tasks.is_empty() {
             tasks.retain_mut(|task| task.as_mut().poll(&mut cx).is_pending());
             if !woken.0.swap(false, Ordering::Relaxed) {
-                self.0.wait().unwrap();
+                self.idle(&woken);
             }
         }
     }
@@ -84,7 +102,7 @@ impl Runner for Waiting {
             if let Poll::Ready(out) = f.as_mut().poll(&mut cx) {
                 return out;
             }
-            self.0.wait().unwrap();
+            self.idle(&Woken(AtomicBool::new(false)));
         }
     }
 }
@@ -130,6 +148,6 @@ fn main() {
         }
         let dev = Rc::new(UringDevice::open_with(&path, common::BLOCK, common::BLOCKS, opts).unwrap());
         eprintln!("  arena registered: {}", dev.arena_registered());
-        (dev.clone(), Waiting(dev))
+        (dev.clone(), Waiting(dev, std::env::var_os("BT_POLL").is_some()))
     });
 }
