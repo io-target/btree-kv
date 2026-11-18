@@ -70,6 +70,30 @@ pub struct Tree<D: Device> {
     key: RefCell<Vec<u8>>,
 }
 
+/// The pages one batch found missing while it tried to get all its pages into memory at once.
+///
+/// A page that just came in is safe from eviction for `cache_pages / 2` installs. So a batch that misses more
+/// different pages than that can lose the first ones again before it has the last: it is refused as soon as that is
+/// known, and not after going round many times. A batch under the limit can still go round if other tasks fill
+/// the cache meanwhile; a count of rounds ends that.
+#[derive(Default)]
+struct Misses {
+    pages: HashSet<u64>,
+    rounds: usize,
+}
+
+impl Misses {
+    /// Note that the page at `addr` was missing. `Err`: the cache cannot hold this batch.
+    fn note(&mut self, addr: u64, cache_pages: usize) -> Result<()> {
+        self.pages.insert(addr);
+        self.rounds += 1;
+        if self.pages.len() > cache_pages / 2 || self.rounds > 4 * cache_pages {
+            return Err(Error::BatchTooLarge);
+        }
+        Ok(())
+    }
+}
+
 /// How one try to start a checkpoint ended.
 enum Freeze {
     /// The checkpoint started; it writes this many pages.
@@ -329,22 +353,19 @@ impl<D: Device + Clone> Tree<D> {
     /// before any other task can run.
     pub async fn apply_if(&self, ops: Ops<'_>, mut gate: impl FnMut() -> bool) -> Result<bool> {
         self.usable()?;
-        let limit = 4 * self.core.borrow().cache_pages();
-        let mut loads = 0;
+        let mut misses = Misses::default();
         loop {
             if !gate() {
                 return Ok(false);
-            }
-            // every round loads a page; a batch the cache cannot hold would go round for ever
-            loads += 1;
-            if loads > limit {
-                return Err(Error::BatchTooLarge);
             }
             let step = self.core.borrow_mut().apply(ops.clone());
             match step {
                 Ok(()) => return Ok(true),
                 Err(Stop::Err(e)) => return Err(e),
-                Err(Stop::Want(want)) => self.make_available(want).await?,
+                Err(Stop::Want(want)) => {
+                    misses.note(want.child.addr, self.core.borrow().cache_pages())?;
+                    self.make_available(want).await?;
+                }
             }
         }
     }
@@ -426,8 +447,7 @@ impl<D: Device + Clone> Tree<D> {
             Yield(false).await;
         }
         let (mut last, mut tries) = (None, 0);
-        let (mut batch, mut asked, mut loads) = (Batch::new(), false, 0);
-        let limit = 4 * self.core.borrow().cache_pages();
+        let (mut batch, mut asked, mut misses) = (Batch::new(), false, Misses::default());
         let pages = loop {
             let want = match self.freeze_step(&mut hook, &mut batch, asked)? {
                 Freeze::Done(pages) => break pages,
@@ -442,11 +462,7 @@ impl<D: Device + Clone> Tree<D> {
                 }
                 Freeze::Hook(want) => {
                     asked = true;
-                    // every round loads a page; a batch the cache cannot hold would go round for ever
-                    loads += 1;
-                    if loads > limit {
-                        return Err(Error::BatchTooLarge);
-                    }
+                    misses.note(want.child.addr, self.core.borrow().cache_pages())?;
                     self.make_available(want).await?;
                     continue;
                 }
@@ -1712,8 +1728,19 @@ pub(crate) mod tests {
         for n in (0..6000).step_by(10) {
             b.put(&key(n, 8), b"x");
         }
+        let reads = t.dev().stats().reads;
         assert_eq!(t.apply(&b), Err(Error::BatchTooLarge));
+        // it is refused once it missed more different pages than half the cache, not after many rounds
+        let read = t.dev().stats().reads - reads;
+        assert!(read <= 64 / 2 + 1, "{read} pages read before the batch was refused");
         assert_eq!(t.get(&key(0, 8)), Some(vec![0; 300]), "nothing was applied");
+        // a batch that misses fewer pages than that goes through, even if it is far larger than a "small" one
+        let mut b = Batch::new();
+        for n in (0..6000).step_by(250) {
+            b.put(&key(n, 8), b"x");
+        }
+        assert_eq!(t.apply(&b), Ok(()));
+        assert_eq!(t.get(&key(5750, 8)), Some(b"x".to_vec()));
         let mut small = Batch::new();
         small.put(&key(0, 8), b"x").put(&key(5000, 8), b"y");
         assert_eq!(t.apply(&small), Ok(()));

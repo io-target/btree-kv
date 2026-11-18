@@ -319,6 +319,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 20a | Direct I/O with aligned buffers in `bt-uring`, durability modes | Done. See `design.md` section 25 |
 | 20b | Buffers registered with the ring | Not done: to decide after a run on a real drive |
 | 22 | Licence files | Done: MIT or Apache-2.0, as the ioutgt project: `LICENSE-MIT` and `LICENSE-APACHE` |
+| 22 | Batch size limit by the pages a batch misses | Done. See `design.md` 12.2 |
 
 ## 8. Conventions
 

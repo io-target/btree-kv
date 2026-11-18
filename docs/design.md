@@ -670,9 +670,13 @@ commits follow while it is written.
 
 ### 12.2 Limits that follow
 
-- A batch needs all its pages in memory at once. If it keeps loading
-  pages without getting there, the call ends with `BatchTooLarge` instead
-  of going round for ever. A batch should touch well under half the cache.
+- A batch needs all its pages in memory at once. A page that just came
+  in is safe for `cache_pages / 2` installs, so a batch that finds more
+  *different* pages missing than half the cache may lose the first before
+  it has the last. It is refused with `BatchTooLarge` as soon as it has
+  missed that many, having changed nothing. (Before, it went round
+  `4 * cache_pages` times first.) A count of rounds stays as a second
+  guard, for a batch that other tasks keep pushing out.
 - `Tree::check` needs the whole tree in memory, so the limit does not
   apply while it runs.
 
@@ -685,7 +689,8 @@ commits follow while it is written.
   scan evicts hundreds of pages, and afterwards the hot keys are read
   without one device read.
 - A batch with one key in each of hundreds of leaves is refused with
-  `BatchTooLarge` and changes nothing.
+  `BatchTooLarge` after reading at most half a cache of pages, and
+  changes nothing. A batch over 24 leaves goes through.
 
 ## 13. Range delete
 
