@@ -66,6 +66,11 @@ impl Bitmap {
         None
     }
 
+    /// Length of [`Bitmap::to_bytes`], without building it.
+    pub fn byte_len(&self) -> usize {
+        self.words.len() * 8
+    }
+
     /// The bits as bytes, for the device.
     pub fn to_bytes(&self) -> Vec<u8> {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -127,6 +132,7 @@ mod tests {
             m.set(a);
         }
         let bytes = m.to_bytes();
+        assert_eq!(bytes.len(), m.byte_len());
         let back = Bitmap::from_bytes(&bytes, 100).unwrap();
         assert!(back.is_set(64) && !back.is_set(65));
         assert_eq!(back.free(), 96);

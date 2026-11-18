@@ -68,6 +68,23 @@ pub struct Tree<D: Device> {
     freeze_max: Cell<std::time::Duration>,
 }
 
+/// Leaves whose delta entry is built in one step ahead of a freeze.
+const DRAFT_SLICE: usize = 256;
+
+/// Give the other tasks a turn: pending once, and awake at once.
+struct Yield(bool);
+
+impl std::future::Future for Yield {
+    type Output = ();
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if std::mem::replace(&mut self.0, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
+
 impl<D: Device> std::fmt::Debug for Tree<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.core.borrow().fmt(f)
@@ -368,6 +385,10 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     async fn freeze_and_write(&self, at_freeze: impl FnOnce()) -> Result<()> {
+        // the entries of the dirty leaves are built ahead, a slice per step, so that the freeze step stays short
+        while self.core.borrow_mut().draft(DRAFT_SLICE) {
+            Yield(false).await;
+        }
         // a checkpoint must not hold dead subtrees: after it, nothing would remember to free them
         let (mut last, mut tries) = (None, 0);
         let pages = loop {
@@ -1818,6 +1839,44 @@ pub(crate) mod tests {
     }
 
     // ---------------------------------------------------------------- leaf deltas
+
+    #[test]
+    fn an_entry_built_ahead_is_dropped_when_its_leaf_changes_again() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        let mut model = Model::new();
+        for n in 0..3000 {
+            let (k, v) = (key(n, 8), vec![1; 200]);
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        t.flush();
+        for n in (0..3000).step_by(30) {
+            t.put(&key(n, 8), &[2; 200]).unwrap();
+            model.insert(key(n, 8), vec![2; 200]);
+        }
+        // the slices before a freeze, as a checkpoint runs them
+        while t.0.core.borrow_mut().draft(7) {}
+        let built = t.0.core.borrow().drafts();
+        assert!(built > 50, "an entry is ready for every changed leaf: {built}");
+        // one leaf changes again, in a key the entry holds and in one it does not; another loses a key
+        for (n, v) in [(0, 3), (1, 3)] {
+            t.put(&key(n, 8), &[v; 100]).unwrap();
+            model.insert(key(n, 8), vec![v; 100]);
+        }
+        assert!(t.del(&key(1500, 8)));
+        model.remove(&key(1500, 8));
+        assert!(t.0.core.borrow().drafts() < built, "their entries are dropped");
+        let before = dev.stats().write_bytes;
+        t.flush();
+        assert!(
+            dev.stats().write_bytes - before < 100 * 4096 / 2,
+            "still written as entries"
+        );
+        assert_eq!(t.0.core.borrow().drafts(), 0);
+        assert_same(&mut t, &model);
+        assert_same(&mut open(Rc::new(dev.restart())), &model);
+    }
 
     #[test]
     fn small_changes_are_written_as_delta_entries_and_come_back_after_reload() {

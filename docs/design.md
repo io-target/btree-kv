@@ -1131,13 +1131,63 @@ the longest freeze so far (`freeze_max_micros`).
 
 (The three runs shared one machine, so the times are somewhat high.)
 
-**This is a real stall.** For up to about 0.1 s no commit and no read of
-that tree runs. It is worst when the cache is large, because then a
-checkpoint has the most dirty leaves. ceph-rust cuts its freeze into
-slices for this reason. Slicing is not built here; it is now in
-[`plan-next.md`](plan-next.md) as item 17e.
+**This is a real stall.** For about 0.1 s no commit and no read of that
+tree runs. It is worst when the cache is large, because then a checkpoint
+has the most dirty leaves: about 20,000 leaves settle in one freeze of
+this run.
 
-### 22.3 Test
+### 22.3 Making the freeze shorter (17e)
+
+Timing the parts of one freeze (20,000 entries) showed where it goes:
+
+| Part of the freeze | Time | What was done |
+|---|---|---|
+| Asking "is there room?" per leaf | not timed alone | It built the whole bitmap as bytes only to learn its length. Now `Bitmap::byte_len` |
+| Building the entries (look up every changed key, copy its value) | 45 ms | Now built **ahead**, see below |
+| Packing entries into delta pages, checksums, directory | 28 ms | Not changed |
+| Cleaning delta pages | 5 ms | Not changed |
+
+**Entries built ahead.** Before the freeze, the checkpoint goes through
+the dirty leaves, 256 per step, and builds each leaf's entry. Other tasks
+run between the steps.
+
+```
+ draft (many short steps)            freeze (one step)
+ for each dirty leaf:                for each dirty leaf:
+   build its entry                     entry ready?  use it
+   keep it beside the leaf             else          build it now
+                                       go back to the base address ...
+```
+
+| Rule | Why it is safe |
+|---|---|
+| A draft changes nothing of the tree | It is only a cache beside the leaf. No address, no bitmap bit, no parent changes before the freeze |
+| Any put or delete in the leaf drops its draft | The freeze then builds the entry again, from the leaf as it is |
+| Whether the leaf settles is still decided in the freeze | So the rule of section 20.2 holds as before |
+
+This is not ceph-rust's slicing, which settles pages in slices. Settling
+early was refused in the plan review: a leaf that changes again after it
+went back to its base breaks the retired lists.
+
+Longest freeze of the uniform run in the cache, cap 64 MiB, one run alone
+on the machine:
+
+| | Longest freeze | Updates per second (CPU) |
+|---|---|---|
+| 17d | 145 ms (three runs at once) | 13 K |
+| With `byte_len` | 87 ms | 17 K |
+| With entries built ahead | **57 ms** | 17 K |
+
+**Still open.** 57 ms is better, not good. What is left is packing (the
+delta pages could be built in slices while the checkpoint writes) and the
+bookkeeping per leaf. The aim of under 10 ms is not met; it stays in
+[`plan-next.md`](plan-next.md) as 17f.
+
+### 22.4 Tests
 
 A store made with cap 0 writes no delta pages; the same work with a cap
 writes some; both read back the same after a restart.
+
+An entry built ahead: after the slices every changed leaf has one; a
+leaf that changes again loses it; the checkpoint still writes entries and
+the tree equals the model in memory and after a restart.

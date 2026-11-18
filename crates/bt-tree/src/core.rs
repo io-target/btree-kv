@@ -73,6 +73,8 @@ struct Frame<B> {
     whole: bool,
     /// For a dirty leaf with a base: the keys that puts and deletes changed.
     log: Vec<Vec<u8>>,
+    /// The delta entry of `log`, built ahead of the freeze. Dropped whenever `log` changes.
+    draft: Option<Vec<u8>>,
 }
 
 /// A version of a page on the device: where it is, its checksum, and the number of the checkpoint that wrote it.
@@ -171,6 +173,8 @@ pub(crate) struct Core<D: Device> {
     /// Pages the device holds.
     pages: u64,
     frames: Vec<Option<Frame<D::Buf>>>,
+    /// Where [`Core::draft`] goes on.
+    draft_next: u32,
     free_frames: Vec<u32>,
     map: HashMap<u64, u32>,
     root: ChildRef,
@@ -253,6 +257,7 @@ impl<D: Device> Core<D> {
             bpp,
             pages: geo.blocks / bpp,
             frames: Vec::new(),
+            draft_next: 0,
             free_frames: Vec::new(),
             map: HashMap::new(),
             root: ChildRef::default(),
@@ -513,6 +518,7 @@ impl<D: Device> Core<D> {
             base: None,
             whole: false,
             log: Vec::new(),
+            draft: None,
         })
     }
 
@@ -628,6 +634,7 @@ impl<D: Device> Core<D> {
             base: Some(base),
             whole: false,
             log: Vec::new(),
+            draft: None,
         });
         Ok(())
     }
@@ -743,6 +750,7 @@ impl<D: Device> Core<D> {
             let frame = self.frame_mut(f);
             (frame.base, frame.whole) = (None, false);
             frame.log.clear();
+            frame.draft = None;
         }
         let new = self.alloc_addr();
         let generation = self.generation;
@@ -1071,6 +1079,7 @@ impl<D: Device> Core<D> {
     /// Note that a put or delete changed `key` in the leaf `f`: it goes into the delta entry if the leaf settles.
     fn log_key(&mut self, f: u32, key: &[u8]) {
         let frame = self.frame_mut(f);
+        frame.draft = None;
         if frame.base.is_some() && !frame.whole {
             frame.log.push(key.to_vec());
         }
@@ -1195,7 +1204,7 @@ impl<D: Device> Core<D> {
     fn ckpt_reserve(&self) -> u64 {
         // twice the bitmap, twice the directory of the delta pages, and one delta page
         let dir = (self.dpages.len() + 64) * 20 / meta::bits_per_page(self.psz) + 1;
-        2 * self.alloc.to_bytes().len().div_ceil(meta::bits_per_page(self.psz)) as u64 + 2 * dir as u64 + 1
+        2 * self.alloc.byte_len().div_ceil(meta::bits_per_page(self.psz)) as u64 + 2 * dir as u64 + 1
     }
 
     /// Start a checkpoint: from this step on it owns the tree as it is now. Returns how many pages it will write.
@@ -1278,22 +1287,15 @@ impl<D: Device> Core<D> {
         }
         let mut changes = Vec::new();
         if leaf && !frame.log.is_empty() {
-            // the net change of every key that was touched: its value now, or that it is gone
-            let mut keys: Vec<&[u8]> = frame.log.iter().map(Vec::as_slice).collect();
-            keys.sort_unstable();
-            keys.dedup();
-            let p = self.buf(f);
-            for key in keys {
-                match page::search(p, key) {
-                    Ok(i) => delta::push_put(&mut changes, key, page::value(p, i)),
-                    Err(_) => delta::push_del(&mut changes, key),
-                }
-            }
+            changes = match self.frame_mut(f).draft.take() {
+                Some(draft) => draft,
+                None => self.entry_changes(f),
+            };
             if !self.delta_room(base, changes.len()) {
                 return true;
             }
         }
-        let new = frame.addr;
+        let new = self.frame(f).addr;
         let frame = self.frame_mut(f);
         (frame.addr, frame.dirty) = (base.at.addr, false);
         frame.log.clear();
@@ -1310,6 +1312,57 @@ impl<D: Device> Core<D> {
             entries.push((base, changes, false));
         }
         false
+    }
+
+    /// The delta entry of the leaf in frame `f`: the net change of every key in its log, which is its value now, or
+    /// that it is gone.
+    fn entry_changes(&self, f: u32) -> Vec<u8> {
+        let (p, frame) = (self.buf(f), self.frame(f));
+        let mut keys: Vec<&[u8]> = frame.log.iter().map(Vec::as_slice).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut changes = Vec::new();
+        for key in keys {
+            match page::search(p, key) {
+                Ok(i) => delta::push_put(&mut changes, key, page::value(p, i)),
+                Err(_) => delta::push_del(&mut changes, key),
+            }
+        }
+        changes
+    }
+
+    /// Build the delta entries of up to `budget` dirty leaves ahead of the freeze, so that the freeze finds them
+    /// ready. Nothing of the tree changes: an entry built here is only kept beside its leaf, and dropped when the
+    /// leaf changes again. Returns `true` while there may be more leaves to look at: call again, in a later step.
+    pub fn draft(&mut self, budget: usize) -> bool {
+        if self.delta_cap == 0 {
+            return false;
+        }
+        let (mut built, mut seen) = (0, 0);
+        while (self.draft_next as usize) < self.frames.len() {
+            if built == budget || seen == 16 * budget {
+                return true;
+            }
+            let f = self.draft_next;
+            (self.draft_next, seen) = (f + 1, seen + 1);
+            let Some(frame) = &self.frames[f as usize] else {
+                continue;
+            };
+            let wanted = frame.dirty && !frame.whole && frame.draft.is_none() && !frame.log.is_empty();
+            if wanted && frame.base.is_some() && frame.buf.is_some() {
+                let changes = self.entry_changes(f);
+                self.frame_mut(f).draft = Some(changes);
+                built += 1;
+            }
+        }
+        self.draft_next = 0;
+        false
+    }
+
+    /// Number of leaves with an entry built ahead.
+    #[cfg(test)]
+    pub fn drafts(&self) -> usize {
+        self.frames.iter().flatten().filter(|f| f.draft.is_some()).count()
     }
 
     /// Most delta pages to have on the device: four times the cap, and at most a sixteenth of the device.
@@ -1646,6 +1699,7 @@ impl<D: Device> Core<D> {
                 });
                 frame.whole = false;
                 frame.log.clear();
+                frame.draft = None;
             }
         }
     }
@@ -1659,7 +1713,7 @@ impl<D: Device> Core<D> {
         let mut out = Vec::new();
         if !ck.clean {
             let per_page = meta::bits_per_page(self.psz);
-            let count = ck.bitmap.to_bytes().len().div_ceil(per_page);
+            let count = ck.bitmap.byte_len().div_ceil(per_page);
             self.chain = (0..count).map(|_| self.alloc_addr()).collect();
             for &addr in &ck.retired {
                 ck.bitmap.clear(addr);
