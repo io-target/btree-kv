@@ -2250,6 +2250,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_value_of_the_same_length_is_written_in_place() {
+        let mut t = tree();
+        for n in 0..8000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let pages = t.0.pages_in_memory();
+        // the leaves are full: an overwrite must not need room, a split or a new page
+        for n in 0..8000 {
+            t.put(&key(n, 8), &[1; 300]).unwrap();
+        }
+        assert_eq!(t.0.pages_in_memory(), pages);
+        assert_eq!(t.get(&key(4321, 8)), Some(vec![1; 300]));
+        t.flush();
+        assert_eq!(t.reopen().get(&key(4321, 8)), Some(vec![1; 300]));
+        assert_eq!(t.check(), Ok(8000));
+    }
+
+    #[test]
     fn a_page_that_arrives_after_the_tree_gave_it_up_is_not_installed() {
         let (mut t, _) = filled(3000, &mut Rng::new(130));
         let t = t.reopen();

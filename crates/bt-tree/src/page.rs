@@ -381,6 +381,22 @@ pub fn remove(p: &mut [u8], i: usize) {
     }
 }
 
+/// Write `v` over the value of leaf entry `i`, if it is as long as the value that is there. `false`: it is not, and
+/// the page is unchanged.
+///
+/// Without this an overwrite is a removal and an insert. The removal leaves a hole, and in a full page the insert
+/// must then move every entry to join the free space.
+pub fn set_value(p: &mut [u8], i: usize, v: &[u8]) -> bool {
+    debug_assert!(is_leaf(p));
+    let off = slot(p, i);
+    let (klen, vlen) = (u16_at(p, off), u16_at(p, off + 2));
+    if vlen != v.len() {
+        return false;
+    }
+    p[off + 4 + klen..off + 4 + klen + vlen].copy_from_slice(v);
+    true
+}
+
 /// Where to split `p` to make room for the key `k`: the entries from the returned index on move away.
 ///
 /// By bytes in the middle, as a rule. These cases split elsewhere, and one side has much room for the key:
@@ -907,6 +923,21 @@ mod tests {
         p[6] = 3;
         stamp(&mut p);
         assert!(validate(&p, 5).is_err(), "a later version");
+    }
+
+    #[test]
+    fn a_value_is_written_over_one_of_the_same_length_only() {
+        let mut p = vec![0u8; 4096];
+        init(&mut p, LEAF, 0);
+        assert!(insert_leaf(&mut p, 0, b"key-a", b"one"));
+        assert!(insert_leaf(&mut p, 1, b"key-b", b"two"));
+        let free = free_space(&p);
+        assert!(set_value(&mut p, 0, b"ONE"));
+        assert_eq!((value(&p, 0), value(&p, 1)), (&b"ONE"[..], &b"two"[..]));
+        assert_eq!(free_space(&p), free);
+        assert!(!set_value(&mut p, 0, b"longer"));
+        assert!(!set_value(&mut p, 0, b""));
+        assert_eq!(value(&p, 0), b"ONE");
     }
 
     #[test]

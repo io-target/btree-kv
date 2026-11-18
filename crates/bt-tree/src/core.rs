@@ -1019,6 +1019,10 @@ impl<D: Device> Core<D> {
     fn put_in(&mut self, leaf: u32, key: &[u8], val: &[u8]) {
         let p = self.buf_mut(leaf);
         let at = match page::search(p, key) {
+            Ok(i) if page::set_value(p, i, val) => {
+                self.log_key(leaf, key);
+                return;
+            }
             Ok(i) => {
                 page::remove(p, i);
                 i

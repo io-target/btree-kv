@@ -1893,3 +1893,17 @@ that is the right page, the separator is the key itself.
 Tests: one run, and three runs side by side, give leaves that are over
 80% full; random order still gives the density of a split in the middle;
 the page test checks each case of the table.
+
+### 32.2 A value of the same length is written in place
+
+A put of a key that is there was a removal and an insert. The removal
+leaves a hole in the page. In a full page the insert then finds no
+joined free space, and moves every entry of the page to make it. With
+full leaves (32.1) this happened at nearly every overwrite.
+
+`page::set_value` writes the new value over the old one when both have
+the same length, which is the common case for records of fixed size.
+Other lengths go the old way.
+
+Test: every value of a tree with full leaves is overwritten, and no page
+is added.
