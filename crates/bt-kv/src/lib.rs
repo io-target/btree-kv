@@ -1,8 +1,21 @@
 //! A key-value store: a B+tree, a log, and the rules that join them.
 //!
 //! ```text
-//! one device:   | superblock | log ring ............ | tree: slot A | slot B | pages ... |
+//! one device:   | superblock | its copy | log ring ............ | tree: slot A | slot B | pages ... |
 //! ```
+//!
+//! **The superblock** (blocks 0 and 1, the same bytes; written once):
+//!
+//! ```text
+//!  0 crc u32 (bytes 4 to header_len)  |  4 magic u32  |  8 version u32  | 12 header_len u32
+//! 16 id u64          | 24 compat u64     | 32 ro_compat u64  | 40 incompat u64
+//! 48 block_size u32  | 52 page_size u32  | 56 log_start u64  | 64 log_blocks u64
+//! 72 tree_start u64  | 80 checksum_type u8 (1: CRC-32C)      | 81 zero, to header_len (128)
+//! ```
+//!
+//! The three feature words are how the format changes from here on. A bit in `compat` is a feature a reader may
+//! ignore. A bit in `ro_compat` allows reading but not writing, and a bit in `incompat` allows neither. This code
+//! knows no bit and only opens stores for writing, so a store with an unknown bit in either of the last two is refused.
 //!
 //! * A **commit** applies a batch to the tree in memory and appends it to the log in one step, then waits until the
 //!   log record is durable. Apply order = LSN order = log order = replay order.
@@ -100,43 +113,104 @@ const DIRTY_LIMIT: usize = 2;
 const TICK: Duration = Duration::from_millis(10);
 
 const SB_MAGIC: u32 = 0x564b_5442; // "BTKV"
-const SB_VERSION: u32 = 1;
-const SB_LEN: usize = 40;
+/// Version 2: feature words, the place of the log and the tree, a copy in block 1. Version 1 is not read.
+const SB_VERSION: u32 = 2;
+/// Bytes of the superblock that this code writes; a later one may be longer, and says so in `header_len`.
+const SB_LEN: usize = 128;
+/// The blocks that hold the superblock and its copy.
+const SB_BLOCKS: u64 = 2;
+/// The feature bits this code knows.
+const SB_COMPAT: u64 = 0;
+const SB_RO_COMPAT: u64 = 0;
+const SB_INCOMPAT: u64 = 0;
+const SB_CRC32C: u8 = 1;
 
 /// Where the log ring and the tree lie on the device, in blocks.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     log: (u64, u64),
     tree: (u64, u64),
 }
 
 impl Layout {
+    /// The layout of a new store.
     fn of<D: Device>(dev: &D, cfg: Config) -> Result<Layout> {
         let geo = dev.geometry();
         let bs = geo.block_size as usize;
         if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
             return Err(Error::BadConfig("a page must be a whole number of device blocks"));
         }
-        let tree_start = 1 + cfg.log_blocks;
-        let Some(tree_blocks) = geo.blocks.checked_sub(tree_start).filter(|&b| b > 0) else {
+        let tree_start = SB_BLOCKS.checked_add(cfg.log_blocks);
+        let Some(tree) = tree_start.and_then(|start| Some((start, geo.blocks.checked_sub(start).filter(|&b| b > 0)?)))
+        else {
             return Err(Error::BadConfig("the log does not leave room for the tree"));
         };
         Ok(Layout {
-            log: (1, cfg.log_blocks),
-            tree: (tree_start, tree_blocks),
+            log: (SB_BLOCKS, cfg.log_blocks),
+            tree,
         })
     }
 }
 
-fn superblock(b: &mut [u8], cfg: Config) {
+fn superblock(b: &mut [u8], cfg: Config, lay: Layout) {
+    let block_size = b.len() as u32;
     b.fill(0);
     b[4..8].copy_from_slice(&SB_MAGIC.to_le_bytes());
     b[8..12].copy_from_slice(&SB_VERSION.to_le_bytes());
-    b[12..16].copy_from_slice(&(cfg.page_size as u32).to_le_bytes());
-    b[16..24].copy_from_slice(&cfg.log_blocks.to_le_bytes());
-    b[24..32].copy_from_slice(&cfg.id.to_le_bytes());
+    b[12..16].copy_from_slice(&(SB_LEN as u32).to_le_bytes());
+    b[16..24].copy_from_slice(&cfg.id.to_le_bytes());
+    b[24..32].copy_from_slice(&SB_COMPAT.to_le_bytes());
+    b[32..40].copy_from_slice(&SB_RO_COMPAT.to_le_bytes());
+    b[40..48].copy_from_slice(&SB_INCOMPAT.to_le_bytes());
+    b[48..52].copy_from_slice(&block_size.to_le_bytes());
+    b[52..56].copy_from_slice(&(cfg.page_size as u32).to_le_bytes());
+    b[56..64].copy_from_slice(&lay.log.0.to_le_bytes());
+    b[64..72].copy_from_slice(&lay.log.1.to_le_bytes());
+    b[72..80].copy_from_slice(&lay.tree.0.to_le_bytes());
+    b[80] = SB_CRC32C;
     let crc = crc32c(0, &b[4..SB_LEN]);
     b[0..4].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// True if `b` is a whole superblock: its checksum fits the length it states. Nothing else is looked at.
+fn superblock_whole(b: &[u8]) -> bool {
+    let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let len = u32_at(12) as usize;
+    b.len() >= SB_LEN
+        && u32_at(4) == SB_MAGIC
+        && (SB_LEN..=b.len()).contains(&len)
+        && u32_at(0) == crc32c(0, &b[4..len])
+}
+
+/// Read a whole superblock: the layout it gives for this device and configuration.
+fn read_superblock<D: Device>(b: &[u8], dev: &D, cfg: Config) -> Result<Layout> {
+    let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    if u32_at(8) != SB_VERSION {
+        return Err(Error::NotAStore("a superblock of another version"));
+    }
+    // `compat` is not looked at: that is what it is for
+    if u64_at(32) & !SB_RO_COMPAT != 0 || u64_at(40) & !SB_INCOMPAT != 0 || b[80] != SB_CRC32C {
+        return Err(Error::NotAStore("the store uses a feature this code does not know"));
+    }
+    let geo = dev.geometry();
+    let same = u64_at(16) == cfg.id
+        && u32_at(48) == geo.block_size
+        && u32_at(52) as usize == cfg.page_size
+        && u64_at(64) == cfg.log_blocks;
+    if !same {
+        return Err(Error::NotAStore("no superblock of this configuration"));
+    }
+    // the log and the tree are where the superblock says, if that is on the device
+    let (log_start, log_blocks, tree_start) = (u64_at(56), u64_at(64), u64_at(72));
+    let log_end = log_start.checked_add(log_blocks);
+    if log_start < SB_BLOCKS || log_end.is_none_or(|end| end > tree_start) || tree_start >= geo.blocks {
+        return Err(Error::NotAStore("the superblock does not fit the device"));
+    }
+    Ok(Layout {
+        log: (log_start, log_blocks),
+        tree: (tree_start, geo.blocks - tree_start),
+    })
 }
 
 /// What a checkpoint stores in the tree's root slot: the LSN it covers and where replay starts.
@@ -219,10 +293,13 @@ impl<D: Device + Clone> Store<D> {
         .await?;
         // the first checkpoint says: nothing to replay
         tree.checkpoint(&encode_meta(0, Position::START)).await?;
-        // the superblock last: a device is a store only once everything else is in place
-        let mut sb = dev.alloc(dev.geometry().block_size as usize);
-        superblock(sb.as_mut(), cfg);
-        dev.write_at(0, sb).await.0.map_err(Error::Io)?;
+        // the superblock last: a device is a store only once everything else is in place. The copy first: once
+        // block 0 is there, both are.
+        for block in (0..SB_BLOCKS).rev() {
+            let mut sb = dev.alloc(dev.geometry().block_size as usize);
+            superblock(sb.as_mut(), cfg, lay);
+            dev.write_at(block, sb).await.0.map_err(Error::Io)?;
+        }
         dev.sync().await.map_err(Error::Io)?;
         Ok(Store {
             tree,
@@ -241,15 +318,24 @@ impl<D: Device + Clone> Store<D> {
     ///
     /// `replay` is called for each record that is applied again, in LSN order, with the payload its batch carried.
     pub async fn open(dev: D, cfg: Config, mut replay: impl FnMut(Lsn, &[u8])) -> Result<Self> {
-        let lay = Layout::of(&dev, cfg)?;
         let bs = dev.geometry().block_size as usize;
-        let (r, got) = dev.read_at(0, dev.alloc(bs)).await;
-        r.map_err(Error::Io)?;
-        let mut want = vec![0; bs];
-        superblock(&mut want, cfg);
-        if got.as_ref()[..SB_LEN] != want[..SB_LEN] {
-            return Err(Error::NotAStore("no superblock of this configuration"));
+        if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
+            return Err(Error::BadConfig("a page must be a whole number of device blocks"));
         }
+        // block 0, or its copy if block 0 is damaged or cannot be read
+        let mut lay = Err(Error::NotAStore("no superblock"));
+        for block in 0..SB_BLOCKS {
+            let (r, got) = dev.read_at(block, dev.alloc_for_read(bs)).await;
+            match r {
+                Ok(()) if superblock_whole(got.as_ref()) => {
+                    lay = read_superblock(got.as_ref(), &dev, cfg);
+                    break;
+                }
+                Ok(()) => {}
+                Err(e) => lay = Err(Error::Io(e)),
+            }
+        }
+        let lay = lay?;
         let tcfg = bt_tree::Config {
             page_size: cfg.page_size,
             cache_pages: cfg.cache_pages,

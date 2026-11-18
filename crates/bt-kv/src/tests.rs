@@ -631,3 +631,104 @@ fn state_can_be_put_without_a_log_record() {
     let again = open(&Rc::new(d.restart()));
     assert_eq!(block_on(again.get(b"state")).unwrap().as_deref(), Some(&b"1"[..]));
 }
+
+/// Change the superblock in `block` with `edit` and give it a checksum that fits again.
+fn edit_superblock(d: &Dev, block: u64, edit: impl FnOnce(&mut [u8])) {
+    let (r, mut b) = block_on(d.read_at(block, d.alloc(512)));
+    r.unwrap();
+    let bytes: &mut [u8] = b.as_mut();
+    edit(bytes);
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let crc = crc32c(0, &bytes[4..len]);
+    bytes[0..4].copy_from_slice(&crc.to_le_bytes());
+    block_on(d.write_at(block, b)).0.unwrap();
+}
+
+#[test]
+fn a_store_with_a_damaged_superblock_opens_from_the_copy() {
+    let d = dev(21);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    block_on(s.commit(b)).unwrap();
+    drop(s);
+    let (r, first) = block_on(d.read_at(0, d.alloc(512)));
+    r.unwrap();
+    let (r, copy) = block_on(d.read_at(1, d.alloc(512)));
+    r.unwrap();
+    let (first, copy): (&[u8], &[u8]) = (first.as_ref(), copy.as_ref());
+    assert_eq!(first, copy, "block 1 is a copy of block 0");
+    for block in [0, 1] {
+        d.flip_byte(block, 60);
+        assert_eq!(block_on(open(&d).get(b"k")).unwrap().as_deref(), Some(&b"v"[..]));
+        d.flip_byte(block, 60);
+    }
+    d.flip_byte(0, 60);
+    d.flip_byte(1, 9);
+    let none = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(none, Err(Error::NotAStore(_))), "both damaged");
+}
+
+#[test]
+fn a_feature_bit_decides_whether_a_store_opens() {
+    let d = dev(22);
+    drop(create(&d));
+    // (offset of the feature word, whether a store with an unknown bit in it opens)
+    for (word, opens) in [(24, true), (32, false), (40, false)] {
+        for block in [0, 1] {
+            edit_superblock(&d, block, |b| b[word + 3] |= 0x10);
+        }
+        let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+        if opens {
+            r.unwrap();
+        } else {
+            assert!(matches!(r, Err(Error::NotAStore(_))), "word at {word}");
+        }
+        for block in [0, 1] {
+            edit_superblock(&d, block, |b| b[word + 3] &= !0x10);
+        }
+    }
+    // a later superblock may be longer, and may use the room that is zero today
+    edit_superblock(&d, 0, |b| {
+        b[12..16].copy_from_slice(&200u32.to_le_bytes());
+        b[150] = 7;
+    });
+    open(&d);
+    // another version, or another checksum, is refused, also when the copy is good: block 0 is whole and says so
+    edit_superblock(&d, 0, |b| b[8] = 3);
+    let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::NotAStore(_))));
+    edit_superblock(&d, 0, |b| (b[8], b[80]) = (2, 2));
+    let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::NotAStore(_))));
+}
+
+#[test]
+fn the_log_and_the_tree_are_where_the_superblock_says() {
+    let d = dev(23);
+    drop(create(&d));
+    let lay = Layout::of(&d, CFG).unwrap();
+    assert_eq!((lay.log, lay.tree.0), ((2, CFG.log_blocks), 2 + CFG.log_blocks));
+    let (r, b) = block_on(d.read_at(0, d.alloc(512)));
+    r.unwrap();
+    let b: &[u8] = b.as_ref();
+    assert_eq!(read_superblock(b, &d, CFG), Ok(lay));
+    // places that are not on the device, or that lie over each other, are refused without a panic
+    for (at, value) in [
+        (56, 1u64),
+        (56, u64::MAX),
+        (72, 5),
+        (72, 1 << 17),
+        (72, u64::MAX),
+        (64, u64::MAX),
+    ] {
+        let mut bad = b.to_vec();
+        bad[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        let cfg = Config {
+            log_blocks: u64::from_le_bytes(bad[64..72].try_into().unwrap()),
+            ..CFG
+        };
+        let r = read_superblock(&bad, &d, cfg);
+        assert!(matches!(r, Err(Error::NotAStore(_))), "{value} at {at}");
+    }
+}

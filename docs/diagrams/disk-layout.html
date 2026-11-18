@@ -25,7 +25,7 @@
     <div class="diagram-container">
     <svg viewBox="0 0 1000 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="disk-layout-title disk-layout-desc">
       <title id="disk-layout-title">The store on a device</title>
-      <desc id="disk-layout-desc">One device holds a superblock in block 0, then the log ring of units, then the tree area whose first two pages are root slots A and B and whose other pages hold tree, delta, directory and bitmap pages.</desc>
+      <desc id="disk-layout-desc">One device holds a superblock in block 0 and its copy in block 1, then the log ring of units, then the tree area whose first two pages are root slots A and B and whose other pages hold tree, delta, directory, bitmap and change list pages.</desc>
       <defs>
         <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/></pattern>
       </defs>
@@ -39,12 +39,14 @@
 
       <!-- superblock -->
       <rect x="72" y="104" width="152" height="204" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-      <text x="88" y="132" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">BLOCK 0</text>
+      <text x="88" y="132" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">BLOCKS 0 AND 1</text>
       <text x="88" y="160" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif">Superblock</text>
       <text x="88" y="184" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">page size</text>
       <text x="88" y="200" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">log size</text>
       <text x="88" y="216" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">store id</text>
-      <text x="88" y="284" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">written once</text>
+      <text x="88" y="232" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">feature bits</text>
+      <text x="88" y="248" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">log, tree start</text>
+      <text x="88" y="284" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">once, two copies</text>
 
       <!-- level 2: the log ring -->
       <rect x="240" y="104" width="296" height="204" rx="8" fill="rgba(45,49,66,0.025)" stroke="#4f5d75" stroke-width="1"/>
@@ -74,8 +76,8 @@
       <text x="688" y="202" fill="#bf4520" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">page 1</text>
       <rect x="736" y="152" width="176" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
       <text x="824" y="178" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Pages 2 and up</text>
-      <text x="824" y="196" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">tree · delta</text>
-      <text x="824" y="210" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">directory · bitmap</text>
+      <text x="824" y="196" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">tree · delta · directory</text>
+      <text x="824" y="210" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">bitmap · change list</text>
       <text x="568" y="252" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">a page is 4, 8, 16 or 32 KiB</text>
       <text x="568" y="268" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">address = page number in this area</text>
       <text x="568" y="284" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">written at every checkpoint</text>

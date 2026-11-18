@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 1000 492" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="disk-pointers-title disk-pointers-desc" id="disk-pointers-root">
       <title id="disk-pointers-title">What names what on the device</title>
-      <desc id="disk-pointers-desc">The root slot names the root page, the first bitmap page, the first delta directory page and the place in the log where replay starts; a page names its children, the directory names delta pages, and a delta entry names the leaf version it applies to.</desc>
+      <desc id="disk-pointers-desc">The root slot names the root page, the first bitmap page and the newest page of its change lists, the first delta directory page and the place in the log where replay starts; a page names its children, the directory names delta pages, and a delta entry names the leaf version it applies to.</desc>
       <defs>
       <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
       #disk-pointers-root { --color-paper:#f5f5f5; --color-ink:#2d3142; --color-muted:#4f5d75; --color-accent:#bf4520;
@@ -48,8 +48,8 @@
       <text x="448" y="88" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">interior, or one leaf</text>
 
       <rect x="432" y="144" width="168" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-      <text x="448" y="168" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Bitmap pages</text>
-      <text x="448" y="184" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">each names the next</text>
+      <text x="448" y="168" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Bitmap, change lists</text>
+      <text x="448" y="184" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">each page names the next</text>
 
       <rect x="432" y="256" width="168" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
       <text x="448" y="280" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Delta directory</text>

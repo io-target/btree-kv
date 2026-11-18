@@ -497,7 +497,7 @@ once, into the device buffer of its unit, when the unit is written.
 `bt-kv` joins the tree and the log. Neither knows the other.
 
 ```
- one device:   | superblock | log ring ............ | tree: slot A | slot B | pages ... |
+ one device:   | superblock | its copy | log ring ............ | tree: slot A | slot B | pages ... |
                  block 0      a Slice                 a Slice
 ```
 
@@ -2377,6 +2377,7 @@ none to keep.
 |---|---|---|---|
 | Bitmap | Written whole at every checkpoint | A list of what changed; the whole bitmap when the lists are as long | 36.1 |
 | Root slot | Version 2, 84 bytes | Version 3, 128 bytes: the change lists, a word of feature bits, room | 36.2 |
+| Superblock | Version 1, 40 bytes, one copy | Version 2, 128 bytes, in blocks 0 and 1: three words of feature bits, where the log and the tree start, room | 36.3 |
 
 ### 36.1 The bitmap is written as change lists
 
@@ -2464,3 +2465,47 @@ that belongs to `bt-kv` (section 36.3).
 
 Tests: slots of versions 1, 2 and 4 and slots with a feature bit are
 refused; the room after the header is not looked at.
+
+### 36.3 Superblock, version 2
+
+The fields are in [`disk-format.md`](disk-format.md) section 3. What
+changed, and why:
+
+| Change | Why | Seen in |
+|---|---|---|
+| Three words of feature bits: `compat`, `ro_compat`, `incompat` | One version number can only say "newer". A bit says which change, and its word says what old code may still do | ext4, XFS, btrfs |
+| `header_len`, and zero bytes up to 128 | A field can be added without moving the others. The checksum covers the length the superblock states | |
+| A copy in block 1 | Block 0 was the one block whose loss lost the store. The copy is at a fixed early block, so it need not move if the store grows | Every file system keeps more than one |
+| `log_start`, `log_blocks`, `tree_start` | The store says where its parts are. Open takes them from the superblock, not from arithmetic on the `Config` | |
+| `block_size`, `checksum_type` | The store says what it was made with | |
+
+| A bit this code does not know, in | Open |
+|---|---|
+| `compat` | Goes on |
+| `ro_compat` | Refused: there is no read-only open yet |
+| `incompat` | Refused |
+
+No bit is defined, and no field is written "for later" with a value
+that readers must then carry for ever: spare bytes are zero and mean
+nothing.
+
+```
+ create:  ... log, tree, two checkpoints ...   then block 1, block 0, sync
+ open:    block 0 whole (magic, checksum)?   yes -> use it      no, or not readable -> block 1
+          then: version, feature bits, checksum type, the caller's Config, places inside the device
+```
+
+A block 0 that is whole but says another version or an unknown feature
+is refused even when block 1 would pass: the copy is there for damage.
+
+**Not done, and why it can wait.** The research also proposed a count
+of units in every reference and a flags byte in every page header.
+Neither has a use yet, and each would be read by nobody today. With the
+feature bits they are no longer a reason to break the format now: the
+change that needs one sets a bit.
+
+Tests: block 1 equals block 0; with either damaged the store opens, with
+both it is not a store; an unknown bit in `compat` opens, in the other
+two words it is refused; a longer `header_len` opens; another version or
+checksum type is refused; places outside the device or over each other
+are refused without a panic.

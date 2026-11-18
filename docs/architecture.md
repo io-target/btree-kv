@@ -40,8 +40,8 @@ graph TD
 ```
  one device, in blocks:
 
- | superblock | log ring ................... | tree area ................................ |
-   block 0      a Slice (log_blocks)           a Slice (the rest)
+ | superblock, copy | log ring ................... | tree area ................................ |
+   blocks 0 and 1     a Slice (log_blocks)           a Slice (the rest)
 
  the tree area, in pages:
 
@@ -51,7 +51,7 @@ graph TD
 
 | Part | Holds | Written |
 |---|---|---|
-| Superblock | Magic, version, page size, log size, store id, checksum | Once, at `create` |
+| Superblock | Magic, version, feature bits, block and page size, store id, where the log and the tree start, checksum. Block 1 is a copy | Once, at `create` |
 | Log ring | Units: header + records + padding to a whole block | At every commit group |
 | Root slot A / B | Checkpoint number, root page, height, bitmap head, change list head, delta directory, caller meta | Last step of a checkpoint; number `n` goes to slot `n & 1` |
 | Tree page | Slotted leaf or interior page; 8 KiB by default | At a checkpoint, to a new address |
@@ -189,7 +189,7 @@ Details: [`design.md`](design.md) sections 6.3, 8, 11 and 19 to 22.
 ## 6. Recovery
 
 ```
- open:   superblock matches the configuration?
+ open:   superblock (or its copy) whole, no unknown feature, matches the configuration?
          tree = the valid root slot with the greater number     (its meta: L, and where replay starts)
          log  = replay from that start, following the chain of unit checksums
          for each record with LSN > L:   decode -> replay hook(lsn, payload) -> tree.apply

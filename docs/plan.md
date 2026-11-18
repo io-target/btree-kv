@@ -136,7 +136,7 @@ The base is the "best-fit design" of the requirement note, section 7.
 | Page | One size set at format time (default 8 KiB, 4 to 32 KiB). Slotted. Header: checksum, own address, LSN, format version |
 | Range delete | Unlink whole subtrees; read only the two edge paths; free the rest later |
 | Cache | A fixed page budget, CLOCK eviction, pages loaded by a scan go first |
-| Layout | Superblock, root slots A and B, WAL ring, page area. Fixed size in the base |
+| Layout | Superblock and its copy, WAL ring, then the page area with root slots A and B. The superblock says where the two start. Fixed size in the base |
 | Page allocator | A bitmap in memory. Each checkpoint saves what changed in it, and the whole bitmap when those lists are as long (`design.md` 36.1). A freed page is reusable only after the root slot is durable |
 
 ### 5.1 Async, and the one rule that keeps it correct

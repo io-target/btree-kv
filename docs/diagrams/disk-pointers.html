@@ -25,7 +25,7 @@
     <div class="diagram-container">
     <svg viewBox="0 0 1000 492" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="disk-pointers-title disk-pointers-desc">
       <title id="disk-pointers-title">What names what on the device</title>
-      <desc id="disk-pointers-desc">The root slot names the root page, the first bitmap page, the first delta directory page and the place in the log where replay starts; a page names its children, the directory names delta pages, and a delta entry names the leaf version it applies to.</desc>
+      <desc id="disk-pointers-desc">The root slot names the root page, the first bitmap page and the newest page of its change lists, the first delta directory page and the place in the log where replay starts; a page names its children, the directory names delta pages, and a delta entry names the leaf version it applies to.</desc>
       <defs>
         <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/></pattern>
         <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
@@ -67,8 +67,8 @@
       <text x="448" y="88" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">interior, or one leaf</text>
 
       <rect x="432" y="144" width="168" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-      <text x="448" y="168" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Bitmap pages</text>
-      <text x="448" y="184" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">each names the next</text>
+      <text x="448" y="168" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Bitmap, change lists</text>
+      <text x="448" y="184" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">each page names the next</text>
 
       <rect x="432" y="256" width="168" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
       <text x="448" y="280" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Delta directory</text>
