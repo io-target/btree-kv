@@ -22,6 +22,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings   # with th
 cargo test --workspace --all-features
 cargo test -p bt-io a_crash_tears        # one test, by a part of its name
 cargo run --release -p bt-kv --example bench
+cargo run --release -p bt-uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
 CI (`.github/workflows/ci.yml`) runs the first three. All must pass

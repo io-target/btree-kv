@@ -1444,3 +1444,37 @@ drops them; a write through a view puts the right bytes on the device in
 all four modes; a read into a view and a change of a view leave the
 shared bytes as they were; bytes that are not aligned or not whole
 blocks give `None`. CI runs lints and tests with the feature on and off.
+
+## 27. The benchmark on a real device (22)
+
+The benchmark of section 18 is now one piece of code for any device and
+any executor (`crates/bt-kv/examples/common`), with two front ends:
+
+| Example | Device | Executor | Updates per second mean |
+|---|---|---|---|
+| `cargo run --release -p bt-kv --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
+| `cargo run --release -p bt-uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
+
+Two things the real front end needed:
+
+- `UringDevice` no longer wakes its own task while a request is in
+  flight. That kept a waiting executor from ever sleeping. The
+  completion wakes the task; an executor that only polls comes back by
+  itself.
+- A clock of real time, whose sleeps are looked at whenever the device
+  completes something.
+
+Both print, to stderr, the seconds each phase took.
+
+**State of the numbers.** The run was checked on a file in memory
+(tmpfs) with direct I/O: it works, bytes per update are as on the
+simulated device, and the log writes fewer bytes per update (1180 to
+1404 against 1460 to 1533), because commits that wait for the device
+share log units. A run on the NVMe drive of the test host is **not done
+yet**: the host was not reachable. No number in this document is from a
+real drive.
+
+**Found on the way.** `Tree::check` on a tree that is not in memory took
+500 seconds here: it starts its walk again after every page it loads, so
+its cost grows with the square of the tree. It is a tool for tests, and
+the benchmark no longer calls it, but it should load pages as it goes.

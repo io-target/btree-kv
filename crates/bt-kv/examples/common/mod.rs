@@ -1,0 +1,156 @@
+//! The write-cost benchmark, for any device and any executor. See `bench.rs` here and in `bt-uring`.
+
+use bt_io::sim::Rng;
+use bt_io::{Clock, Device};
+use bt_kv::{Config, Stats, Store};
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+const OBJECTS: u64 = 200_000;
+const UPDATES: u64 = 200_000;
+/// A 4 KiB overwrite in the reference store changes about three records of about this size together.
+const VALUE: usize = 200;
+/// The device: 2 GiB of 4 KiB blocks.
+pub const BLOCK: u32 = 4096;
+pub const BLOCKS: u64 = 1 << 19;
+
+pub type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+/// What runs the tasks of the benchmark: the test executor on the simulated device, one that waits for the kernel on a
+/// real one.
+pub trait Runner {
+    type Clock: Clock;
+    fn clock(&self) -> Self::Clock;
+    /// Run the tasks until all are done.
+    fn run(&self, tasks: Vec<Task<'_>>);
+    fn block_on<T>(&self, f: impl Future<Output = T>) -> T;
+}
+
+fn key(kind: u8, id: u64) -> [u8; 9] {
+    let mut k = [kind; 9];
+    k[1..].copy_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// Run `updates` commits of three puts each from eight tasks, with the background task. `pick` chooses the object.
+fn run<D: Device + Clone>(
+    store: &Store<D>,
+    runner: &impl Runner,
+    updates: u64,
+    pick: &dyn Fn(&mut Rng) -> u64,
+) -> (Stats, f64, u64) {
+    let clock = runner.clock();
+    let before = store.stats();
+    let payload = Cell::new(0u64);
+    let left = Cell::new(8);
+    let start = Instant::now();
+    let mut tasks: Vec<Task<'_>> = vec![Box::pin(store.run(&clock))];
+    for task in 0..8 {
+        let (payload, left) = (&payload, &left);
+        tasks.push(Box::pin(async move {
+            let mut rng = Rng::new(task);
+            for _ in 0..updates / 8 {
+                let id = pick(&mut rng);
+                let mut b = store.batch(&[]);
+                for kind in *b"aeo" {
+                    b.put(&key(kind, id), &[kind; VALUE]);
+                }
+                payload.set(payload.get() + b.as_bytes().len() as u64);
+                store.commit(b).await.unwrap();
+            }
+            left.set(left.get() - 1);
+            if left.get() == 0 {
+                store.checkpoint().await.unwrap();
+                store.stop();
+            }
+        }));
+    }
+    runner.run(tasks);
+    let (after, secs) = (store.stats(), start.elapsed().as_secs_f64());
+    let d = Stats {
+        freeze_max_micros: after.freeze_max_micros,
+        page_reads: after.page_reads - before.page_reads,
+        tree_bytes: after.tree_bytes - before.tree_bytes,
+        log_bytes: after.log_bytes - before.log_bytes,
+    };
+    (d, secs, payload.get())
+}
+
+/// The whole benchmark. `make` gives a fresh, empty device of [`BLOCKS`] blocks and what runs tasks on it; it is
+/// called once for each cache size. `rate`: the heading of the updates-per-second column.
+pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)) {
+    // the cap of the delta chains in MiB: `BT_DELTA_CAP_MB=0` turns leaf deltas off
+    let cap_mb: usize = std::env::var("BT_DELTA_CAP_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    eprintln!("delta cap: {cap_mb} MiB");
+    println!("| Run | Cache | {rate} | Payload B | Log B | Tree B | Tree / payload | Page reads |");
+    println!("|---|---|---|---|---|---|---|---|");
+    // a rank with most of the weight on a small part of the objects
+    let skew =
+        |rng: &mut Rng| ((rng.below(1 << 20) as f64 / (1u64 << 20) as f64).powi(8) * OBJECTS as f64) as u64 % OBJECTS;
+    let uniform = |rng: &mut Rng| rng.below(OBJECTS);
+    for (label, cache_pages) in [("larger than the tree", 1 << 16), ("a quarter of the tree", 0)] {
+        let (dev, runner) = make();
+        let phase = Cell::new(Instant::now());
+        // where the time of the whole run goes, the parts that are not measured as updates included
+        let lap = |what: &str| {
+            eprintln!(
+                "  [{what}: {:.1} s]",
+                phase.replace(Instant::now()).elapsed().as_secs_f64()
+            )
+        };
+        let mut cfg = Config {
+            page_size: 8192,
+            cache_pages: 1 << 16,
+            delta_cap: cap_mb << 20,
+            log_blocks: 1 << 14,
+            id: 1,
+            checkpoint_interval: Duration::from_secs(5),
+        };
+        let next = Cell::new(0);
+        let create = |_: &mut Rng| {
+            next.set(next.get() + 1);
+            next.get() - 1
+        };
+        let report = |name: &str, (d, secs, payload): (Stats, f64, u64), n: u64| {
+            let per = |x: u64| x / n;
+            let ratio = d.tree_bytes as f64 / payload as f64;
+            let reads = d.page_reads as f64 / n as f64;
+            let rate = n as f64 / secs / 1000.0;
+            let (p, l, t) = (per(payload), per(d.log_bytes), per(d.tree_bytes));
+            println!("| {name} | {label} | {rate:.0} K | {p} | {l} | {t} | {ratio:.1} | {reads:.2} |");
+        };
+        let empty = {
+            let store = runner.block_on(Store::create(dev.clone(), cfg)).unwrap();
+            let empty = store.free_pages();
+            if cache_pages != 0 {
+                report("Create", run(&store, &runner, OBJECTS, &create), OBJECTS);
+            } else {
+                run(&store, &runner, OBJECTS, &create);
+            }
+            empty
+        };
+        lap("create");
+        if cache_pages == 0 {
+            // size the cache from the tree as it is: a quarter of its pages
+            let store = runner.block_on(Store::open(dev.clone(), cfg, |_, _| {})).unwrap();
+            cfg.cache_pages = ((empty - store.free_pages()) / 4).max(64) as usize;
+            lap("open");
+        }
+        let store = runner.block_on(Store::open(dev, cfg, |_, _| {})).unwrap();
+        lap("open");
+        report("Overwrite, uniform", run(&store, &runner, UPDATES, &uniform), UPDATES);
+        lap("uniform");
+        report("Overwrite, skewed", run(&store, &runner, UPDATES, &skew), UPDATES);
+        lap("skewed");
+        eprintln!(
+            "  delta pages, chain bytes, chains not folded: {:?}; longest freeze: {} us",
+            store.delta_stats(),
+            store.stats().freeze_max_micros
+        );
+    }
+}

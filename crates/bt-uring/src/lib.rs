@@ -386,9 +386,8 @@ impl UringDevice {
             let mut slots = self.slots.borrow_mut();
             let slot = slots.get_mut(&id).expect("the slot of a request in flight");
             let Some(result) = slot.result else {
+                // the completion wakes the task; an executor that only polls comes back by itself
                 slot.waker = Some(cx.waker().clone());
-                // an executor that only polls: make sure this task is polled again
-                cx.waker().wake_by_ref();
                 return Poll::Pending;
             };
             let slot = slots.remove(&id).expect("the slot");
