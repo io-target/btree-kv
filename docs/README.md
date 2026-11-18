@@ -92,6 +92,7 @@ that this engine was modelled on. From [`design.md`](design.md) section
 |---|---|---|
 | [`getting-started.md`](getting-started.md) | Build, test, a first program, the API, configuration | 10 min |
 | [`architecture.md`](architecture.md) | Crates, on-disk layout, how a commit, checkpoint and recovery flow | 15 min |
+| [`disk-format.md`](disk-format.md) | Every structure on the device, field by field, with a dumped store | 15 min |
 | [`code-map.md`](code-map.md) | Which file does what, and a reading order through the code | 15 min |
 | [`contributing.md`](contributing.md) | The rules every change must keep, tests, commit style | 10 min |
 | [`glossary.md`](glossary.md) | The words used in the code and the docs | look-up |

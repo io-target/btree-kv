@@ -1,0 +1,631 @@
+# On-disk format
+
+Every structure the store writes to a device: its name, why it is
+there, what each field means, and how it is used.
+
+The rules behind the formats are in [`design.md`](design.md). The big
+picture is in [`architecture.md`](architecture.md).
+
+## 1. The device at a glance
+
+![One device: a superblock, the log ring of units, and the tree area with root slots A and B and the pages](diagrams/disk-layout.png)
+
+| Region | Where (blocks) | Unit | Owner |
+|---|---|---|---|
+| Superblock | 0 | 1 block | `bt-kv` |
+| Log ring | 1 to `log_blocks` | block | `bt-wal` |
+| Tree area | `1 + log_blocks` to the end | page | `bt-tree` |
+
+The log and the tree each see their region through a `Slice`: a range of
+a device that starts at block 0 of its own. So every block number inside
+the log, and every page address inside the tree, is **relative to its
+region**.
+
+### 1.1 All structures
+
+| # | Structure | Region | Size | Magic | Code | Written |
+|---|---|---|---|---|---|---|
+| 3 | Superblock | Block 0 | 40 bytes in 1 block | `BTKV` | `bt-kv/src/lib.rs` | Once, at create |
+| 4 | Log unit | Log ring | 1 to 64 blocks | `BTWU` | `bt-wal/src/lib.rs` | At each commit group |
+| 5 | Batch | Inside a log record | Variable | none | `bt-tree/src/batch.rs` | With its unit |
+| 6 | Tree page | Tree area, page 2 and up | 1 page | `0xb7ee` | `bt-tree/src/page.rs` | At a checkpoint |
+| 7 | Root slot | Tree area, page 0 and 1 | 1 page | `BTRS` | `bt-tree/src/meta.rs` | Last write of a checkpoint |
+| 8 | Bitmap page | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/meta.rs` | At a checkpoint |
+| 9 | Delta directory page | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | When the set of delta pages changed |
+| 10 | Delta page | Tree area, page 2 and up | 1 page | `BTDP` | `bt-tree/src/delta.rs` | At a checkpoint |
+
+The first column is the section of this file.
+
+## 2. Rules all formats share
+
+| Rule | Detail |
+|---|---|
+| Byte order | Little-endian, everywhere |
+| Checksum | CRC-32C (Castagnoli), in bytes 0 to 3, over the bytes from 4 on |
+| Magic | Right after the checksum. A four-letter magic reads as text in a hex dump |
+| Own address | Tree, bitmap, directory and delta pages store the address they were written to. One that landed elsewhere fails. Root slots, log units and the superblock do not: they are found by place or by chain |
+| Named by address **and** checksum | A reference holds the checksum the target must have. An old but valid image at that address fails |
+| Unused bytes | Zero, except inside a tree page: its gap and the holes of its heap may hold old entry bytes. They are covered by the checksum and never read |
+| Bad bytes | An error (`Corrupt`, `NotAStore`), never a panic |
+
+Three units of size:
+
+| Unit | Meaning | Example |
+|---|---|---|
+| Block | The device's unit of transfer | 4096 bytes |
+| Page | `page_size` bytes: a power of two from 4 to 32 KiB, a whole number of blocks, at most one device transfer | 8192 bytes = 2 blocks |
+| Address | A page number inside the tree area | Address 6 = block `6 * 2` of the tree area |
+
+```
+ device block of a tree page  =  1 + log_blocks + address * (page_size / block_size)
+ device block of a log block  =  1 + block
+```
+
+`ChildRef` is the name for "address `u64` + checksum `u32`" (12 bytes).
+It appears in interior pages, the root slot, bitmap pages, directory
+entries and delta entries.
+
+The size of the device is not stored in the superblock. The tree area
+is every block after the log; blocks that do not fill a last page are
+not used.
+
+## 3. Superblock
+
+**Why.** It says "this device is a store, with this geometry". Opening a
+device that holds something else, or a store of another configuration,
+must fail before anything is read.
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `crc` | CRC-32C of bytes 4 to 39 |
+| 4 | 4 | `magic` | `0x564b5442`, the bytes `BTKV` |
+| 8 | 4 | `version` | 1 |
+| 12 | 4 | `page_size` | Bytes per tree page |
+| 16 | 8 | `log_blocks` | Blocks of the log ring |
+| 24 | 8 | `id` | The store id: a number that is new for every format |
+| 32 | 8 | | Zero |
+
+The rest of block 0 is zero.
+
+| Use | What happens |
+|---|---|
+| `Store::create` | Written **last**, then `sync`. A device is a store only once everything else is in place. By then two checkpoints exist: the tree's own first one (slot B, `seq` 1, no meta) and the store's (slot A, `seq` 2, meta "nothing to replay") |
+| `Store::open` | The first 40 bytes must equal the superblock made from the caller's `Config`. Else `NotAStore` |
+| A change of `page_size`, `log_blocks` or `id` | Open fails. `cache_pages`, `delta_cap` and `checkpoint_interval` are not stored and may change |
+
+## 4. The log ring: units and records
+
+**Why.** A commit must be durable with one small sequential write. The
+log holds what was committed since the last checkpoint. It knows nothing
+about what a record means.
+
+```
+ the ring:   | unit | unit | unit | ......... free ......... | unit | unit |
+                             head ^ (next write)        tail ^ (oldest live)
+
+ a unit:     | header, 40 bytes | record | record | ... | zero padding to a whole block |
+ a record:   | len u32 | bytes |
+```
+
+### 4.1 Unit header
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `crc` | CRC-32C of bytes 4 to `40 + bytes`: header and records, not the padding |
+| 4 | 4 | `magic` | `0x55575442`, the bytes `BTWU` |
+| 8 | 8 | `log id` | The store id. A unit of an earlier store on this device is not ours |
+| 16 | 8 | `first lsn` | LSN of the first record in this unit |
+| 24 | 4 | `records` | Number of records |
+| 28 | 4 | `bytes` | Bytes of all records, with their length fields |
+| 32 | 4 | `prev crc` | The `crc` of the unit before this one |
+| 36 | 4 | `flags` | Bit 0: a pad unit |
+
+| Rule | Why |
+|---|---|
+| One unit is one device write | A torn unit fails its checksum: it is simply not a unit |
+| Units are chained by `first lsn` and `prev crc` | Replay stops at the first block that is not the next unit. Old bytes left in the ring are never taken for it |
+| A unit never wraps round the end of the ring | Reading needs no second I/O |
+| A **pad unit** fills the rest of the ring when the next unit does not fit | `records` and `bytes` are 0; `first lsn` is the LSN of the next record. Only its first block is written. The next unit goes to block 0 and chains to the pad |
+| A unit is at most 64 blocks (or the device's largest transfer) | This bounds the largest record |
+| A unit covers `ceil((40 + bytes) / block_size)` blocks | The next unit starts at the block after them |
+| The records fill `bytes` exactly | A unit whose records end early or late is not a unit |
+| The ring holds at least four units of the largest size; a block is at least 512 bytes | Else the log refuses the device. With 64-block units that is 256 blocks |
+| An LSN is a record's number: 1, 2, 3, ... | It is not stored per record: `first lsn` plus the position in the unit gives it |
+
+### 4.2 Position
+
+A `Position` is where replay can start. It is not a structure of its own
+on the device; it is stored inside the root slot (section 7.2).
+
+| Field | Meaning |
+|---|---|
+| `block` | Block of the ring where a unit starts |
+| `lsn` | The `first lsn` that unit must have |
+| `prev_crc` | The `prev crc` that unit must have |
+
+A new log starts at block 0, LSN 1, `prev_crc` 0.
+
+### 4.3 Use cases
+
+| Case | What the log does |
+|---|---|
+| One commit | `append` takes the record; `durable` writes one unit with it, then `sync` |
+| 40 commits at once | Records that arrive while a unit is being written go out together in the next unit: group commit |
+| Checkpoint done | `release(position)`: units before it are free. Nothing is written |
+| Restart | Read the unit at the stored position; check magic, id, `first lsn`, `prev crc`, checksum; deliver its records; go to the next unit; stop at the first mismatch |
+| Crash in the middle of a unit write | Its checksum fails. Replay ends at the unit before: a prefix of what was appended |
+
+## 5. Batch: the content of a log record
+
+**Why.** A batch is encoded once, while the caller adds operations. The
+tree is changed from these bytes and the log stores these same bytes. So
+live apply and replay read one format.
+
+```
+ | payload_len u32 | payload | op | op | ... |
+```
+
+| Op | Tag | Layout |
+|---|---|---|
+| Put | 1 | `1` · `klen u32` · `vlen u32` · key · value |
+| Delete | 2 | `2` · `klen u32` · key |
+| Range delete | 3 | `3` · `start_len u32` · `end_len u32` · start · end (end excluded) |
+
+| Field | Meaning |
+|---|---|
+| `payload` | Opaque bytes of the caller. At replay they go to the replay hook, in LSN order |
+| The ops | Applied in order, all or nothing |
+
+There is no checksum and no magic: the unit's checksum covers it.
+`decode` still checks that every op parses, and gives `BadBatch` if not.
+
+| Case | What happens |
+|---|---|
+| `store.commit(batch)` | The batch bytes become one record |
+| Recovery | Each record with an LSN above the checkpoint's is decoded and applied through the same `apply` |
+| A caller's allocator | Its "blocks taken, blocks freed" travel as the payload and come back at replay |
+
+## 6. Tree page
+
+**Why.** One slotted image serves as leaf and as interior page. The bytes
+in memory are the bytes on the device, so a page is read and written
+with no encoding step.
+
+```
+ 0                                32          32+plen
+ +--------------------------------+-----------+----------------+ ... gap ... +------------------+
+ | header                         | prefix    | slots, u16 each|             | heap of entries   |
+ +--------------------------------+-----------+----------------+             +------------------+
+                                               sorted by key ->               <- grows down from the page end
+                                                                              ^ heap_lo
+```
+
+### 6.1 Header (32 bytes)
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `crc` | CRC-32C of bytes 4 to the end of the page |
+| 4 | 2 | `magic` | `0xb7ee` |
+| 6 | 1 | `version` | 2. Version 1 is the same page without a prefix |
+| 7 | 1 | `kind` | 1 leaf, 2 interior |
+| 8 | 1 | `level` | 0 for a leaf; an interior page is one above its children |
+| 9 | 1 | `plen` | Length of the prefix, 0 to 255. Always 0 in an interior page |
+| 10 | 2 | `nslots` | Number of entries |
+| 12 | 2 | `heap_lo` | Offset of the lowest entry byte. The gap ends here |
+| 14 | 2 | `frag` | Bytes of holes inside the heap, left by removed entries |
+| 16 | 8 | `lsn` | The number of the checkpoint that wrote this page |
+| 24 | 8 | `self_addr` | The address this page was written to |
+
+`lsn` is the field's name in the code. It holds the checkpoint number,
+so the same content written later at the same address gets another
+checksum. Delta entries rely on that (section 10).
+
+`crc`, `version`, `lsn` and `self_addr` are set by `seal`, right before
+the write.
+
+### 6.2 Body
+
+| Part | Layout | Meaning |
+|---|---|---|
+| Prefix | `plen` bytes | The first bytes that **all** keys of this leaf share, stored once |
+| Slot `i` | `u16` | Offset of entry `i`. Slots are in key order: a search is a binary search over them |
+| Leaf entry | `klen u16` · `vlen u16` · key suffix · value | The key is prefix + suffix |
+| Interior entry | `klen u16` · key · `child addr u64` · `child crc u32` | A whole key, and a `ChildRef` |
+
+How an interior page routes: entry `i` leads to the child that holds
+every key from its own key up to the key of entry `i + 1`. Entry 0 also
+takes every smaller key (its key is often empty).
+
+### 6.3 Limits
+
+| Item | Limit | With 8 KiB pages |
+|---|---|---|
+| Key | `page_size / 8` | 1024 bytes |
+| Key plus value | `page_size / 4 - 32` | 2016 bytes |
+| Prefix | 255 bytes | |
+
+The entry limit is a little under a quarter page so that an insert
+always fits after one split.
+
+### 6.4 Use cases
+
+| Case | What happens on the page |
+|---|---|
+| `get("obj/00007")` in a leaf with prefix `obj/000` | Strip the prefix, binary search for `07`, hand out the value in place |
+| A key that does not start with the prefix | It is below all keys or above all keys of the leaf; one compare says which |
+| Insert | The entry goes to the heap, its slot is put in order. If the gap is too small but `frag` is not, the entries are moved together first |
+| Split | The upper half moves to a new page. Each half then gets the longest prefix of its own keys |
+| Remove | The slot goes; the entry's bytes stay in the heap as a hole, counted in `frag` |
+| Load from the device | `validate`: checksum, magic, version, own address, kind against level, no prefix in an interior or version 1 page, slots and heap not overlapping, `frag` inside the heap, every entry inside the heap, every key within the key limit, keys in strict order, an interior page not empty. Then the checksum must equal the one in the parent's entry, and the level the one the parent expects |
+
+## 7. Root slot
+
+**Why.** A checkpoint writes many pages to new addresses. One last small
+write must switch from the old tree to the new one, and a torn write of
+it must leave the old tree usable. Two slots, written in turn, do that.
+
+Checkpoint number `n` is written to page `n & 1` of the tree area. At
+open, the valid slot with the greater `seq` wins.
+
+### 7.1 Fields
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `crc` | CRC-32C of bytes 4 to the end of the page |
+| 4 | 4 | `magic` | `0x53525442`, the bytes `BTRS` |
+| 8 | 4 | `version` | 2 |
+| 12 | 4 | `page_size` | Must equal the page size in use |
+| 16 | 8 | `seq` | The checkpoint number. It counts up by one |
+| 24 | 8 | `root addr` | Address of the root page |
+| 32 | 4 | `root crc` | Checksum the root page must have |
+| 36 | 4 | `height` | Levels of the tree; 1 when the root is a leaf. 1 to 255 |
+| 40 | 8 | `pages` | Pages of the tree area, fixed at format. At open it must equal what the device gives |
+| 48 | 8 | `bitmap addr` | First page of the bitmap chain |
+| 56 | 4 | `bitmap crc` | Its checksum |
+| 60 | 4 | `bitmap pages` | Length of the bitmap chain |
+| 64 | 4 | `meta_len` | Bytes of caller meta, at most 256 |
+| 68 | 8 | `delta directory addr` | First page of the delta directory; 0 if there is none |
+| 76 | 4 | `delta directory crc` | Its checksum |
+| 80 | 4 | `delta directory pages` | Length of the directory chain; 0 if there are no delta pages |
+| 84 | `meta_len` | `meta` | Opaque bytes of the caller of the tree |
+
+A version 1 slot has no delta directory: its meta starts at offset 68.
+It is read as "no delta pages". Version 0 and versions above 2 are
+refused.
+
+### 7.2 The meta that `bt-kv` stores
+
+The tree does not look inside `meta`. The store keeps 28 bytes there:
+which log records the checkpoint already holds, and where replay starts.
+
+| Offset in meta | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 8 | `lsn` | The last batch that is in this checkpoint's tree |
+| 8 | 8 | `position.block` | Block of the log ring where replay starts |
+| 16 | 8 | `position.lsn` | `first lsn` of the unit there |
+| 24 | 4 | `position.prev_crc` | `prev crc` of the unit there |
+
+This is the one place where the tree's format carries a fact about the
+log, and the tree does not know it.
+
+The store needs exactly these 28 bytes, else open fails with
+`NotAStore`. Because of group commit the unit at the position may also
+hold records at or below `lsn`. Replay skips them: it applies only
+records with a greater LSN.
+
+### 7.3 Use cases
+
+| Case | What happens |
+|---|---|
+| Checkpoint | Tree pages, delta pages, directory and bitmap are written and synced. The log is made durable up to `lsn`. **Then** the slot is written and synced |
+| Checkpoint with nothing changed | Only the slot is written. It names the same root, bitmap and directory as the other slot, with a new `seq` and meta |
+| Crash before the slot write | The other slot is the newest valid one: the previous checkpoint, whole |
+| Crash during the slot write | A torn slot fails its checksum; the other slot wins |
+| Open | Read pages 0 and 1, take the valid one with the greater `seq`, then follow its three references. The slot does not say which page it belongs to, and `seq & 1` is not checked |
+| The newest valid slot names a damaged bitmap or directory | Open fails with `Corrupt`. It does not fall back to the other slot |
+
+## 8. Bitmap page
+
+**Why.** The store must know which pages are free. The bitmap lives in
+memory and is saved whole by each checkpoint that changed anything, so
+after a crash the bitmap on the device is exactly the pages of that
+checkpoint's tree.
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `crc` | CRC-32C of bytes 4 to the end of the page |
+| 4 | 4 | `magic` | `0x4d425442`, the bytes `BTBM` |
+| 8 | 8 | `self addr` | The address of this page |
+| 16 | 8 | `next addr` | The next page of the chain; 0 in the last page |
+| 24 | 4 | `next crc` | Its checksum |
+| 28 | 4 | `len` | Bytes of payload in this page |
+| 32 | `len` | payload | A part of the bitmap |
+
+The bitmap itself, all payloads put together:
+
+| Item | Rule |
+|---|---|
+| One bit per page | 1: in use. 0: free |
+| Page `a` | Bit `a % 64` of 64-bit word `a / 64`; words are little-endian. That is bit `a % 8` of byte `a / 8` |
+| Length | `ceil(pages / 64) * 8` bytes. No bit past the last page is set |
+| Per page | `page_size - 32` bytes: 8160 bytes cover 65,280 pages, about 510 MiB of 8 KiB pages |
+| In use | The two root slots, tree pages, delta pages, directory pages, and the bitmap pages themselves |
+
+| Case | What happens |
+|---|---|
+| Checkpoint | A copy of the bitmap as of the freeze, without the pages the old checkpoint alone used, plus its own bitmap pages, is written to free addresses. The chain is built last page first, since each page holds the checksum of the next |
+| Open | Follow the chain from the root slot for `bitmap pages` pages. Each page must have the named address and checksum, an address from 2 to `pages - 1`, and `len` of at most `page_size - 32`. The total must be exactly the bitmap's length, with the bits of page 0, page 1 and the root page set |
+| A page is replaced | Its bit stays set until the next root slot is durable. So a page the durable tree uses is never overwritten |
+| A page is freed | Nothing is written to it. A free page may still hold an old image with a good checksum; only a name from the root slot makes a page live |
+
+## 9. Delta directory page
+
+**Why.** Delta pages are not reached from the tree. Something must list
+them, with their checksums, so that open can read them all and a lost
+write of one is found.
+
+A directory page has the **same header as a bitmap page** (section 8,
+magic `BTBM`). Only the payload differs: a sorted list of 20-byte
+entries.
+
+| Offset in entry | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 8 | `checkpoint` | The number of the checkpoint that wrote the delta page |
+| 8 | 8 | `addr` | Address of the delta page |
+| 16 | 4 | `crc` | Checksum the delta page must have |
+
+| Case | What happens |
+|---|---|
+| A checkpoint adds or retires a delta page | The whole directory is written anew, after the delta pages, since it holds their checksums |
+| No delta page changed | The old directory stays; the new root slot names it again |
+| Open | Follow the chain (addresses from 2 to `pages - 1`; the total a multiple of 20), then read every delta page it lists |
+| Chain order at open | Delta pages are taken in the order of the list: by `checkpoint`, then address. That is why an entry carries the checkpoint number |
+
+A page holds whole entries only: 408 entries with 8 KiB pages.
+
+## 10. Delta page
+
+**Why.** Changing 200 bytes in a leaf should not cost a whole 8 KiB page
+write. A checkpoint may write only the change of a leaf, as an *entry*,
+and pack the entries of many leaves into one delta page. The leaf on the
+device stays as it is: its *base*.
+
+### 10.1 Page header (24 bytes)
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `crc` | CRC-32C of bytes 4 to the end of the page |
+| 4 | 4 | `magic` | `0x50445442`, the bytes `BTDP` |
+| 8 | 8 | `self addr` | The address of this page |
+| 16 | 4 | `entries` | Number of entries |
+| 20 | 4 | `bytes` | Bytes in use, header included |
+| 24 | | entries | One after another |
+
+### 10.2 Entry (24 bytes, then the changes)
+
+| Offset in entry | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 8 | `base addr` | Address of the leaf version the changes apply to |
+| 8 | 4 | `base crc` | Checksum of that version |
+| 12 | 8 | `base checkpoint` | Number of the checkpoint that wrote that version |
+| 20 | 4 | `len` | Bytes of changes in the low 31 bits. Top bit: the **restart** mark |
+| 24 | `len` | changes | A list of puts and deletes |
+
+A change (lengths are `u16` here, `u32` in a batch):
+
+| Change | Tag | Layout |
+|---|---|---|
+| Put | 1 | `1` · `klen u16` · `vlen u16` · key · value |
+| Delete | 2 | `2` · `klen u16` · key |
+
+Keys are full keys: the leaf's prefix is **not** stripped. Within one
+entry each key appears once.
+
+### 10.3 Rules
+
+| Rule | Why |
+|---|---|
+| An entry names its base by address, checksum **and** checkpoint number | It can never be applied to another version of the leaf, or to a later page at a reused address |
+| A delta page is written once | An entry is never added to a page that is on the device |
+| The entries of one base form a *chain*, in checkpoint order | A leaf may get a small change in several checkpoints |
+| A restart entry holds everything since the base | It voids every earlier entry of its chain. Cleaning writes such entries when it empties old delta pages |
+| Applying removes every changed key first, then inserts the puts | The page never holds more on the way than at the end. (A put of a value of the same length is written in place in the first pass) |
+| The entries end exactly at `bytes` | A page with bytes left over, or an entry that runs past, is refused |
+| An entry is at most a quarter page; a chain at most half a page | Larger changes make the checkpoint write the leaf whole |
+| An entry whose base address is free in the bitmap is skipped at open | Dead entries stay on the device until their delta page is freed |
+| Every change must parse when the page is read | Applying an entry later never meets damaged bytes |
+
+### 10.4 Use cases
+
+| Case | What happens |
+|---|---|
+| Overwrite one value, then checkpoint | No leaf is written. One entry goes into a delta page; the parent still names the old leaf |
+| Read that key after a restart | The leaf is loaded and checked against its parent. Then the chain of exactly that version is applied, in memory |
+| The leaf splits later | It is written whole to a new address. The old address is freed and its chain dies |
+| Many entries of a delta page died | Cleaning merges the live chains into restart entries in new delta pages; the old page is freed |
+| `delta_cap = 0` | No delta pages are written: every changed leaf is written whole |
+
+## 11. What names what
+
+![The root slot names the root page, the bitmap chain, the delta directory and the log position; pages name their children; a delta entry names its base leaf](diagrams/disk-pointers.png)
+
+| From | To | Held as | Checked when read |
+|---|---|---|---|
+| Fixed place | Superblock | Block 0 | Equals the superblock of the `Config` |
+| Fixed place | Root slots | Pages 0 and 1 of the tree area | Checksum, magic, version, page size; the greater `seq` wins |
+| Root slot | Root page | `ChildRef` | As any page: `validate`, then the named checksum and the level |
+| Interior entry | Child page | `ChildRef` | The same |
+| Root slot | First bitmap page | `ChildRef` + count | Address, checksum, magic |
+| Bitmap page | Next bitmap page | `ChildRef` | The same |
+| Root slot | First directory page | `ChildRef` + count | The same |
+| Directory entry | Delta page | Checkpoint, address, checksum | Address, checksum, magic, every change parses |
+| Delta entry | Its base leaf | Address, checksum, checkpoint | Applied only to a leaf loaded with exactly that base |
+| Root slot meta | Log unit | `Position` | Magic, log id, `first lsn`, `prev crc`, checksum |
+| Log unit | Next unit | The block after the unit's last block (block 0 after a pad unit); `prev crc` in that unit | The same |
+
+There are no sibling links between pages and no table from page number
+to address. A page that moves changes only the entry in its parent. The
+parent is then written to a new address too, and so on up to the root.
+
+The log is the one reference without the target's own checksum: a
+`Position` holds what the unit must *say* (`first lsn`, `prev crc`), and
+the unit's own checksum is checked when it is read.
+
+## 12. A store, dumped
+
+A small store made on a file: 4 KiB blocks, 8 KiB pages, a log of 256
+blocks, store id `0x1122334455667788`. It got 40 commits of ten puts
+each, a checkpoint, one commit that overwrites a value and deletes a
+key, a second checkpoint, and one last commit that no checkpoint holds.
+
+Creating a store makes checkpoints 1 and 2 (section 3). So the two
+checkpoints of this run are numbers 3 and 4.
+
+All numbers below were read back from that file with the offsets of this
+document, and every checksum matched.
+
+**Superblock**, the first 40 bytes of block 0:
+
+```
+ b1a38013  42544b56  01000000  00200000  00010000 00000000  88776655 44332211  00000000 00000000
+ crc       "BTKV"    version 1 page 8192 log_blocks 256     id                 zero
+```
+
+**Root slots.** The tree area starts at block 257 and has 1919 pages.
+
+| | `seq` | root | height | bitmap | delta directory | meta: `lsn` | meta: replay from |
+|---|---|---|---|---|---|---|---|
+| Slot A (page 0) | 4 | page 6 | 2 | page 17, 1 page | page 3, 1 page | 41 | block 41, LSN 42 |
+| Slot B (page 1) | 3 | page 6 | 2 | page 16, 1 page | none | 40 | block 40, LSN 41 |
+
+Slot A wins: `seq` 4, and `4 & 1 = 0`. Both name the **same root page
+with the same checksum**: the second checkpoint wrote no tree page.
+
+**Pages in use**, from the bitmap page 17 (240 bytes of payload):
+
+| Page | What |
+|---|---|
+| 0, 1 | Root slots |
+| 2 | Delta page, written by checkpoint 4 |
+| 3 | Delta directory |
+| 4, 5, 7 to 15 | Leaves, written by checkpoint 3 |
+| 6 | Root: interior, level 1, 11 entries |
+| 17 | Bitmap of checkpoint 4 |
+
+Page 16, the bitmap of checkpoint 3, is free again. It still holds a
+`BTBM` page with a good checksum: nothing names it, so it is not live.
+
+**The root page**, page 6: `kind` 2, `level` 1, `nslots` 11, `lsn` 3.
+
+| Entry | Key | Child |
+|---|---|---|
+| 0 | (empty) | page 4 |
+| 1 | `obj/00039` | page 5 |
+| 2 | `obj/00078` | page 7 |
+| ... | | |
+
+**A leaf**, page 4: `kind` 1, `level` 0, `plen` 7, prefix `obj/000`,
+`nslots` 39, `lsn` 3. Its first entry: `klen` 2, `vlen` 200, suffix
+`00`. Seven bytes of each key are stored once for 39 keys.
+
+**The delta page**, page 2: `entries` 2, `bytes` 298.
+
+| Entry | Base | `len` | Changes |
+|---|---|---|---|
+| 1 | page 4, checkpoint 3 | 214 | put `obj/00007`, 200 bytes |
+| 2 | page 12, checkpoint 3 | 12 | delete `obj/00300` |
+
+So the second checkpoint wrote **four pages** (delta page, directory,
+bitmap, root slot) where two changed leaves and their parent would have
+been three tree pages plus bitmap and slot. With many small changes the
+delta page is shared, and the saving grows.
+
+**The log.** Slot A says: replay from block 41, LSN 42.
+
+| Block | Unit | Record |
+|---|---|---|
+| 0 to 40 | LSN 1 to 41, one record each | Held by the checkpoint; free for reuse |
+| 41 | `first lsn` 42, `records` 1, `bytes` 54, chained to the unit in block 40 | payload `tail`; put `zz`; range delete `obj/00390` to `obj/00395` |
+| 42 | Not the next unit | Replay ends |
+
+At open, the store reads slot A, loads the tree of checkpoint 4, and
+applies LSN 42 again.
+
+## 13. The same run, traced
+
+What the block layer sees. The run of section 12 was repeated on a
+block device (a loop device over a file in memory) through `bt-uring`
+with direct I/O. Two things differ: there is one more checkpoint, which
+had nothing to write, and the last commit is a single put.
+Every request to the device was traced with `bpftrace` on
+`block:block_rq_issue`.
+
+A sector is 512 bytes, so a block is 8 sectors and a page is 16:
+
+```
+ sector of device block b  =  8 * b
+ sector of tree page a     =  8 * (1 + 256) + 16 * a  =  2056 + 16 * a
+```
+
+**Writes.** Each line is one request, in the order they were issued.
+
+| Step | Sectors | What is written | Shows |
+|---|---|---|---|
+| Create | 2088 +16 | Page 2: the root, an empty leaf | Checkpoint 1, by the tree |
+| | 2104 +16 | Page 3: the bitmap | |
+| | 2072 +16 | Page 1: slot B, `seq` 1 | |
+| | 2056 +16 | Page 0: slot A, `seq` 2 | Checkpoint 2, by the store: nothing changed, the slot alone |
+| | 0 +8 | Block 0: the superblock | Written last |
+| Commit 1 | 8 +8 | Log block 0 | One commit, one 4 KiB write |
+| Commits 2 to 40 | 16 +8, 24 +8, ... 320 +8 | Log blocks 1 to 39 | One unit after the other |
+| Checkpoint 3 | 2120 +16, 2136 +16, 2168 +16 ... 2296 +16 | Pages 4, 5, 7 to 15: eleven leaves | Children first |
+| | 2152 +16 | Page 6: the root | After its children: it holds their checksums |
+| | 2312 +16 | Page 16: the bitmap | After the tree pages |
+| | 2072 +16 | Page 1: slot B, `seq` 3 | Last |
+| Small commit | 328 +8 | Log block 40 | |
+| Checkpoint 4 | 2088 +16 | Page 2: the delta page | No tree page at all |
+| | 2104 +16 | Page 3: the delta directory | After the delta page |
+| | 2328 +16 | Page 17: the bitmap | |
+| | 2056 +16 | Page 0: slot A, `seq` 4 | Last |
+| Checkpoint 5, nothing changed | 2072 +16 | Page 1: slot B, `seq` 5 | The slot alone |
+| Last commit | 336 +8 | Log block 41 | |
+
+Pages 2 and 3 are written twice. At create they were the first root and
+the first bitmap. Checkpoint 3 replaced both, so they were free, and
+checkpoint 4 took them for the delta page and the directory. A page the
+current checkpoint uses was never written over.
+
+**Reads at open**, in order:
+
+| Sectors | What is read | Why |
+|---|---|---|
+| 0 +8 | The superblock | Is this a store of this configuration? |
+| 2056 +16, 2072 +16 | Slot A, slot B | The valid one with the greater `seq`: slot B, `seq` 5 |
+| 2328 +16 | Page 17 | The bitmap chain |
+| 2104 +16 | Page 3 | The delta directory |
+| 2088 +16 | Page 2 | The delta page it lists |
+| 336 +8 | Log block 41 | The replay start: one unit, LSN 42, applied again |
+| 344 +8 | Log block 42 | Not the next unit: replay ends |
+| 2152 +16 | Page 6 | The root, when the replayed batch needs it |
+| 2296 +16 | Page 15 | The one leaf the batch changes |
+
+Open reads no other tree page. The rest come in when they are used.
+
+Every write carries the flag for a synchronous write, as direct I/O
+does. No flush request shows in this trace: the loop device reports no
+volatile write cache, so the kernel has nothing to flush, in the `sync`
+mode and in the `fua` mode alike. On a drive with a write cache the
+`sync` mode adds a flush at each durability point (after each log unit,
+before and after the root slot); that was not traced here.
+
+## 14. Versions
+
+| Structure | Version field | Now | Older versions read |
+|---|---|---|---|
+| Superblock | `version` | 1 | |
+| Tree page | `version` | 2 | 1: no prefix. A page is stamped 2 when it is written |
+| Root slot | `version` | 2 | 1: no delta directory |
+| Log unit, bitmap page, delta page | none | | The magic is the only mark |
+
+A new store id at every format keeps a log of an earlier store on the
+same device from being replayed.
