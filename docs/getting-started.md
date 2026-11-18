@@ -1,0 +1,249 @@
+# Getting started
+
+How to build the workspace, run a first program, and use the API.
+For the big picture see [`architecture.md`](architecture.md).
+
+## 1. Build and test
+
+You need current stable Rust (2024 edition). `bt-uring` needs Linux.
+
+| Task | Command |
+|---|---|
+| Format check | `cargo fmt --all --check` |
+| Lints | `cargo clippy --workspace --all-targets -- -D warnings` |
+| All tests | `cargo test --workspace` |
+| The same with the feature `bytes` | `cargo test --workspace --all-features` |
+| One test, by part of its name | `cargo test -p bt-io a_crash_tears` |
+| Benchmark in memory | `cargo run --release -p bt-kv --example bench` |
+| Benchmark on a file or drive | `cargo run --release -p bt-uring --example bench_uring -- <path> [mode]` |
+
+`bench_uring` **overwrites** `<path>`: 2 GiB from its start.
+
+## 2. Add it to your project
+
+The crates are not on crates.io yet. Use a git or path dependency:
+
+```toml
+[dependencies]
+bt-kv    = { git = "https://github.com/io-target/btree" }
+bt-io    = { git = "https://github.com/io-target/btree" }
+bt-uring = { git = "https://github.com/io-target/btree" }   # Linux, for real drives
+```
+
+## 3. A first program
+
+This runs on the simulated device, which is memory. Nothing else is
+needed: no runtime, no file.
+
+```rust
+use bt_io::sim::{SimDevice, block_on};
+use bt_kv::{Config, ScanCursor, Store};
+use std::ops::ControlFlow;
+use std::rc::Rc;
+use std::time::Duration;
+
+fn main() -> Result<(), bt_kv::Error> {
+    // 64 MiB of 4 KiB blocks, in memory. Any `Device + Clone` works here.
+    let dev = Rc::new(SimDevice::new(4096, 16384, 0));
+    let cfg = Config {
+        page_size: 8192,
+        cache_pages: 1024,
+        delta_cap: 16 << 20,
+        log_blocks: 1024,
+        id: 1,
+        checkpoint_interval: Duration::from_secs(5),
+    };
+
+    block_on(async {
+        let store = Store::create(dev.clone(), cfg).await?;
+
+        // write: one batch, all or nothing
+        let mut b = store.batch(b"");
+        b.put(b"fruit/apple", b"red");
+        b.put(b"fruit/banana", b"yellow");
+        b.put(b"fruit/cherry", b"dark red");
+        b.del(b"fruit/banana");
+        let lsn = store.commit(b).await?; // returns when durable
+        println!("lsn {lsn}");
+
+        // read: zero copy inside the closure
+        let len = store.get_with(b"fruit/apple", |v| v.len()).await?;
+        assert_eq!(len, Some(3));
+        assert_eq!(store.get(b"fruit/banana").await?, None);
+
+        // predecessor: the greatest key at or below this one
+        let below = store.get_le_with(b"fruit/b", |k, _| k.to_vec()).await?;
+        assert_eq!(below.as_deref(), Some(&b"fruit/apple"[..]));
+
+        // scan a range; the cursor is a key, so a scan can stop and go on
+        let mut cur = ScanCursor::new(b"fruit/", Some(b"fruit0"));
+        store
+            .scan(&mut cur, |k, v| {
+                println!("{} = {}", String::from_utf8_lossy(k), String::from_utf8_lossy(v));
+                ControlFlow::Continue(())
+            })
+            .await?;
+
+        store.checkpoint().await?;
+        Ok::<_, bt_kv::Error>(())
+    })?;
+
+    // "restart": open again and recover
+    block_on(async {
+        let store = Store::open(dev.clone(), cfg, |_lsn, _payload| {}).await?;
+        assert_eq!(store.get(b"fruit/cherry").await?.as_deref(), Some(&b"dark red"[..]));
+        Ok(())
+    })
+}
+```
+
+## 4. The API in one table
+
+All of it is on `bt_kv::Store<D>`. Every call takes `&self`, so many
+calls can be in flight on one thread.
+
+| Call | Meaning |
+|---|---|
+| `Store::create(dev, cfg)` | Format the device, return an empty store |
+| `Store::open(dev, cfg, replay)` | Recover. `replay(lsn, payload)` runs for each batch that is applied again |
+| `store.batch(payload)` | A new batch. `payload` is your opaque bytes; they come back in `replay` |
+| `batch.put(k, v)`, `.del(k)`, `.del_range(start, end)` | Add operations. `end` is excluded |
+| `store.commit(batch)` | Apply, log, and wait until durable. Returns the LSN |
+| `store.commit_with(batch, at_apply)` | The same; `at_apply(lsn)` runs in the step that applies |
+| `store.durable(lsn)` | Wait until that LSN is on the device |
+| `store.get(k)` | A copy of the value |
+| `store.get_with(k, f)` | `f(&value)` in place, no copy |
+| `store.get_le_with(k, f)` | `f(&key, &value)` for the greatest key at or below `k` |
+| `store.scan(&mut cursor, f)` | Entries in key order until the range ends or `f` breaks |
+| `store.checkpoint()` | Make the tree durable now and trim the log |
+| `store.run(&clock)` | Background checkpoints. **You** spawn it; `store.stop()` ends it |
+| `store.set_checkpoint_hook(hook)` | Keep your own state in the tree, unlogged |
+| `store.check()` | Walk and verify the whole tree. Returns the number of keys |
+| `store.stats()` | Page reads, tree bytes, log bytes, longest freeze |
+
+Closures passed to reads must not call the store.
+
+## 5. Three things to know before you rely on it
+
+### 5.1 Visible before durable
+
+A batch can be read by other tasks as soon as it is applied. That is
+before `commit` returns.
+
+![One commit: prepare, apply (visible), append, write (durable), and a later checkpoint](diagrams/write-path.png)
+
+| If you | Then |
+|---|---|
+| Write after an earlier write | Safe. The log is in LSN order |
+| Show a read value to the outside world | First `store.durable(lsn).await`, or order reads behind writes in your layer |
+
+### 5.2 Limits
+
+| Item | Limit (8 KiB page) |
+|---|---|
+| Key | 1/8 of a page: 1 KiB |
+| Key plus value | A quarter page minus 32 bytes: about 2 KiB |
+| Batch | Should touch well under half of `cache_pages` pages, else `BatchTooLarge` |
+| Store size | Fixed at format time |
+| Threads | One thread per store |
+| Transactions | No reads inside a batch, no snapshots. A long scan may see later changes |
+
+### 5.3 Errors
+
+| Error | Meaning | What to do |
+|---|---|---|
+| `Tree(Corrupt(..))` | A page failed its checks | That call fails; other pages keep working |
+| `Poisoned` | A device write failed earlier | Open the store again |
+| `Tree(KeyTooLong)`, `Tree(EntryTooLarge)` | Over the limits above | Split the value |
+| `Tree(BatchTooLarge)`, `Tree(BadBatch(..))` | The batch was refused; nothing changed | Make it smaller or fix it |
+| `Tree(NoSpace)` | The device is full | |
+| `Log(Full)`, `Log(TooLarge)` | One batch is larger than the log, or one log unit, can ever hold | A smaller batch, or a larger `log_blocks` |
+| `NotAStore(..)`, `BadConfig(..)` | The device or the configuration does not match | |
+
+Nothing read from the device can make the engine panic.
+
+## 6. Configuration
+
+`bt_kv::Config` must be the same at every open.
+
+| Field | Meaning | Hint |
+|---|---|---|
+| `page_size` | Bytes per tree page: a power of two, 4 to 32 KiB, whole device blocks | 8192 |
+| `cache_pages` | Most pages kept in memory, at least 64 | Size it to your memory |
+| `delta_cap` | Most bytes of leaf delta chains in memory; 0 turns leaf deltas off | 16 MiB and up |
+| `log_blocks` | Device blocks of the log ring | Bounds recovery time |
+| `id` | A number that is new for every format of the device | So an old log is never replayed |
+| `checkpoint_interval` | `run` makes a checkpoint after this time if something changed | 5 s |
+
+When does a checkpoint happen?
+
+| Trigger | Threshold |
+|---|---|
+| Log ring in use (`run`) | 50 % |
+| Dirty pages (`run`) | 1/8 of the cache |
+| Time (`run`) | `checkpoint_interval` |
+| A commit finds the log full or half the cache dirty | It waits for a checkpoint |
+| You ask | `store.checkpoint().await` |
+
+A store works without `run`: back-pressure alone makes the checkpoints,
+only later.
+
+## 7. A real drive: `bt-uring`
+
+```rust
+use bt_uring::{Durability, Options, UringDevice};
+
+let opts = Options { direct: true, durability: Durability::Sync, arena: 0 };
+let dev = Rc::new(UringDevice::open_with(path, 4096, blocks, opts)?);
+let store = Store::open(dev.clone(), cfg, |_, _| {}).await?;
+```
+
+| `Durability` | For | `sync` does |
+|---|---|---|
+| `Sync` (default) | Any file, any drive | `fdatasync` |
+| `WriteThrough` | A drive with power-loss protection, direct I/O only | Nothing |
+| `Fua` | A drive with a volatile write cache, direct I/O only | Nothing; each write carries FUA |
+
+You bring the executor. One that sleeps calls `UringDevice::wait` when it
+has nothing to run; one that never sleeps calls `UringDevice::poll`.
+`crates/bt-uring/examples/bench_uring.rs` holds a small one to copy from.
+
+## 8. Your own device
+
+Implement two traits from `bt-io` and the whole engine runs on it.
+
+```rust
+pub trait Device {
+    type Buf: IoBuf;                                   // the device owns its buffer type
+    fn geometry(&self) -> Geometry;                    // block size, block count, max transfer
+    fn alloc(&self, len: usize) -> Self::Buf;          // zeroed, whole blocks
+    async fn read_at(&self, block: u64, buf: Self::Buf) -> (Result<()>, Self::Buf);
+    async fn write_at(&self, block: u64, buf: Self::Buf) -> (Result<()>, Self::Buf);
+    async fn sync(&self) -> Result<()>;
+}
+
+pub trait Clock {
+    fn now(&self) -> Duration;
+    async fn sleep(&self, d: Duration);
+}
+```
+
+The plain file device in `crates/bt-io/src/file.rs` is about 100 lines
+and is the reference to start from.
+
+## 9. Benchmark knobs
+
+Environment variables of both benchmarks:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `BT_TASKS` | Tasks that commit at the same time | 8 |
+| `BT_WORKLOAD=osd` | Transactions shaped like those of a Ceph OSD | three puts of 200 bytes |
+| `BT_OBJECTS`, `BT_UPDATES` | Objects created, commits per run | 200,000 each |
+| `BT_CACHE_PAGES`, `BT_DELTA_CAP_MB` | Override cache and delta cap | |
+| `BT_CREATE_ONLY` | Stop after the create run | |
+| `BT_ARENA_MB` (`bench_uring`) | Memory registered with the ring | 0 |
+| `BT_POLL=1` (`bench_uring`) | Never sleep; look for completions in a loop | off |
+
+What the numbers mean is explained in [`design.md`](design.md) sections
+18, 27 and 30 to 32.

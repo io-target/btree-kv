@@ -1,0 +1,124 @@
+# Contributing
+
+How work is done here, and the rules a change must keep. New to the
+code? Read [`architecture.md`](architecture.md) and
+[`code-map.md`](code-map.md) first.
+
+## 1. Before you send a change
+
+All of these must pass. CI runs them too.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+## 2. How a change is shaped
+
+| Rule | Meaning |
+|---|---|
+| One thing per commit, with its test | The first commit of a feature is its simplest shape |
+| Docs move with the code | A commit that changes the design updates [`design.md`](design.md) in the same commit |
+| The plan is kept true | If a decision in [`plan.md`](plan.md) changes, change the plan too |
+| Measure before and after | A performance change comes with its numbers, as in `design.md` sections 18 to 34 |
+| No AI attribution in commit messages | No `Co-Authored-By` trailer or "generated with" line |
+
+Open work and its order: [`plan-next.md`](plan-next.md).
+
+## 3. The rules of the code
+
+Each rule has a reason in [`plan.md`](plan.md). Break one and a test
+should fail; if none does, add the test.
+
+| Rule | In practice | Guarded by |
+|---|---|---|
+| **No change spans an `.await`** | Load every page first, then change the tree in one step. Never hold a `RefCell` borrow across an `.await`. New tree logic goes in `core.rs`, which has no `async fn` | Interleaving tests with a seeded executor |
+| **Visible before durable** | Apply, then log. Apply order = LSN order = log order = replay order | Crash tests in `bt-kv` |
+| **The device owns its buffers** | Buffers go into `read_at` / `write_at` by value. The cache holds `D::Buf` directly | The type system |
+| **Zero-copy budget** | Reads and device traffic copy nothing. No new allocation on a cached read | `bt-alloc-test` |
+| **No runtime dependency** | No spawn, no thread, no `dyn` device, no tokio types in public APIs | Review |
+| **Nothing read from the device may panic** | Validate first; return `Corrupt` | Fuzz tests of pages, deltas, log units |
+| **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
+| **No `unsafe` in the base crates** | Only `bt-uring` and `bt-alloc-test` may use it | Workspace lints |
+| **The crate split** | `bt-tree` and `bt-wal` must not know each other | `Cargo.toml` of each crate |
+| **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` in `bt-uring`; `bytes` behind a feature | Review |
+
+### A common mistake
+
+```rust
+// WRONG: the borrow lives across the await; another task that touches
+// the tree panics, and the tree may be half changed while it runs
+let mut core = self.core.borrow_mut();
+let page = self.dev.read_at(block, buf).await;
+core.install(page);
+
+// RIGHT: a step that cannot finish says what it wants and changes nothing
+loop {
+    let want = match self.core.borrow_mut().step() {     // borrow ends here
+        Ok(done) => return Ok(done),
+        Err(want) => want,
+    };
+    self.make_available(want).await?;                    // wait with no borrow held
+}
+```
+
+(The names are simplified; see any read in `tree.rs` for the real loop.)
+
+## 4. Tests
+
+| Tool | Where | What it checks |
+|---|---|---|
+| Simulated device | `bt_io::sim::SimDevice` | Every write can be a crash point: `crash_at_write(n)`, `lose_write(n)`, `flip_byte` |
+| Model test | Against `std::collections::BTreeMap` | Every operation gives the model's answer |
+| Seeded executor | `bt_io::sim::Executor` | Interleavings of calls in flight; a seed repeats a run exactly |
+| Simulated clock | `bt_io::sim::SimClock` | Timers and triggers without real time |
+| Whole-tree checker | `Tree::check`, `Store::check` | Key order, every page reached once, the bitmap equals what is reachable |
+| Counting allocator | `crates/bt-alloc-test` | The allocation budget |
+| Fuzz-style tests | In `page.rs`, `delta.rs`, `bt-wal/src/tests.rs` | Damaged bytes never panic |
+
+What a new feature should bring:
+
+| Change | Tests to add |
+|---|---|
+| A tree operation | A model test; a run with a small cache so pages are loaded and evicted |
+| Anything written to the device | A crash at every write: after a restart the store is the old or the new state, and passes `check` |
+| A new byte format | Random damage: an error, never a panic. An older version still opens |
+| Something on the read path | Check the allocation count in `bt-alloc-test` |
+| A performance change | The benchmark before and after, in `design.md` |
+
+The usual crash test, in words:
+
+```
+ for n in 1, 2, 3, ...:
+     run the same workload on a fresh SimDevice with crash_at_write(n)
+     restart the device, open the store
+     the store holds a prefix of the commits that includes every acknowledged one
+     check() passes, and the store works on
+```
+
+Test names are sentences: `a_committed_batch_survives_a_restart_without_a_checkpoint`.
+Run one by a part of its name: `cargo test -p bt-kv survives_a_restart`.
+
+## 5. Writing docs
+
+| Rule | Example |
+|---|---|
+| Simple English, short paragraphs | "A page that was written is never written again in place." |
+| A table or a diagram before prose | Most sections of `design.md` |
+| Say why, not only what | The "Why" column of the rule tables |
+| Give numbers with their conditions | "One run, on one machine" |
+
+Diagrams: `docs/diagrams/*.html` are the sources. `.svg` and `.png` are
+exported from them and committed next to the source.
+
+## 6. Good first steps
+
+| Want to | Start with |
+|---|---|
+| Learn the code | The reading tour in [`code-map.md`](code-map.md) section 4 |
+| See the engine run | `cargo run --release -p bt-kv --example bench` |
+| Add a backend | Implement `Device`; `bt-io/src/file.rs` is the model. The store's tests can then run on it, as they do in `bt-uring` |
+| Pick up open work | [`plan-next.md`](plan-next.md), and "partly" or "put off" rows in `plan.md` section 7a |
