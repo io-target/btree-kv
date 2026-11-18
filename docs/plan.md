@@ -314,7 +314,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 17a-17e | Leaf deltas: formats, settling at the freeze, cleaning and folding, the cap as a setting, entries built ahead of the freeze | Done. See `design.md` sections 19 to 22 |
 | 17f | The freeze step under 10 ms | Not done: 57 ms in the benchmark (`design.md` 22.3) |
 | 19a | Prefix compression in leaves | Done. See `design.md` section 24 |
-| 19b | Compact interior pages | Not done |
+| 19b | Compact interior pages | Put off: interior pages are 0.3 % of the benchmark tree (`plan-next.md` 19) |
 | 17+ | `bytes` conversions for device buffers | Not done |
 | - | Direct I/O with aligned buffers in `bt-uring` | Not done |
 | - | `LICENSE` file | Not added: only the SPDX id in `Cargo.toml` |

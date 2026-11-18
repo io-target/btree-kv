@@ -185,7 +185,7 @@ entries and 5-byte child addresses, about 13 bytes per child instead of
 | Commit | Adds | Rule |
 |---|---|---|
 | 19a | Prefix compression. **Done for leaves** (`design.md` 24); interior pages are left to 19b, which gives them their own form | Page version 2: the prefix after the header, entries hold suffixes. Version 1 pages stay readable; a page is written in version 2 when it is next written whole. `max_key` and `max_entry` keep counting the full key |
-| 19b | Compact interior pages | A second interior format, chosen when a page is rebuilt. Only after 19a is measured |
+| 19b | Compact interior pages. **Put off after measuring**: the benchmark tree has about 17,000 leaves and 55 interior pages (0.3 % of the tree; about 1 % with 70-byte keys). A denser interior page would save a few dozen pages. Not worth a second page format now; to look at again if a tree with long keys and little cache shows interior pages in its reads |
 
 A delta entry holds whole keys, so it applies to a base page of either
 version.
