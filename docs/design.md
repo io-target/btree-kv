@@ -1998,3 +1998,62 @@ The OSD shape with a cache of 3 790 pages, transactions a second:
 
 Test: two values are replayed onto a full leaf with a hole; only the
 bytes of the two values change.
+
+### 32.6 The create run, profiled alone
+
+A create run of a million objects on each engine
+(`BT_CREATE_ONLY=1 BT_OBJECTS=1000000`, `--kv --nobj 1000000`): one
+transaction cost us 4.6 µs of CPU and ceph-rust 2.4 µs.
+
+| µs per transaction | `bt-kv` | ceph-rust |
+|---|---|---|
+| Kernel | 1.72 | 0.53 |
+| Tree: search and insert in pages | 0.86 | 0.57 |
+| Tree: descent, apply, cache | 0.38 | 0.33 |
+| The log | 0.62 | 0.02 |
+| `memcpy`, `memset`, `memcmp` | 0.37 | 0.35 |
+| The rest | 0.65 | 0.60 |
+
+- **The log** was one function: `Wal::check_room`, which every append
+  calls, added up the blocks of all units in the ring. The sum is now
+  kept as a count. The create run went from 249 K to 281 K transactions a
+  second.
+- **The kernel** is not one thing. We make 0.2 to 0.3 `io_uring_enter`
+  calls a transaction, and we sleep in them when nothing is ready, so the
+  scheduler and the wake-up are in our profile. ceph-rust's benchmark
+  polls in a loop and never sleeps. Page faults for fresh buffers are in
+  it too; the registered arena takes those away (`BT_ARENA_MB=256`: 365 K
+  a second).
+- **Search in a page** (`page::search`, `page::suffix`, `memcmp`) is a
+  fifth of what is left, and the next thing to look at.
+
+### 32.7 Where the comparison stands
+
+Transactions a second on the same drive; ceph-rust's numbers are those
+of 31.4. "Arena" is `BT_ARENA_MB=256`.
+
+**Three puts of 200-byte values:**
+
+| Run | Cache | 31.4 | Now | Now, arena | ceph-rust |
+|---|---|---|---|---|---|
+| Create | larger than the tree | 206 K | 281 K | 365 K | 399 K to 532 K |
+| Overwrite, uniform | larger than the tree | 47 K | 59 K | 68 K | 74 K |
+| Overwrite, skewed | larger than the tree | 121 K | 156 K | 171 K | 188 K |
+| Overwrite, uniform | a quarter of the tree | 23 K | 24 K | 27 K | 16 K |
+| Overwrite, skewed | a quarter of the tree | 50 K | 53 K | 60 K | 43 K |
+
+**The OSD-shaped transaction:**
+
+| Run | Cache | 31.4 | Now | Now, arena | ceph-rust |
+|---|---|---|---|---|---|
+| Create | larger than the tree | 138 K | 163 K | 185 K | 193 K to 222 K |
+| Overwrite, uniform | larger than the tree | 66 K | 85 K | 92 K | 72 K |
+| Overwrite, skewed | larger than the tree | 113 K | 141 K | 138 K | 139 K |
+| Overwrite, uniform | a quarter of the tree | 28 K | 30 K | 32 K | 9 K |
+| Overwrite, skewed | a quarter of the tree | 52 K | 49 K | 53 K | 20 K |
+
+With the arena we are within 10% to 25% of ceph-rust on plain puts with
+the tree in memory, level or ahead on the OSD shape, and ahead with a
+small cache. The small-cache numbers of ceph-rust depend on how the
+benchmark drives a shard after a miss (31.4), so that lead is the least
+sure of these.
