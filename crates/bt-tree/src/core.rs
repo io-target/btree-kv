@@ -196,6 +196,8 @@ pub(crate) struct Core<D: Device> {
     dir_head: ChildRef,
     /// The set of delta pages changed since the directory was written.
     dir_dirty: bool,
+    /// Number of frames with the dirty mark: kept as a count, because every commit asks for it.
+    dirty: usize,
     /// Leaf versions whose chains wait to be folded back into a whole leaf, oldest first from the end; and how many
     /// were folded since the latest freeze.
     fold_queue: Vec<Base>,
@@ -271,6 +273,7 @@ impl<D: Device> Core<D> {
             dir: Vec::new(),
             dir_head: ChildRef::default(),
             dir_dirty: false,
+            dirty: 0,
             fold_queue: Vec::new(),
             folded: 0,
             fold_skipped: 0,
@@ -500,7 +503,14 @@ impl<D: Device> Core<D> {
             }
         };
         self.map.insert(addr, f);
+        self.dirty += usize::from(self.frame(f).dirty);
         f
+    }
+
+    /// Set the dirty mark of frame `f`, keeping the count of dirty pages right.
+    fn set_dirty(&mut self, f: u32, dirty: bool) {
+        let was = std::mem::replace(&mut self.frame_mut(f).dirty, dirty);
+        self.dirty = self.dirty + usize::from(dirty) - usize::from(was);
     }
 
     /// A new empty page in memory, dirty, at a fresh address.
@@ -528,6 +538,7 @@ impl<D: Device> Core<D> {
         let frame = self.frames[f as usize].take().expect("a live frame");
         self.map.remove(&frame.addr);
         self.free_frames.push(f);
+        self.dirty -= usize::from(frame.dirty);
         if frozen {
             // the running checkpoint still writes it: it keeps the image, and the next checkpoint frees the page
             let ck = self.ckpt.as_mut().expect("a checkpoint is running");
@@ -671,7 +682,8 @@ impl<D: Device> Core<D> {
 
     /// Number of dirty pages in memory.
     pub fn dirty_pages(&self) -> usize {
-        self.frames.iter().flatten().filter(|f| f.dirty).count()
+        debug_assert_eq!(self.dirty, self.frames.iter().flatten().filter(|f| f.dirty).count());
+        self.dirty
     }
 
     pub fn evictions(&self) -> u64 {
@@ -754,8 +766,9 @@ impl<D: Device> Core<D> {
         }
         let new = self.alloc_addr();
         let generation = self.generation;
+        self.set_dirty(f, true);
         let frame = self.frame_mut(f);
-        (frame.addr, frame.dirty, frame.generation) = (new, true, generation);
+        (frame.addr, frame.generation) = (new, generation);
         self.map.remove(&old);
         self.map.insert(new, f);
         self.retired.insert(old);
@@ -1312,8 +1325,9 @@ impl<D: Device> Core<D> {
             }
         }
         let new = self.frame(f).addr;
+        self.set_dirty(f, false);
         let frame = self.frame_mut(f);
-        (frame.addr, frame.dirty) = (base.at.addr, false);
+        frame.addr = base.at.addr;
         frame.log.clear();
         self.map.remove(&new);
         self.map.insert(base.at.addr, f);
@@ -1704,9 +1718,9 @@ impl<D: Device> Core<D> {
             let checkpoint = self.seq + 1;
             let crc = page::stored_crc(buf.as_ref());
             let f = self.map[&addr];
+            self.set_dirty(f, !written);
             let frame = self.frame_mut(f);
             frame.buf = Some(buf);
-            frame.dirty = !written;
             if written {
                 // the page in memory is exactly this version: it is the base of what comes next
                 frame.base = Some(Base {
