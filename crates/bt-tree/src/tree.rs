@@ -160,7 +160,7 @@ impl<D: Device + Clone> Tree<D> {
     pub async fn open(dev: D, cfg: Config) -> Result<Self> {
         let bpp = Core::blocks_per_page(&dev, cfg)?;
         let read = async |addr: u64| {
-            let (r, buf) = dev.read_at(addr * bpp, dev.alloc(cfg.page_size)).await;
+            let (r, buf) = dev.read_at(addr * bpp, dev.alloc_for_read(cfg.page_size)).await;
             r.map(|()| buf).map_err(Error::Io)
         };
         // the valid root slot with the greater number is the latest checkpoint
@@ -264,7 +264,7 @@ impl<D: Device + Clone> Tree<D> {
             self.changed.wait().await;
             return Ok(());
         }
-        let (r, buf) = self.dev.read_at(block, self.dev.alloc(psz)).await;
+        let (r, buf) = self.dev.read_at(block, self.dev.alloc_for_read(psz)).await;
         self.reads.set(self.reads.get() + 1);
         self.loading.borrow_mut().remove(&addr);
         let r = r

@@ -221,8 +221,9 @@ impl Arena {
         })
     }
 
-    /// A zeroed piece of `len` bytes. `None`: the arena has no such piece left.
-    fn take(self: &Arc<Self>, len: usize) -> Option<AlignedBuf> {
+    /// A piece of `len` bytes. `None`: the arena has no such piece left. `zeroed`: clear a piece that was used
+    /// before; without it such a piece holds what its last user left.
+    fn take(self: &Arc<Self>, len: usize, zeroed: bool) -> Option<AlignedBuf> {
         let size = len.next_multiple_of(ALIGN);
         if len == 0 {
             return None;
@@ -241,7 +242,7 @@ impl Arena {
         // the free list or from the part never handed out.
         let ptr = unsafe {
             let ptr = self.ptr.add(at);
-            if used {
+            if used && zeroed {
                 ptr.write_bytes(0, len);
             }
             ptr
@@ -592,7 +593,13 @@ impl Device for UringDevice {
     }
 
     fn alloc(&self, len: usize) -> AlignedBuf {
-        let piece = self.arena.as_ref().and_then(|arena| arena.take(len));
+        let piece = self.arena.as_ref().and_then(|arena| arena.take(len, true));
+        piece.unwrap_or_else(|| AlignedBuf::new(len))
+    }
+
+    fn alloc_for_read(&self, len: usize) -> AlignedBuf {
+        // a piece of the arena that was used before is not cleared: the read fills it
+        let piece = self.arena.as_ref().and_then(|arena| arena.take(len, false));
         piece.unwrap_or_else(|| AlignedBuf::new(len))
     }
 
@@ -913,6 +920,34 @@ mod tests {
             }
             ex.run();
         }
+    }
+
+    #[test]
+    fn a_read_buffer_is_not_cleared_and_a_read_fills_all_of_it() {
+        let tmp = Temp::new("readbuf");
+        let opts = Options {
+            direct: true,
+            durability: Durability::Sync,
+            arena: 1 << 20,
+        };
+        let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
+        block_on(d.write_at(3, filled(3, 8192))).0.unwrap();
+        // a piece of the arena that held other bytes
+        let at = {
+            let mut used = d.alloc(8192);
+            used.as_mut().fill(7);
+            used.as_ref().as_ptr()
+        };
+        let buf = d.alloc_for_read(8192);
+        if d.arena_registered() {
+            assert_eq!(buf.as_ref().as_ptr(), at, "the piece that was just given back");
+            assert_eq!(buf.as_ref(), &[7; 8192][..], "it was not cleared");
+        }
+        let (r, buf) = block_on(d.read_at(3, buf));
+        assert_eq!((r, buf.as_ref()), (Ok(()), &[3; 8192][..]));
+        drop(buf);
+        // a buffer for anything else is zeroed, as before
+        assert_eq!(d.alloc(8192).as_ref(), &[0; 8192][..]);
     }
 
     #[test]

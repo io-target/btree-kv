@@ -98,6 +98,12 @@ pub trait Device {
     /// A zeroed buffer of `len` bytes for this device.
     fn alloc(&self, len: usize) -> Self::Buf;
 
+    /// A buffer of `len` bytes for a read. Its content is not defined, because [`Device::read_at`] fills all of it:
+    /// a device that keeps its buffers may hand one out again without clearing it first.
+    fn alloc_for_read(&self, len: usize) -> Self::Buf {
+        self.alloc(len)
+    }
+
     /// Fill `buf` from the blocks starting at `block`.
     async fn read_at(&self, block: u64, buf: Self::Buf) -> IoResult<Self::Buf>;
 
@@ -127,6 +133,9 @@ macro_rules! forward_device {
             }
             fn alloc(&self, len: usize) -> Self::Buf {
                 (**self).alloc(len)
+            }
+            fn alloc_for_read(&self, len: usize) -> Self::Buf {
+                (**self).alloc_for_read(len)
             }
             async fn read_at(&self, block: u64, buf: Self::Buf) -> IoResult<Self::Buf> {
                 (**self).read_at(block, buf).await

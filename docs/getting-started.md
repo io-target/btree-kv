@@ -217,6 +217,7 @@ pub trait Device {
     type Buf: IoBuf;                                   // the device owns its buffer type
     fn geometry(&self) -> Geometry;                    // block size, block count, max transfer
     fn alloc(&self, len: usize) -> Self::Buf;          // zeroed, whole blocks
+    fn alloc_for_read(&self, len: usize) -> Self::Buf { self.alloc(len) }   // optional: need not be zeroed
     async fn read_at(&self, block: u64, buf: Self::Buf) -> (Result<()>, Self::Buf);
     async fn write_at(&self, block: u64, buf: Self::Buf) -> (Result<()>, Self::Buf);
     async fn sync(&self) -> Result<()>;

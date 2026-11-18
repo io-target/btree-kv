@@ -24,6 +24,7 @@ The engine never opens a file or a drive. It is given a `Device` and a
 | `Device::Buf` | The device's own buffer type. A backend that must use its own memory can |
 | `geometry()` | Block size, number of blocks, largest transfer in blocks |
 | `alloc(len)` | A zeroed buffer of `len` bytes |
+| `alloc_for_read(len)` | A buffer whose content is not defined: a read fills all of it (section 35) |
 | `read_at(block, buf)`, `write_at(block, buf)` | The buffer goes in by value and comes back with the result |
 | `sync()` | Returns when every completed write is on stable media |
 | `Clock::now()` | Time since a fixed origin, as a `Duration`. It never goes back |
@@ -2250,6 +2251,7 @@ changed.
 | Every put went down the tree twice: once to see that its pages are in memory, once to change them | 15% of an in-cache run was the search of interior pages | The prepare phase keeps each way it found. The apply phase goes that way again while the shape of the tree is the one it was found in |
 | A delta entry was built in a vector that grew as it was filled | 5% in `malloc` and `realloc` | It is built in a buffer the core keeps, and copied once at its size |
 | The queue of chains to fold asked for the age of every chain, a look-up the order by length does not use | 12% with a small cache, where there are a hundred freezes a second | The order by length looks at each chain and at nothing else |
+| A buffer was cleared and then filled by a read | 4% with a small cache | `Device::alloc_for_read`: a buffer whose content is not defined. `bt-uring` hands a piece of its arena out again without clearing it |
 
 ### 35.1 The way of the prepare phase is used again
 

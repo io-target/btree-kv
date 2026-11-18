@@ -38,6 +38,10 @@ impl<D: Device> Device for Slice<D> {
         self.dev.alloc(len)
     }
 
+    fn alloc_for_read(&self, len: usize) -> Self::Buf {
+        self.dev.alloc_for_read(len)
+    }
+
     async fn read_at(&self, block: u64, buf: Self::Buf) -> IoResult<Self::Buf> {
         if let Err(e) = self.geometry().check(block, buf.as_ref().len()) {
             return (Err(e), buf);
