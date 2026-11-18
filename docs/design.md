@@ -1191,3 +1191,77 @@ writes some; both read back the same after a restart.
 An entry built ahead: after the slices every changed leaf has one; a
 leaf that changes again loses it; the checkpoint still writes entries and
 the tree equals the model in memory and after a restart.
+
+## 23. The checkpoint hook: caller state in the tree (18)
+
+A caller may keep state that follows the batches, such as an allocator's
+map, and want it in the tree without logging it. The state is a function
+of the batches, so after a crash it can be built again: the state of the
+latest checkpoint plus the batches the log replays.
+
+For that to work, **the state in a checkpoint must be the state of
+exactly the batches in that checkpoint.** Two calls make it so:
+
+| Call | What it gives |
+|---|---|
+| `commit_with(batch, at_apply)` | `at_apply(lsn)` runs in the step that applies the batch. The caller changes its state there and nowhere else |
+| `set_checkpoint_hook(hook)` | Every checkpoint calls `hook(&mut batch, again)` in the step that freezes the tree. The hook fills the batch with the puts and deletes that bring the state in the tree up to date. They are applied in that step and are not logged |
+| `apply_unlogged(&batch)` | Changes the tree without a log record. A caller with much state can put most of it this way, in parts, before a checkpoint, as ceph-rust puts its bitmap chunks in slices |
+
+```
+ one step, no await:
+
+   reap, fold                     (section 13.2, 21.2)
+   hook(batch, again)             the caller's state as it is now
+   apply(batch)  -- a page is missing? --> change nothing, load it, start the step again (again = true)
+   freeze                         the checkpoint owns the tree, state included
+   at_freeze: note the last LSN   the state is the state of the batches up to this LSN
+```
+
+### 23.1 Why the hook belongs to the store, not to one call
+
+The plan had `checkpoint_with(hook)`. That was wrong: the store makes
+checkpoints by itself, from `run` and when a commit waits for room. A
+checkpoint without the hook would write a tree whose state is older than
+its LSN, and replay would start too late for it. So the hook is set once
+and every checkpoint calls it.
+
+### 23.2 Why `at_apply`
+
+| When the caller changes its state | What goes wrong |
+|---|---|
+| Before it calls `commit` | The call may wait (full log, many dirty pages) while a checkpoint runs. That checkpoint has the state of a batch it does not hold; replay adds the batch a second time |
+| After `commit` returns | The batch is in the tree long before. A checkpoint in between holds the batch without its state; replay does not bring it, because the batch is before the checkpoint's LSN |
+| In `at_apply` | Right: the same step as the tree change |
+
+### 23.3 The hook can be asked again
+
+When a page on the way of the hook's batch is not in memory, nothing is
+applied, the page is loaded, and the hook is asked again with `again =
+true`. Other tasks ran in between, so the state may have changed. A hook
+therefore keeps what it gave until it is asked with `false`:
+
+```rust
+fn hook(&mut self, batch: &mut Batch, again: bool) {
+    if !again { self.given.clear(); }          // the last answer went into a checkpoint
+    self.given.append(&mut self.dirty);        // plus what changed since
+    for id in &self.given { batch.put(&key(id), &self.value(id)); }
+}
+```
+
+The puts must be plain state ("the sum is 7"), not steps ("add 2"): a
+batch can be applied and the hook asked once more.
+
+### 23.4 Tests
+
+The caller of the tests keeps a sum per bucket; each batch puts one key
+and adds to one sum.
+
+- Four tasks commit beside checkpoints, with a cache of 64 pages so the
+  hook meets missing pages. After a restart, the sums in the tree plus
+  the replayed payloads equal the sums of exactly the keys in the tree.
+- The same with a crash at every fifth write.
+- Both tests fail with the state changed before `commit`, and with a
+  hook that forgets what it gave when asked again (checked by hand).
+- A put without a log record is visible, is gone after a restart, and
+  stays after a checkpoint.

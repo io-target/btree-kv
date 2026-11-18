@@ -444,3 +444,187 @@ fn the_delta_cap_of_the_store_reaches_the_tree() {
         assert_same(&again, &model);
     }
 }
+
+// ---------------------------------------------------------------- the checkpoint hook
+
+/// A caller with state of its own: a sum per bucket, which follows the batches. Every batch puts one key
+/// `{bucket}-task{w}-{i}` and adds `i + 1` to the sum of its bucket; its payload says so, for replay. The sums live in
+/// the tree as `{bucket}-sum`, put there by the checkpoint hook only.
+const BUCKETS: u64 = 32;
+
+#[derive(Default)]
+struct Sums {
+    sums: BTreeMap<u64, u64>,
+    /// Buckets that changed since the hook last gave them.
+    dirty: Vec<u64>,
+    /// What the hook gave for the checkpoint that has not started yet.
+    given: Vec<u64>,
+    asked_again: u64,
+}
+
+impl Sums {
+    fn add(&mut self, bucket: u64, amount: u64) {
+        *self.sums.entry(bucket).or_default() += amount;
+        self.dirty.push(bucket);
+    }
+
+    fn hook(&mut self, batch: &mut Batch, again: bool) {
+        if again {
+            self.asked_again += 1;
+        } else {
+            self.given.clear();
+        }
+        self.given.append(&mut self.dirty);
+        for bucket in &self.given {
+            batch.put(format!("{bucket:02}-sum").as_bytes(), &self.sums[bucket].to_le_bytes());
+        }
+    }
+}
+
+fn with_sums(s: &Store<Dev>) -> Rc<RefCell<Sums>> {
+    let sums = Rc::new(RefCell::new(Sums::default()));
+    let for_hook = sums.clone();
+    s.set_checkpoint_hook(move |batch, again| for_hook.borrow_mut().hook(batch, again));
+    sums
+}
+
+async fn sum_commit(s: &Store<Dev>, sums: &RefCell<Sums>, w: u64, i: u64) -> Result<Lsn> {
+    let (bucket, amount) = ((w * 7 + i * 5) % BUCKETS, i + 1);
+    let mut b = s.batch(&[bucket as u8, amount as u8]);
+    b.put(format!("{bucket:02}-task{w}-{i:04}").as_bytes(), &[w as u8; 300]);
+    // the state changes in the step that applies the batch
+    s.commit_with(b, |_| sums.borrow_mut().add(bucket, amount)).await
+}
+
+/// Open after a crash or a stop, as the caller would: the sums in the tree, plus the payloads of the replayed batches.
+/// They must be the sums of exactly the keys that are in the tree.
+fn assert_sums_match_keys(d: &Dev, cfg: Config, what: &str) -> Store<Dev> {
+    let mut sums = BTreeMap::new();
+    let mut replayed = Vec::new();
+    let s = block_on(Store::open(d.clone(), cfg, |_, p| {
+        replayed.push((u64::from(p[0]), u64::from(p[1])))
+    }))
+    .unwrap();
+    let mut want = BTreeMap::new();
+    let read = |k: &[u8], v: &[u8]| {
+        let k = std::str::from_utf8(k).unwrap();
+        let bucket: u64 = k[..2].parse().unwrap();
+        if &k[3..] == "sum" {
+            sums.insert(bucket, u64::from_le_bytes(v.try_into().unwrap()));
+        } else {
+            let i: u64 = k[k.len() - 4..].parse().unwrap();
+            *want.entry(bucket).or_default() += i + 1;
+        }
+        ControlFlow::Continue(())
+    };
+    block_on(s.scan(&mut Cursor::new(b"", None), read)).unwrap();
+    for (bucket, amount) in replayed {
+        *sums.entry(bucket).or_default() += amount;
+    }
+    assert_eq!(sums, want, "{what}");
+    s
+}
+
+#[test]
+fn the_state_a_hook_puts_matches_the_batches_of_its_checkpoint() {
+    // a cache so small that the hook often meets a page that is not in memory
+    let cfg = Config { cache_pages: 64, ..CFG };
+    let mut asked_again = 0;
+    for seed in 0..6 {
+        let d = dev(seed);
+        let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+        let sums = with_sums(&s);
+        let mut ex = Executor::new(seed);
+        for w in 0..4u64 {
+            let (s, sums) = (&s, &sums);
+            ex.spawn(async move {
+                for i in 0..200 {
+                    sum_commit(s, sums, w, i).await.unwrap();
+                }
+            });
+        }
+        let s2 = &s;
+        ex.spawn(async move {
+            while s2.last_lsn() < 800 {
+                s2.checkpoint().await.unwrap();
+                bt_io::sim::yield_now().await;
+            }
+        });
+        ex.run();
+        drop(ex);
+        asked_again += sums.borrow().asked_again;
+        // a stop without a last checkpoint: the batches after the latest checkpoint come back through replay
+        let again = assert_sums_match_keys(&Rc::new(d.restart()), cfg, &format!("seed {seed}"));
+        assert_eq!(again.last_lsn(), 800);
+        // and with one: nothing is replayed, the tree alone holds the sums
+        block_on(s.checkpoint()).unwrap();
+        let mut replayed = 0;
+        block_on(Store::open(Rc::new(d.restart()), cfg, |_, _| replayed += 1)).unwrap();
+        assert_eq!(replayed, 0);
+        assert_sums_match_keys(&Rc::new(d.restart()), cfg, &format!("seed {seed}, after a checkpoint"));
+    }
+    assert!(asked_again > 0, "the hook was asked again after a missing page");
+}
+
+#[test]
+fn a_crash_at_any_write_keeps_the_state_of_a_hook_in_step_with_its_checkpoint() {
+    let cfg = Config { cache_pages: 64, ..CFG };
+    let mut crashes = 0;
+    for nth in (1..3000).step_by(5) {
+        let d = dev(nth);
+        let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+        let sums = with_sums(&s);
+        d.crash_at_write(nth);
+        let mut ex = Executor::new(nth);
+        for w in 0..4u64 {
+            let (s, sums) = (&s, &sums);
+            ex.spawn(async move {
+                for i in 0..60 {
+                    if sum_commit(s, sums, w, i).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        let s2 = &s;
+        ex.spawn(async move {
+            while s2.checkpoint().await.is_ok() && s2.last_lsn() < 240 {
+                bt_io::sim::yield_now().await;
+            }
+        });
+        ex.run();
+        drop(ex);
+        if !d.is_dead() {
+            break;
+        }
+        crashes += 1;
+        let after = assert_sums_match_keys(&Rc::new(d.restart()), cfg, &format!("write {nth}"));
+        assert!(block_on(after.check()).is_ok());
+    }
+    assert!(crashes > 30, "{crashes} crash points");
+}
+
+#[test]
+fn state_can_be_put_without_a_log_record() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"logged", b"1");
+    block_on(s.commit(b)).unwrap();
+    let mut b = s.batch(&[]);
+    b.put(b"state", b"1");
+    block_on(s.apply_unlogged(&b)).unwrap();
+    assert_eq!(s.last_lsn(), 1, "no record");
+    assert_eq!(
+        block_on(s.get(b"state")).unwrap().as_deref(),
+        Some(&b"1"[..]),
+        "visible"
+    );
+    // without a checkpoint it is gone after a restart; with one it is there
+    let again = open(&Rc::new(d.restart()));
+    assert_eq!(block_on(again.get(b"state")).unwrap(), None);
+    assert_eq!(block_on(again.get(b"logged")).unwrap().as_deref(), Some(&b"1"[..]));
+    block_on(s.checkpoint()).unwrap();
+    let again = open(&Rc::new(d.restart()));
+    assert_eq!(block_on(again.get(b"state")).unwrap().as_deref(), Some(&b"1"[..]));
+}

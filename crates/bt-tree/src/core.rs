@@ -978,6 +978,11 @@ impl<D: Device> Core<D> {
         None
     }
 
+    /// True if a range delete left subtrees that [`Core::reap`] has not given up yet.
+    pub fn has_dead(&self) -> bool {
+        !self.dead.is_empty()
+    }
+
     /// The dead page `addr` cannot be read: give up that one page. What lies below it stays in use: a leak that only
     /// a repair can undo.
     pub fn forget_dead(&mut self, addr: u64) {

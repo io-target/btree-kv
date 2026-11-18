@@ -17,7 +17,7 @@
 use bt_io::{Clock, Device, Event, Slice, crc32c};
 use bt_tree::{Batch, Cursor, Tree};
 use bt_wal::{Lsn, Position, Wal};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -184,7 +184,11 @@ pub struct Store<D: Device + Clone> {
     checkpointing: Cell<bool>,
     checkpoint_done: Event,
     stopped: Cell<bool>,
+    /// The caller's hook for its own state; see [`Store::set_checkpoint_hook`].
+    hook: RefCell<Option<Hook>>,
 }
+
+type Hook = Box<dyn FnMut(&mut Batch, bool)>;
 
 impl<D: Device + Clone> fmt::Debug for Store<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -229,6 +233,7 @@ impl<D: Device + Clone> Store<D> {
             checkpointing: Cell::new(false),
             checkpoint_done: Event::default(),
             stopped: Cell::new(false),
+            hook: RefCell::new(None),
         })
     }
 
@@ -281,6 +286,7 @@ impl<D: Device + Clone> Store<D> {
             checkpointing: Cell::new(false),
             checkpoint_done: Event::default(),
             stopped: Cell::new(false),
+            hook: RefCell::new(None),
         })
     }
 
@@ -314,6 +320,16 @@ impl<D: Device + Clone> Store<D> {
     /// When the log is full or too many pages are dirty, the call waits for a checkpoint to make room. It never
     /// fails for that reason, unless the batch is larger than the log can ever hold.
     pub async fn commit(&self, batch: Batch) -> Result<Lsn> {
+        self.commit_with(batch, |_| ()).await
+    }
+
+    /// Like [`Store::commit`]. `at_apply` runs in the step that applies the batch and gives it its LSN.
+    ///
+    /// A caller with state of its own that follows the batches (see [`Store::set_checkpoint_hook`]) changes that
+    /// state here and nowhere else. Then a checkpoint, which asks for the state in the step it starts, gets exactly
+    /// the state of the batches it holds. Before the call is too early: the call may wait, and a checkpoint may run
+    /// in between. After the call is too late: the batch is in the tree from that step on.
+    pub async fn commit_with(&self, batch: Batch, at_apply: impl FnOnce(Lsn)) -> Result<Lsn> {
         let len = batch.as_bytes().len();
         loop {
             self.usable()?;
@@ -341,8 +357,37 @@ impl<D: Device + Clone> Store<D> {
         }
         // no await since the batch was applied: its place in the log is its place in the order of changes
         let lsn = self.or_poison(self.wal.append(batch.into_bytes()).map_err(Error::from))?;
+        at_apply(lsn);
         self.or_poison(self.wal.durable(lsn).await.map_err(Error::from))?;
         Ok(lsn)
+    }
+
+    /// Apply `batch` to the tree without a log record. Its payload is not used.
+    ///
+    /// Only for state that the caller can build again from the log: after a crash these changes are gone unless a
+    /// checkpoint wrote them. A caller with much state to bring up to date can put most of it this way, in parts,
+    /// before a checkpoint, and leave little for its hook.
+    pub async fn apply_unlogged(&self, batch: &Batch) -> Result<()> {
+        self.usable()?;
+        self.or_poison(self.tree.apply(batch).await.map_err(Error::from))
+    }
+
+    /// Set the hook that every checkpoint calls for the caller's own state.
+    ///
+    /// Use it for state that must match the tree at a checkpoint and is not logged by itself, such as an allocator's
+    /// map kept as keys. The rules:
+    ///
+    /// - The state is a function of the batches: it changes only in `at_apply` of [`Store::commit_with`].
+    /// - The hook fills the batch with puts and deletes that bring the state in the tree up to date. They are applied
+    ///   in the step that starts the checkpoint and are not logged.
+    /// - The hook can be asked several times for one checkpoint. `true` means: the checkpoint has not started since
+    ///   your last answer; give those changes again, with whatever changed since.
+    /// - After a crash, the tree holds the state as of the checkpoint, and the replay hook of [`Store::open`] gets
+    ///   every later batch: the caller reads the state and applies those payloads to it.
+    ///
+    /// The hook must not call the store.
+    pub fn set_checkpoint_hook(&self, hook: impl FnMut(&mut Batch, bool) + 'static) {
+        *self.hook.borrow_mut() = Some(Box::new(hook));
     }
 
     /// Return when the batch with this LSN, and every batch before it, is durable.
@@ -375,7 +420,21 @@ impl<D: Device + Clone> Store<D> {
     async fn checkpoint_now(&self) -> Result<()> {
         // the last batch in the tree the checkpoint writes: noted in the step that freezes the tree
         let frozen = Cell::new(0);
-        let begin = self.tree.checkpoint_begin(|| frozen.set(self.wal.last_lsn())).await;
+        // the hook is out of its place while the checkpoint may call it
+        let mut hook = self.hook.borrow_mut().take();
+        let ask = |batch: &mut Batch, again: bool| {
+            if let Some(hook) = hook.as_mut() {
+                hook(batch, again)
+            }
+        };
+        let begin = self
+            .tree
+            .checkpoint_begin_with(ask, || frozen.set(self.wal.last_lsn()))
+            .await;
+        // back in its place, unless the caller set another one meanwhile
+        if let Some(hook) = hook {
+            self.hook.borrow_mut().get_or_insert(hook);
+        }
         self.or_poison(begin.map_err(Error::from))?;
         let lsn = frozen.get();
         // the log first: the checkpoint must never be ahead of the log

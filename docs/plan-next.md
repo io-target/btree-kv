@@ -163,7 +163,7 @@ record is written for these keys.
 
 | Part | Rule |
 |---|---|
-| API | `store.checkpoint_with(hook)`. The hook fills a batch with puts and deletes |
+| API | **Done, changed while building** (`design.md` 23): `store.set_checkpoint_hook(hook)`, because the store also makes checkpoints by itself and each must call the hook; `commit_with(batch, at_apply)`, so that the caller's state changes in the step that applies; `apply_unlogged` for the slices. The hook fills a batch with puts and deletes |
 | Probe, then put | The store asks the hook for its batch, makes every page on the way to its keys resident, and applies it in the step that freezes the tree. If a page is missing in that step, nothing is applied, the page is loaded, and the hook is asked again |
 | Not logged | The state is a function of the log records up to the checkpoint LSN. After a crash, replay rebuilds it through the replay hook |
 | In slices | Like ceph-rust, a large set of keys may be put in several steps before the freeze; the step that freezes puts the rest |

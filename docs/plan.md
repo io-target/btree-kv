@@ -310,7 +310,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 1-16 | Everything from the workspace to the io_uring backend | Done, each with its tests |
 | 17+ | Allocation-count tests | Done |
 | 17+ | Benchmark with write-cost counters | Done (`cargo run --release -p bt-kv --example bench`) |
-| 17+ | Checkpoint hook for caller state | Not done |
+| 18 | Checkpoint hook for caller state | Done. See `design.md` section 23 |
 | 17a-17e | Leaf deltas: formats, settling at the freeze, cleaning and folding, the cap as a setting, entries built ahead of the freeze | Done. See `design.md` sections 19 to 22 |
 | 17f | The freeze step under 10 ms | Not done: 57 ms in the benchmark (`design.md` 22.3) |
 | 17+ | Prefix compression, smaller leaves | Not done |
