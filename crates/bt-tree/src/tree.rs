@@ -2218,6 +2218,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_longest_chain_is_folded_first_when_the_chains_near_the_cap() {
+        let cfg = Config {
+            page_size: PSZ,
+            delta_cap: 64 << 10,
+            ..Config::DEFAULT
+        };
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = T(block_on(Tree::create(dev.clone(), cfg)).unwrap());
+        for n in 0..16000 {
+            t.put(&key(n, 8), &[0; 150]).unwrap();
+        }
+        t.flush();
+        let chain = |t: &T, n: u64| t.0.core.borrow().chain_of(&key(n, 8));
+        // one leaf gets a long chain: an entry at each of six checkpoints
+        for round in 1..=6 {
+            t.put(&key(10, 8), &[round; 150]).unwrap();
+            t.flush();
+        }
+        let long = chain(&t, 10);
+        assert!(long > 6 * 150);
+        // many leaves get one entry each, until the chains hold more than three quarters of the cap
+        let mut n = 100;
+        while t.0.delta_stats().1 <= (64 << 10) / 4 * 3 {
+            for _ in 0..40 {
+                t.put(&key(n, 8), &[9; 150]).unwrap();
+                n += 30;
+            }
+            assert!(n < 4000 * 4);
+            t.flush();
+        }
+        assert_eq!(chain(&t, 10), long, "no fold below the mark");
+        let short = chain(&t, 100);
+        assert!(short > 0 && short < long / 3);
+        // the next checkpoint folds: the leaf with the longest chain is written whole, a short chain stays
+        let writes = dev.stats().write_bytes;
+        t.put(&key(15990, 8), &[9; 150]).unwrap();
+        t.flush();
+        assert_eq!(chain(&t, 10), 0, "the longest chain is gone");
+        assert_eq!(chain(&t, 100), short, "a short chain is kept");
+        // what is left is under the mark again, but for the entry this checkpoint added
+        let left = t.0.delta_stats().1;
+        assert!(left <= (64 << 10) / 4 * 3 + 256, "{left} bytes of chains");
+        // it took a few whole leaves, not one for each chain
+        assert!(dev.stats().write_bytes - writes < 40 * PSZ as u64);
+        assert_eq!(t.get(&key(10, 8)), Some(vec![6; 150]));
+        assert_eq!(t.reopen().get(&key(10, 8)), Some(vec![6; 150]));
+    }
+
+    #[test]
     fn keys_in_rising_order_leave_full_leaves() {
         // 8000 entries of 314 bytes are 615 full pages of 4 KiB
         let mut t = tree();

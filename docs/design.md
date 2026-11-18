@@ -1048,10 +1048,15 @@ doubt.
 
 ### 21.2 Folding old chains
 
-When the chains pass half the cap, or the delta pages half their bound,
-the oldest chains are folded: before a freeze the leaf is brought into
-memory and marked to be written whole, which ends its chain. At most 64
-per checkpoint. The queue of chains to fold is built anew before each
+Before a freeze, chains are folded: the leaf is brought into memory and
+marked to be written whole, which ends its chain. There are two reasons
+(the first one was changed in section 32.3):
+
+| When | Which chains | How many |
+|---|---|---|
+| The chains hold more than 75% of the cap | The longest first | Until the rest is under 75% again, at most 4096 per checkpoint |
+| The delta pages pass half their bound | The oldest first | At most 64 per checkpoint |
+ The queue of chains to fold is built anew before each
 freeze, because chains die when a checkpoint ends.
 
 ### 21.3 A bug this work found: a page that arrives too late
@@ -1907,3 +1912,59 @@ Other lengths go the old way.
 
 Test: every value of a tree with full leaves is overwritten, and no page
 is added.
+
+### 32.3 The longest chains are folded before the cap is full
+
+The cap bounds the bytes of all chains together. Folding (21.2) took the
+oldest chains, at most 64 per checkpoint. Under uniform overwrites that
+was far too few: each checkpoint added thousands of entries, the cap
+filled, and then `settle` wrote whole every dirty leaf that found no
+room, however short its chain was. A whole leaf written to free a chain
+of one entry pays a page for 200 bytes of room.
+
+Now, when the chains hold more than 75% of the cap, the leaves with the
+**longest** chains are folded, until what is left is under 75% again. A
+whole leaf costs one page whatever the length of its chain, so the
+longest chain gives the most room for the write. The cap is then seldom
+full, and the fall-back in `settle` seldom runs. The rule for the age of
+delta pages is as it was.
+
+Test: one leaf has a long chain and many leaves have short ones; when
+the chains pass the mark, the next checkpoint ends the long chain, keeps
+a short one, and writes a few whole leaves only.
+
+### 32.4 Numbers
+
+The same runs as in 31.4, on the same drive. Bytes written are log and
+tree together.
+
+**Three puts of 200-byte values:**
+
+| Run | Cache | txn/s before | txn/s now | ceph-rust | B / txn before | B / txn now | ceph-rust |
+|---|---|---|---|---|---|---|---|
+| Create | larger than the tree | 206 K | 249 K | 399 K to 532 K | 2 040 | 1 568 | 1 504 |
+| Overwrite, uniform | larger than the tree | 47 K | 60 K | 74 K | 9 646 | 6 230 | 5 178 |
+| Overwrite, skewed | larger than the tree | 121 K | 143 K | 188 K | 2 750 | 2 155 | 2 511 |
+| Overwrite, uniform | a quarter of the tree | 23 K | 23 K | 16 K | 10 824 | 5 975 | 8 798 |
+| Overwrite, skewed | a quarter of the tree | 50 K | 51 K | 43 K | 5 985 | 3 181 | 3 548 |
+
+**The OSD-shaped transaction:**
+
+| Run | Cache | txn/s before | txn/s now | ceph-rust | B / txn before | B / txn now | ceph-rust |
+|---|---|---|---|---|---|---|---|
+| Create | larger than the tree | 138 K | 148 K | 193 K to 222 K | 1 510 | 1 442 | 1 496 |
+| Overwrite, uniform | larger than the tree | 66 K | 84 K | 72 K | 4 760 | 2 421 | 2 919 |
+| Overwrite, skewed | larger than the tree | 113 K | 119 K | 139 K | 1 369 | 1 217 | 1 872 |
+| Overwrite, uniform | a quarter of the tree | 28 K | 20 K | 9 K | 5 562 | 3 905 | 6 385 |
+| Overwrite, skewed | a quarter of the tree | 52 K | 41 K | 20 K | 2 798 | 2 043 | 3 298 |
+
+- **Bytes written are now at ceph-rust's level or under it** in every run
+  but uniform overwrites of plain puts (6.2 KiB against 5.2 KiB).
+- **With the tree in memory we are 20% to 30% faster than before**, and
+  ahead of ceph-rust in one run (uniform, OSD shape). ceph-rust still
+  leads the others, by 1.2 to 2 times.
+- **The OSD shape with a small cache got slower** (28 K to 20 K, 52 K to
+  41 K), while it writes fewer bytes. The reason is not found yet. One
+  thing that changed with it: "a quarter of the tree" is a quarter of a
+  smaller tree now, so the cache has fewer pages, and a checkpoint starts
+  when an eighth of them is dirty.

@@ -22,6 +22,12 @@ use bt_io::Device;
 use std::cell::Cell;
 use std::collections::HashSet;
 
+/// Chains are folded, the longest first, when they hold more than this many percent of the cap.
+const FOLD_AT: usize = 75;
+/// The most leaves folded between two freezes for the length of their chains, and for the age of their chains.
+const FOLD_LONGEST: usize = 4096;
+const FOLD_OLDEST: usize = 64;
+
 mod scan;
 pub use scan::Cursor;
 
@@ -203,6 +209,9 @@ pub(crate) struct Core<D: Device> {
     /// were folded since the latest freeze.
     fold_queue: Vec<Base>,
     folded: usize,
+    /// Bytes of the chains folded since the latest freeze: they are still counted in `chain_bytes` until the
+    /// checkpoint that writes their leaves is done.
+    fold_freed: usize,
     fold_skipped: u64,
     /// The bitmap pages of the latest checkpoint.
     chain: Vec<u64>,
@@ -277,6 +286,7 @@ impl<D: Device> Core<D> {
             dirty: 0,
             fold_queue: Vec::new(),
             folded: 0,
+            fold_freed: 0,
             fold_skipped: 0,
             chain: Vec::new(),
             seq: 0,
@@ -1269,6 +1279,7 @@ impl<D: Device> Core<D> {
         entries.extend(self.clean_delta_pages(&entries));
         // the queue of chains to fold is built anew before each freeze: chains die at the end of a checkpoint
         self.folded = 0;
+        self.fold_freed = 0;
         self.fold_queue.clear();
         let extra = self.delta_pages(entries);
         // the dirty pages that are left, every child before its parent, the root last
@@ -1403,6 +1414,13 @@ impl<D: Device> Core<D> {
         false
     }
 
+    /// Bytes of the chain of the leaf that holds `key`. The leaf must be in memory.
+    #[cfg(test)]
+    pub fn chain_of(&self, key: &[u8]) -> usize {
+        let f = self.find_leaf(key).expect("the leaf is in memory");
+        self.frame(f).base.map_or(0, |base| self.chain_len(base))
+    }
+
     /// Number of leaves with an entry built ahead.
     #[cfg(test)]
     pub fn drafts(&self) -> usize {
@@ -1469,28 +1487,46 @@ impl<D: Device> Core<D> {
         out
     }
 
-    /// Fold old chains back into whole leaves when the chains or the delta pages pass half their budget: the leaf
-    /// is brought into memory and marked to be written whole by the next checkpoint, which ends its chain. Oldest
-    /// chains first, at most 64 between two freezes. `Err(want)`: a page must be loaded first; call again.
+    /// Fold chains back into whole leaves: the leaf is brought into memory and marked to be written whole by the next
+    /// checkpoint, which ends its chain. `Err(want)`: a page must be loaded first; call again.
+    ///
+    /// * When the chains pass [`FOLD_AT`] of the cap: the longest chains first, until what is left is under that
+    ///   mark again, at most [`FOLD_LONGEST`] between two freezes. A whole leaf costs one page whatever the length of
+    ///   its chain, so the longest chain gives the most room for the write. Without this the cap fills, and then
+    ///   every dirty leaf that finds no room is written whole, however short its chain is.
+    /// * When the delta pages pass half their bound: the oldest chains first, at most [`FOLD_OLDEST`], because a
+    ///   delta page is free only when all its entries are dead.
     pub fn fold(&mut self) -> std::result::Result<(), Want> {
-        let over = self.chain_bytes * 2 > self.delta_cap || self.dpages.len() * 2 > self.max_delta_pages();
-        if !over || self.folded >= 64 {
+        let mark = self.delta_cap / 100 * FOLD_AT;
+        let long = self.chain_bytes.saturating_sub(self.fold_freed) > mark && self.folded < FOLD_LONGEST;
+        let old = self.dpages.len() * 2 > self.max_delta_pages() && self.folded < FOLD_OLDEST;
+        if !long && !old {
             self.fold_queue.clear();
             return Ok(());
         }
         if self.fold_queue.is_empty() {
-            // oldest first: by the checkpoint of the delta page that holds the first entry
+            // the next one to fold is at the end
             let age = |c: &Chain| c.entries.first().map(|(_, page)| self.dpages[page].checkpoint);
             let mut all: Vec<_> = self
                 .chains
                 .values()
                 .flatten()
-                .filter_map(|c| Some((age(c)?, c.base)))
+                .filter_map(|c| Some((age(c)?, c.bytes, c.base)))
                 .collect();
-            all.sort_unstable_by_key(|&(age, base)| std::cmp::Reverse((age, base.at.addr)));
-            self.fold_queue = all.into_iter().map(|(_, base)| base).collect();
+            if long {
+                all.sort_unstable_by_key(|&(_, bytes, base)| (bytes, base.at.addr));
+            } else {
+                all.sort_unstable_by_key(|&(age, _, base)| std::cmp::Reverse((age, base.at.addr)));
+            }
+            self.fold_queue = all.into_iter().map(|(_, _, base)| base).collect();
         }
-        while self.folded < 64 {
+        loop {
+            let long = self.chain_bytes.saturating_sub(self.fold_freed) > mark && self.folded < FOLD_LONGEST;
+            let old = self.dpages.len() * 2 > self.max_delta_pages() && self.folded < FOLD_OLDEST;
+            if !long && !old {
+                self.fold_queue.clear();
+                break;
+            }
             let Some(&base) = self.fold_queue.last() else {
                 break;
             };
@@ -1517,6 +1553,7 @@ impl<D: Device> Core<D> {
                         self.touch_path(leaf);
                         self.frame_mut(leaf).whole = true;
                         self.folded += 1;
+                        self.fold_freed += self.chain_len(base);
                     }
                 }
             }
