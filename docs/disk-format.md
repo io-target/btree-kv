@@ -112,7 +112,7 @@ changes from here on, in place of a new version for each change:
 
 | Use | What happens |
 |---|---|
-| `Store::create` | Written **last**: block 1, then block 0, then `sync`. A device is a store only once everything else is in place. By then two checkpoints exist: the tree's own first one (slot B, `seq` 1, no meta) and the store's (slot A, `seq` 2, meta "nothing to replay") |
+| `Store::create` | Written **last**: block 1 and `sync`, then block 0 and `sync`. A device is a store only once everything else is in place. By then two checkpoints exist: the tree's own first one (slot B, `seq` 1, no meta) and the store's (slot A, `seq` 2, meta "nothing to replay") |
 | `Store::open` | Block 0 is read. If its magic or checksum is wrong, or it cannot be read, block 1 is taken instead. Then: version 2, no unknown bit in `ro_compat` or `incompat`, `checksum_type` 1; `id`, `block_size`, `page_size` and `log_blocks` equal to the caller's `Config` and device; the log and the tree inside the device, after block 1, not over each other. Else `NotAStore` |
 | Block 0 is damaged | The store opens from block 1. Block 0 is not written again |
 | Block 0 is whole but of another version or feature | Refused. The copy is for damage, not for a second opinion |

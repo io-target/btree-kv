@@ -174,12 +174,12 @@ fn superblock(b: &mut [u8], cfg: Config, lay: Layout) {
 
 /// True if `b` is a whole superblock: its checksum fits the length it states. Nothing else is looked at.
 fn superblock_whole(b: &[u8]) -> bool {
+    if b.len() < SB_LEN {
+        return false;
+    }
     let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
     let len = u32_at(12) as usize;
-    b.len() >= SB_LEN
-        && u32_at(4) == SB_MAGIC
-        && (SB_LEN..=b.len()).contains(&len)
-        && u32_at(0) == crc32c(0, &b[4..len])
+    u32_at(4) == SB_MAGIC && (SB_LEN..=b.len()).contains(&len) && u32_at(0) == crc32c(0, &b[4..len])
 }
 
 /// Read a whole superblock: the layout it gives for this device and configuration.
@@ -293,14 +293,14 @@ impl<D: Device + Clone> Store<D> {
         .await?;
         // the first checkpoint says: nothing to replay
         tree.checkpoint(&encode_meta(0, Position::START)).await?;
-        // the superblock last: a device is a store only once everything else is in place. The copy first: once
-        // block 0 is there, both are.
+        // the superblock last: a device is a store only once everything else is in place. The copy first, and
+        // durable: once block 0 is there, both are.
         for block in (0..SB_BLOCKS).rev() {
             let mut sb = dev.alloc(dev.geometry().block_size as usize);
             superblock(sb.as_mut(), cfg, lay);
             dev.write_at(block, sb).await.0.map_err(Error::Io)?;
+            dev.sync().await.map_err(Error::Io)?;
         }
-        dev.sync().await.map_err(Error::Io)?;
         Ok(Store {
             tree,
             wal,
