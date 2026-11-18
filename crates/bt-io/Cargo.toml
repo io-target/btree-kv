@@ -14,4 +14,5 @@ workspace = true
 bytes = ["dep:bytes"]
 
 [dependencies]
+crc32c = "0.6.8"
 bytes = { version = "1.9", optional = true }

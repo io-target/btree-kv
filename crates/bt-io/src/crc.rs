@@ -1,30 +1,11 @@
 //! CRC-32C (Castagnoli), the checksum of every page and log unit.
 
-const fn table() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0x82f6_3b78 } else { c >> 1 };
-            k += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-}
-
-static TABLE: [u32; 256] = table();
-
 /// CRC-32C of `data`, continuing from `crc` (0 to start).
+///
+/// The `crc32c` crate uses the CRC instructions of the CPU where it has them (x86-64 with SSE 4.2, aarch64 with
+/// the CRC extension) and a table otherwise.
 pub fn crc32c(crc: u32, data: &[u8]) -> u32 {
-    let mut c = !crc;
-    for &b in data {
-        c = TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
-    }
-    !c
+    crc32c::crc32c_append(crc, data)
 }
 
 #[cfg(test)]
