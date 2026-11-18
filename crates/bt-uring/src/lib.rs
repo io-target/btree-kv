@@ -16,24 +16,119 @@
 //! **Buffers.** The kernel reads and writes the buffer while a request is in flight, so the device owns the buffer for
 //! that time, not the future. A call that is dropped half-way leaves its buffer in the slot until the kernel is done.
 //!
-//! The file is opened without `O_DIRECT`, so plain `Vec<u8>` buffers work and `sync` (an `fdatasync` through the
-//! ring) is what makes writes durable. Direct I/O with aligned, registered buffers is a later step.
+//! **Direct I/O.** [`Options::direct`] opens the file with `O_DIRECT`: no page cache, the drive is read and written
+//! straight from the buffer. That needs buffers at aligned addresses, so the buffer type of this device is
+//! [`AlignedBuf`] in every mode.
+//!
+//! **When is a write durable?** That depends on the drive, and the caller says which it has: see [`Durability`].
 
-use bt_io::{Device, Error, Geometry, IoResult, Result};
+use bt_io::{Device, Error, Geometry, IoBuf, IoResult, Result};
 use io_uring::{IoUring, opcode, types};
+use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::future::poll_fn;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::ptr::NonNull;
 use std::task::{Poll, Waker};
+
+/// The address every buffer is aligned to: a memory page, which is a multiple of every drive's sector.
+const ALIGN: usize = 4096;
+
+/// Zeroed memory at an aligned address, as direct I/O needs it.
+pub struct AlignedBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl AlignedBuf {
+    /// A buffer of `len` zero bytes.
+    pub fn new(len: usize) -> AlignedBuf {
+        if len == 0 {
+            // nothing is allocated: an aligned address that is never read or written
+            let ptr = NonNull::new(std::ptr::without_provenance_mut(ALIGN)).expect("not null");
+            return AlignedBuf { ptr, len: 0 };
+        }
+        let layout = Layout::from_size_align(len, ALIGN).expect("a buffer length");
+        // SAFETY: the layout has a size that is not zero.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        match NonNull::new(ptr) {
+            Some(ptr) => AlignedBuf { ptr, len },
+            None => std::alloc::handle_alloc_error(layout),
+        }
+    }
+
+    /// A buffer with a copy of `bytes`.
+    pub fn from_slice(bytes: &[u8]) -> AlignedBuf {
+        let mut buf = AlignedBuf::new(bytes.len());
+        buf.as_mut().copy_from_slice(bytes);
+        buf
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            // SAFETY: the memory came from `alloc_zeroed` with this same layout, and nothing else frees it.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.len, ALIGN)) };
+        }
+    }
+}
+
+impl AsRef<[u8]> for AlignedBuf {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `ptr` is valid for `len` initialised bytes (they were zeroed), and `self` is borrowed.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl AsMut<[u8]> for AlignedBuf {
+    fn as_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and `self` is borrowed for writing, so no other reference exists.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::fmt::Debug for AlignedBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlignedBuf").field("len", &self.len).finish()
+    }
+}
+
+impl IoBuf for AlignedBuf {}
+
+/// What makes a write durable on the drive behind the device. The engine calls `sync` at its durability points in
+/// every mode; the mode says what `sync` and a write then do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// `sync` is an `fdatasync`. Right for any file and any drive; the only right mode without direct I/O.
+    #[default]
+    Sync,
+    /// The drive keeps completed writes through a power loss (power-loss protection, or its write cache is off):
+    /// `sync` does nothing. Only with direct I/O, and only on a block device or a file whose blocks are all
+    /// allocated: a file system may still hold metadata of a file back.
+    WriteThrough,
+    /// The drive has a volatile write cache: every write asks for it to be durable when it completes (the kernel
+    /// sends it with FUA), and `sync` does nothing. Only with direct I/O, as above.
+    Fua,
+}
+
+/// How to open a device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Open with `O_DIRECT`.
+    pub direct: bool,
+    pub durability: Durability,
+}
 
 /// A request in flight.
 #[derive(Debug)]
 struct Slot {
     /// The buffer the kernel uses. It stays here until the request is complete.
-    buf: Vec<u8>,
+    buf: AlignedBuf,
     /// The result, once the kernel is done.
     result: Option<i32>,
     waker: Option<Waker>,
@@ -45,6 +140,7 @@ struct Slot {
 pub struct UringDevice {
     file: File,
     geo: Geometry,
+    opts: Options,
     ring: RefCell<IoUring>,
     slots: RefCell<HashMap<u64, Slot>>,
     next_id: Cell<u64>,
@@ -73,23 +169,52 @@ enum Op {
 impl UringDevice {
     /// Create the file, `blocks` blocks long and reading as zeroes. It must not exist yet.
     pub fn create(path: &Path, block_size: u32, blocks: u64) -> Result<UringDevice> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(io)?;
-        file.set_len(u64::from(block_size) * blocks).map_err(io)?;
-        UringDevice::with(file, block_size, blocks)
+        UringDevice::create_with(path, block_size, blocks, Options::default())
     }
 
     /// Open an existing file or block device of `blocks` blocks.
     pub fn open(path: &Path, block_size: u32, blocks: u64) -> Result<UringDevice> {
-        let file = OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
-        UringDevice::with(file, block_size, blocks)
+        UringDevice::open_with(path, block_size, blocks, Options::default())
     }
 
-    fn with(file: File, block_size: u32, blocks: u64) -> Result<UringDevice> {
+    /// [`UringDevice::create`] with options.
+    pub fn create_with(path: &Path, block_size: u32, blocks: u64, opts: Options) -> Result<UringDevice> {
+        let file = Self::options(block_size, opts)?
+            .create_new(true)
+            .open(path)
+            .map_err(io)?;
+        file.set_len(u64::from(block_size) * blocks).map_err(io)?;
+        UringDevice::with(file, block_size, blocks, opts)
+    }
+
+    /// [`UringDevice::open`] with options.
+    ///
+    /// With direct I/O the block size must be a multiple of the sector size of the drive. The engine's 4 KiB block
+    /// is that for every drive: on one with 512-byte sectors a block is eight sectors. Such a block can tear in a
+    /// power loss; the checksums of pages and log units find it.
+    pub fn open_with(path: &Path, block_size: u32, blocks: u64, opts: Options) -> Result<UringDevice> {
+        let file = Self::options(block_size, opts)?.open(path).map_err(io)?;
+        UringDevice::with(file, block_size, blocks, opts)
+    }
+
+    fn options(block_size: u32, opts: Options) -> Result<OpenOptions> {
+        let mut open = OpenOptions::new();
+        open.read(true).write(true);
+        if opts.direct {
+            if !block_size.is_multiple_of(512) {
+                return Err(Error::Io("direct I/O needs blocks of whole 512-byte sectors".into()));
+            }
+            open.custom_flags(libc::O_DIRECT);
+        } else if opts.durability != Durability::Sync {
+            // through the page cache a completed write is in memory only
+            return Err(Error::Io(
+                "without direct I/O only `Durability::Sync` keeps writes".into(),
+            ));
+        }
+        Ok(open)
+    }
+
+    fn with(file: File, block_size: u32, blocks: u64, opts: Options) -> Result<UringDevice> {
         let geo = Geometry {
             block_size,
             blocks,
@@ -98,6 +223,7 @@ impl UringDevice {
         Ok(UringDevice {
             file,
             geo,
+            opts,
             ring: RefCell::new(IoUring::new(256).map_err(io)?),
             slots: RefCell::default(),
             next_id: Cell::new(1),
@@ -105,21 +231,30 @@ impl UringDevice {
     }
 
     /// Put a request in the ring. `None`: the ring is full right now; the caller tries again at its next poll.
-    fn start(&self, op: Op, buf: Vec<u8>) -> std::result::Result<u64, Vec<u8>> {
+    fn start(&self, op: Op, buf: AlignedBuf) -> std::result::Result<u64, AlignedBuf> {
         let id = self.next_id.get();
         let fd = types::Fd(self.file.as_raw_fd());
         let bs = u64::from(self.geo.block_size);
         let entry = match op {
-            Op::Read(block) => opcode::Read::new(fd, buf.as_ptr().cast_mut(), buf.len() as u32)
+            Op::Read(block) => opcode::Read::new(fd, buf.ptr.as_ptr(), buf.len as u32)
                 .offset(block * bs)
                 .build(),
-            Op::Write(block) => opcode::Write::new(fd, buf.as_ptr(), buf.len() as u32)
-                .offset(block * bs)
-                .build(),
+            Op::Write(block) => {
+                // with `Fua` the write itself is durable when it completes
+                let flags = if self.opts.durability == Durability::Fua {
+                    libc::RWF_DSYNC
+                } else {
+                    0
+                };
+                opcode::Write::new(fd, buf.ptr.as_ptr(), buf.len as u32)
+                    .offset(block * bs)
+                    .rw_flags(flags)
+                    .build()
+            }
             Op::Sync => opcode::Fsync::new(fd).flags(types::FsyncFlags::DATASYNC).build(),
         };
-        // SAFETY: the entry points into `buf`. The buffer is moved into the slot below and stays there, at the same
-        // heap address, until the completion of this request has been taken: a slot is removed only then.
+        // SAFETY: the entry points into the memory of `buf`. The buffer is moved into the slot below and its memory
+        // stays where it is until the completion of this request has been taken: a slot is removed only then.
         let pushed = unsafe { self.ring.borrow_mut().submission().push(&entry.user_data(id)) };
         if pushed.is_err() {
             return Err(buf);
@@ -173,7 +308,7 @@ impl UringDevice {
     }
 
     /// Run one request to its end. `expect`: the byte count that means success.
-    async fn request(&self, op: Op, buf: Vec<u8>, expect: usize) -> IoResult<Vec<u8>> {
+    async fn request(&self, op: Op, buf: AlignedBuf, expect: usize) -> IoResult<AlignedBuf> {
         let mut pending = Some(buf);
         let mut guard = Orphan { dev: self, id: None };
         poll_fn(|cx| {
@@ -237,34 +372,38 @@ impl Drop for Orphan<'_> {
 }
 
 impl Device for UringDevice {
-    type Buf = Vec<u8>;
+    type Buf = AlignedBuf;
 
     fn geometry(&self) -> Geometry {
         self.geo
     }
 
-    fn alloc(&self, len: usize) -> Vec<u8> {
-        vec![0; len]
+    fn alloc(&self, len: usize) -> AlignedBuf {
+        AlignedBuf::new(len)
     }
 
-    async fn read_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
-        if let Err(e) = self.geo.check(block, buf.len()) {
+    async fn read_at(&self, block: u64, buf: AlignedBuf) -> IoResult<AlignedBuf> {
+        if let Err(e) = self.geo.check(block, buf.len) {
             return (Err(e), buf);
         }
-        let len = buf.len();
+        let len = buf.len;
         self.request(Op::Read(block), buf, len).await
     }
 
-    async fn write_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
-        if let Err(e) = self.geo.check(block, buf.len()) {
+    async fn write_at(&self, block: u64, buf: AlignedBuf) -> IoResult<AlignedBuf> {
+        if let Err(e) = self.geo.check(block, buf.len) {
             return (Err(e), buf);
         }
-        let len = buf.len();
+        let len = buf.len;
         self.request(Op::Write(block), buf, len).await
     }
 
     async fn sync(&self) -> Result<()> {
-        self.request(Op::Sync, Vec::new(), 0).await.0
+        match self.opts.durability {
+            Durability::Sync => self.request(Op::Sync, AlignedBuf::new(0), 0).await.0,
+            // every completed write is durable already
+            Durability::WriteThrough | Durability::Fua => Ok(()),
+        }
     }
 }
 
@@ -296,40 +435,102 @@ mod tests {
         }
     }
 
+    fn filled(byte: u8, len: usize) -> AlignedBuf {
+        AlignedBuf::from_slice(&vec![byte; len])
+    }
+
+    /// The modes to test: through the page cache, and direct with each way to be durable.
+    const MODES: [Options; 4] = [
+        Options {
+            direct: false,
+            durability: Durability::Sync,
+        },
+        Options {
+            direct: true,
+            durability: Durability::Sync,
+        },
+        Options {
+            direct: true,
+            durability: Durability::WriteThrough,
+        },
+        Options {
+            direct: true,
+            durability: Durability::Fua,
+        },
+    ];
+
+    #[test]
+    fn a_buffer_is_aligned_zeroed_and_keeps_what_is_written_to_it() {
+        for len in [0, 512, 4096, 8192, 1 << 20] {
+            let mut b = AlignedBuf::new(len);
+            assert_eq!(b.as_ref().len(), len);
+            assert!(b.as_ref().iter().all(|&x| x == 0));
+            assert_eq!(b.as_ref().as_ptr() as usize % ALIGN, 0);
+            b.as_mut().fill(9);
+            assert!(b.as_ref().iter().all(|&x| x == 9));
+        }
+        assert_eq!(AlignedBuf::from_slice(b"abc").as_ref(), b"abc");
+    }
+
+    #[test]
+    fn modes_that_would_lose_writes_are_refused() {
+        let tmp = Temp::new("refuse");
+        for durability in [Durability::WriteThrough, Durability::Fua] {
+            let opts = Options {
+                direct: false,
+                durability,
+            };
+            assert!(UringDevice::create_with(&tmp.0, 4096, 8, opts).is_err());
+            assert!(!tmp.0.exists(), "nothing was made");
+        }
+        let opts = Options {
+            direct: true,
+            durability: Durability::Sync,
+        };
+        assert!(
+            UringDevice::create_with(&tmp.0, 1000, 8, opts).is_err(),
+            "not whole sectors"
+        );
+    }
+
     #[test]
     fn a_write_is_read_back_and_survives_reopen() {
-        let tmp = Temp::new("rw");
-        {
-            let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
-            block_on(d.write_at(3, vec![7; 8192])).0.unwrap();
-            block_on(d.sync()).unwrap();
-            let (r, buf) = block_on(d.read_at(3, d.alloc(8192)));
-            assert_eq!((r, buf), (Ok(()), vec![7; 8192]));
-            let (r, buf) = block_on(d.read_at(63, vec![0; 8192]));
-            assert!(matches!(r, Err(Error::OutOfRange { .. })) && buf.len() == 8192);
+        for (n, opts) in MODES.into_iter().enumerate() {
+            let tmp = Temp::new(&format!("rw{n}"));
+            {
+                let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
+                block_on(d.write_at(3, filled(7, 8192))).0.unwrap();
+                block_on(d.sync()).unwrap();
+                let (r, buf) = block_on(d.read_at(3, d.alloc(8192)));
+                assert_eq!((r, buf.as_ref()), (Ok(()), &[7; 8192][..]), "{opts:?}");
+                let (r, buf) = block_on(d.read_at(63, d.alloc(8192)));
+                assert!(matches!(r, Err(Error::OutOfRange { .. })) && buf.as_ref().len() == 8192);
+            }
+            let d = UringDevice::open_with(&tmp.0, 4096, 64, opts).unwrap();
+            let (r, buf) = block_on(d.read_at(4, d.alloc(4096)));
+            assert_eq!((r, buf.as_ref()), (Ok(()), &[7; 4096][..]));
+            let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
+            assert_eq!((r, buf.as_ref()), (Ok(()), &[0; 4096][..]));
         }
-        let d = UringDevice::open(&tmp.0, 4096, 64).unwrap();
-        let (r, buf) = block_on(d.read_at(4, d.alloc(4096)));
-        assert_eq!((r, buf), (Ok(()), vec![7; 4096]));
-        let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
-        assert_eq!((r, buf), (Ok(()), vec![0; 4096]));
     }
 
     #[test]
     fn many_requests_in_flight_complete_with_their_own_data() {
-        let tmp = Temp::new("many");
-        let d = UringDevice::create(&tmp.0, 4096, 1024).unwrap();
-        let mut ex = Executor::new(1);
-        // more tasks than the ring has entries, so some find it full and try again
-        for n in 0..600u64 {
-            let d = &d;
-            ex.spawn(async move {
-                d.write_at(n, vec![n as u8; 4096]).await.0.unwrap();
-                let (r, buf) = d.read_at(n, d.alloc(4096)).await;
-                assert_eq!((r, buf), (Ok(()), vec![n as u8; 4096]));
-            });
+        for (m, opts) in MODES.into_iter().enumerate() {
+            let tmp = Temp::new(&format!("many{m}"));
+            let d = UringDevice::create_with(&tmp.0, 4096, 1024, opts).unwrap();
+            let mut ex = Executor::new(1);
+            // more tasks than the ring has entries, so some find it full and try again
+            for n in 0..600u64 {
+                let d = &d;
+                ex.spawn(async move {
+                    d.write_at(n, filled(n as u8, 4096)).await.0.unwrap();
+                    let (r, buf) = d.read_at(n, d.alloc(4096)).await;
+                    assert_eq!((r, buf.as_ref()), (Ok(()), &[n as u8; 4096][..]));
+                });
+            }
+            ex.run();
         }
-        ex.run();
     }
 
     #[test]
@@ -337,7 +538,7 @@ mod tests {
         let tmp = Temp::new("drop");
         let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
         {
-            let mut w = std::pin::pin!(d.write_at(0, vec![1; 4096]));
+            let mut w = std::pin::pin!(d.write_at(0, filled(1, 4096)));
             assert!(bt_io::sim::poll_once(w.as_mut()).is_none() || d.slots.borrow().is_empty());
         }
         // the request is in the kernel; its buffer stays with the device until it completes
@@ -345,12 +546,18 @@ mod tests {
             d.wait().unwrap();
         }
         let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
-        assert_eq!((r, buf), (Ok(()), vec![1; 4096]));
+        assert_eq!((r, buf.as_ref()), (Ok(()), &[1; 4096][..]));
     }
 
     #[test]
     fn the_store_runs_on_it() {
-        let tmp = Temp::new("store");
+        for (m, opts) in MODES.into_iter().enumerate() {
+            the_store_runs(&format!("store{m}"), opts);
+        }
+    }
+
+    fn the_store_runs(name: &str, opts: Options) {
+        let tmp = Temp::new(name);
         let cfg = Config {
             page_size: 4096,
             cache_pages: 256,
@@ -361,7 +568,7 @@ mod tests {
         };
         let mut model = BTreeMap::new();
         {
-            let dev = Rc::new(UringDevice::create(&tmp.0, 4096, 1 << 14).unwrap());
+            let dev = Rc::new(UringDevice::create_with(&tmp.0, 4096, 1 << 14, opts).unwrap());
             let s = block_on(Store::create(dev, cfg)).unwrap();
             let mut rng = Rng::new(1);
             for _ in 0..3000 {
@@ -380,7 +587,7 @@ mod tests {
             assert!(s.checkpointed_lsn() > 0, "the log wrapped and checkpoints ran");
         }
         // a new process would do this: open the file and recover
-        let dev = Rc::new(UringDevice::open(&tmp.0, 4096, 1 << 14).unwrap());
+        let dev = Rc::new(UringDevice::open_with(&tmp.0, 4096, 1 << 14, opts).unwrap());
         let s = block_on(Store::open(dev, cfg, |_, _| {})).unwrap();
         let mut got = BTreeMap::new();
         let all = |k: &[u8], v: &[u8]| {

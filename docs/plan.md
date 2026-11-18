@@ -316,7 +316,8 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 19a | Prefix compression in leaves | Done. See `design.md` section 24 |
 | 19b | Compact interior pages | Put off: interior pages are 0.3 % of the benchmark tree (`plan-next.md` 19) |
 | 17+ | `bytes` conversions for device buffers | Not done |
-| - | Direct I/O with aligned buffers in `bt-uring` | Not done |
+| 20a | Direct I/O with aligned buffers in `bt-uring`, durability modes | Done. See `design.md` section 25 |
+| 20b | Buffers registered with the ring | Not done: to decide after a run on a real drive |
 | - | `LICENSE` file | Not added: only the SPDX id in `Cargo.toml` |
 
 ## 8. Conventions

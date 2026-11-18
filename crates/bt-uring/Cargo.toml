@@ -17,6 +17,7 @@ all = { level = "warn", priority = -1 }
 [dependencies]
 bt-io = { path = "../bt-io" }
 io-uring = "0.7"
+libc = "0.2"
 
 [dev-dependencies]
 bt-kv = { path = "../bt-kv" }

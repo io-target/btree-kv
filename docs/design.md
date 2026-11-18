@@ -866,14 +866,11 @@ io_uring. It is the backend for real use on Linux.
 | Who owns the buffer | The device, while the request is in flight. A call that is dropped half-way leaves the buffer in its slot until the kernel is done with it |
 | A full ring | The call tries again at its next poll, after completions were taken |
 | Driving the ring | Every poll takes completions, so an executor that polls in a loop needs nothing more. An executor that sleeps until a waker fires calls `UringDevice::wait` when it has nothing to run |
-| Durability | The file is opened without `O_DIRECT`; `sync` is an `fdatasync` through the ring. The engine calls it at its durability points |
+| Durability | By default the file is opened without `O_DIRECT` and `sync` is an `fdatasync` through the ring. The engine calls it at its durability points. Direct I/O and the other modes: section 25 |
 
-This is the one engine crate with `unsafe`: one block, where the request
-that points into the buffer is put in the ring. It does not use the
-workspace lints.
-
-Not done yet: direct I/O with aligned, registered buffers. That needs its
-own buffer type, which the `Device::Buf` design allows for.
+This is the one engine crate with `unsafe`: where the request that points
+into the buffer is put in the ring, and in the aligned buffer of section
+25. It does not use the workspace lints.
 
 Tests: read back and reopen; 600 tasks in flight on a ring of 256
 entries; a dropped call; and the store itself, run and recovered on a
@@ -1365,3 +1362,49 @@ entries of about 230 bytes, so it gains little (tree bytes per update,
 cap 64 MiB): create 1339 to 1317, uniform overwrite in the cache 3127 to
 2960, with a quarter cache 4054 to 3780. Prefixes pay with long keys, not
 with these.
+
+## 25. Direct I/O in `bt-uring` (20a)
+
+```
+ buffered (default)                      direct (Options::direct)
+ engine -> page cache -> drive           engine -> drive
+ a write is in memory until fdatasync    a write is on the drive when it completes
+ any buffer                              the buffer must lie at an aligned address
+```
+
+**The buffer.** `UringDevice::Buf` is now `AlignedBuf` in every mode:
+zeroed memory aligned to 4096 bytes. This is what `Device::Buf` was made
+generic for; the tree, the log and the store did not change by a line.
+
+**The block.** The engine's block is 4 KiB. A drive with 512-byte sectors
+takes it as eight sectors. Such a block can tear in a power loss; the
+checksums of pages and log units find it, as in ceph-rust.
+
+**When is a completed write durable?** It depends on the drive, so the
+caller says which drive it has:
+
+| `Durability` | For | A write | `sync` |
+|---|---|---|---|
+| `Sync` (default) | Any file, any drive | Plain | `fdatasync` |
+| `WriteThrough` | A drive with power-loss protection, or with its write cache off | Plain | Nothing |
+| `Fua` | A drive with a volatile write cache | Carries `RWF_DSYNC`: the kernel sends it with FUA, and it is durable when it completes | Nothing |
+
+| Rule | Why |
+|---|---|
+| `WriteThrough` and `Fua` are refused without direct I/O | Through the page cache a completed write is only in memory |
+| They are meant for a block device, or a file whose blocks are all allocated | A file system may hold back its own metadata for a file that grows |
+| The engine still calls `sync` at every durability point | The mode is the device's business. The engine's order of writes is the same on every drive |
+
+The first version of the engine aims at write-through drives. `Fua` is
+the simple way to be correct on the others: every write pays for a
+flush. Batching flushes instead (the "write cache" mode of the plan) is
+a change in the engine, not here.
+
+Not built: buffers registered with the ring (`ReadFixed`, `WriteFixed`).
+To decide after a run on a real drive shows what the kernel spends on
+pinning buffers.
+
+Tests: every test of the crate runs in four modes (buffered; direct with
+`Sync`, `WriteThrough`, `Fua`), the store included; the buffer is
+aligned and zeroed; modes that would lose writes, and blocks that are not
+whole sectors, are refused.

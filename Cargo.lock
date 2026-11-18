@@ -45,6 +45,7 @@ dependencies = [
  "bt-kv",
  "bt-tree",
  "io-uring",
+ "libc",
 ]
 
 [[package]]
