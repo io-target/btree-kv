@@ -18,6 +18,8 @@ the rest, with open questions for the project owner.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings   # with the feature `bytes`; CI runs both
+cargo test --workspace --all-features
 cargo test -p bt-io a_crash_tears        # one test, by a part of its name
 cargo run --release -p bt-kv --example bench
 ```

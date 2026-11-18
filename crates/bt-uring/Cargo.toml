@@ -14,7 +14,12 @@ missing_debug_implementations = "warn"
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 
+[features]
+# `AlignedBuf` to and from `bytes::Bytes` without a copy.
+bytes = ["dep:bytes", "bt-io/bytes"]
+
 [dependencies]
+bytes = { version = "1.9", optional = true }
 bt-io = { path = "../bt-io" }
 io-uring = "0.7"
 libc = "0.2"

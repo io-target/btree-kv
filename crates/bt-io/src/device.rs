@@ -2,9 +2,26 @@ use std::fmt;
 use std::rc::Rc;
 
 /// A buffer a [`Device`] reads into and writes from. Its length is a whole number of blocks.
-pub trait IoBuf: AsRef<[u8]> + AsMut<[u8]> + 'static {}
+pub trait IoBuf: AsRef<[u8]> + AsMut<[u8]> + 'static {
+    /// The buffer as shared bytes that no longer change, for example a page that was read and goes out to a network.
+    ///
+    /// A buffer type that can hand its memory over does so without a copy, and the memory is freed when the last
+    /// owner of the bytes drops them. The default copies.
+    #[cfg(feature = "bytes")]
+    fn into_shared(self) -> bytes::Bytes
+    where
+        Self: Sized,
+    {
+        bytes::Bytes::copy_from_slice(self.as_ref())
+    }
+}
 
-impl IoBuf for Vec<u8> {}
+impl IoBuf for Vec<u8> {
+    #[cfg(feature = "bytes")]
+    fn into_shared(self) -> bytes::Bytes {
+        bytes::Bytes::from(self)
+    }
+}
 
 /// The shape of a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +106,15 @@ pub trait Device {
 
     /// Return when every completed write is on stable media.
     async fn sync(&self) -> Result<()>;
+
+    /// A buffer for [`Device::write_at`] that uses the memory of `bytes` with no copy. `None`: this device cannot do
+    /// that for these bytes (it needs another buffer type, another alignment or length); the caller copies them into
+    /// a buffer from [`Device::alloc`].
+    #[cfg(feature = "bytes")]
+    fn view(&self, bytes: &bytes::Bytes) -> Option<Self::Buf> {
+        let _ = bytes;
+        None
+    }
 }
 
 macro_rules! forward_device {
@@ -111,6 +137,10 @@ macro_rules! forward_device {
             async fn sync(&self) -> Result<()> {
                 (**self).sync().await
             }
+            #[cfg(feature = "bytes")]
+            fn view(&self, bytes: &bytes::Bytes) -> Option<Self::Buf> {
+                (**self).view(bytes)
+            }
         }
     };
 }
@@ -121,6 +151,45 @@ forward_device!(Rc<D>);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn a_vec_becomes_shared_bytes_without_a_copy_and_other_buffers_by_one() {
+        struct Plain(Vec<u8>);
+        impl AsRef<[u8]> for Plain {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl AsMut<[u8]> for Plain {
+            fn as_mut(&mut self) -> &mut [u8] {
+                &mut self.0
+            }
+        }
+        impl IoBuf for Plain {}
+
+        let v = vec![7u8; 4096];
+        let at = v.as_ptr();
+        let shared = v.into_shared();
+        assert_eq!(
+            (shared.as_ptr(), &shared[..]),
+            (at, &[7u8; 4096][..]),
+            "the same memory"
+        );
+        let p = Plain(vec![8; 16]);
+        let at = p.0.as_ptr();
+        let shared = p.into_shared();
+        assert!(shared.as_ptr() != at && shared[..] == [8; 16], "a copy");
+    }
+
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn a_device_that_cannot_borrow_bytes_says_so() {
+        let dev = crate::sim::SimDevice::new(4096, 8, 0);
+        let bytes = bytes::Bytes::from(vec![1u8; 4096]);
+        assert!(dev.view(&bytes).is_none());
+        assert!(Rc::new(dev).view(&bytes).is_none(), "through a handle too");
+    }
 
     const GEO: Geometry = Geometry {
         block_size: 4096,

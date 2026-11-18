@@ -39,24 +39,46 @@ use std::task::{Poll, Waker};
 const ALIGN: usize = 4096;
 
 /// Zeroed memory at an aligned address, as direct I/O needs it.
+///
+/// With the feature `bytes` a buffer can also be a view of shared bytes ([`Device::view`]): it then reads that memory
+/// and never writes it. Asking such a buffer for `&mut` makes it a buffer of its own first, with a copy.
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
+    /// The owner of the memory, if the buffer is a view. `None`: the buffer owns it.
+    #[cfg(feature = "bytes")]
+    shared: Option<bytes::Bytes>,
 }
 
+// SAFETY: a buffer is the only owner of its memory, or a view of `Bytes`, which is `Send` and never written through.
+// Nothing in it is tied to a thread.
+#[cfg(feature = "bytes")]
+unsafe impl Send for AlignedBuf {}
+
 impl AlignedBuf {
+    fn from_raw(ptr: NonNull<u8>, len: usize) -> AlignedBuf {
+        AlignedBuf {
+            ptr,
+            len,
+            #[cfg(feature = "bytes")]
+            shared: None,
+        }
+    }
+
     /// A buffer of `len` zero bytes.
     pub fn new(len: usize) -> AlignedBuf {
         if len == 0 {
             // nothing is allocated: an aligned address that is never read or written
             let ptr = NonNull::new(std::ptr::without_provenance_mut(ALIGN)).expect("not null");
-            return AlignedBuf { ptr, len: 0 };
+            return AlignedBuf::from_raw(ptr, 0);
         }
         let layout = Layout::from_size_align(len, ALIGN).expect("a buffer length");
         // SAFETY: the layout has a size that is not zero.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        #[cfg(test)]
+        tests::LIVE.with(|live| live.set(live.get() + 1));
         match NonNull::new(ptr) {
-            Some(ptr) => AlignedBuf { ptr, len },
+            Some(ptr) => AlignedBuf::from_raw(ptr, len),
             None => std::alloc::handle_alloc_error(layout),
         }
     }
@@ -67,11 +89,28 @@ impl AlignedBuf {
         buf.as_mut().copy_from_slice(bytes);
         buf
     }
+
+    /// True if the memory belongs to this buffer alone.
+    fn owned(&self) -> bool {
+        #[cfg(feature = "bytes")]
+        return self.shared.is_none();
+        #[cfg(not(feature = "bytes"))]
+        true
+    }
+
+    /// Make a view a buffer of its own, with a copy of the bytes: only then may the memory be written.
+    fn unshare(&mut self) {
+        if !self.owned() {
+            *self = AlignedBuf::from_slice(self.as_ref());
+        }
+    }
 }
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        if self.len > 0 {
+        if self.len > 0 && self.owned() {
+            #[cfg(test)]
+            tests::LIVE.with(|live| live.set(live.get() - 1));
             // SAFETY: the memory came from `alloc_zeroed` with this same layout, and nothing else frees it.
             unsafe { std::alloc::dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.len, ALIGN)) };
         }
@@ -80,14 +119,16 @@ impl Drop for AlignedBuf {
 
 impl AsRef<[u8]> for AlignedBuf {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: `ptr` is valid for `len` initialised bytes (they were zeroed), and `self` is borrowed.
+        // SAFETY: `ptr` is valid for `len` initialised bytes: its own zeroed memory, or the memory of the `Bytes` it
+        // holds. `self` is borrowed.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl AsMut<[u8]> for AlignedBuf {
     fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as above, and `self` is borrowed for writing, so no other reference exists.
+        self.unshare();
+        // SAFETY: the memory is the buffer's own now, and `self` is borrowed for writing: no other reference exists.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -98,7 +139,20 @@ impl std::fmt::Debug for AlignedBuf {
     }
 }
 
-impl IoBuf for AlignedBuf {}
+impl IoBuf for AlignedBuf {
+    /// No copy: the bytes own the buffer, and its memory is freed when their last owner drops them.
+    #[cfg(feature = "bytes")]
+    fn into_shared(mut self) -> bytes::Bytes {
+        match self.shared.take() {
+            // a view: hand its bytes back. The memory is theirs, so the buffer must not free it when it goes
+            Some(bytes) => {
+                self.len = 0;
+                bytes
+            }
+            None => bytes::Bytes::from_owner(self),
+        }
+    }
+}
 
 /// What makes a write durable on the drive behind the device. The engine calls `sync` at its durability points in
 /// every mode; the mode says what `sync` and a write then do.
@@ -382,10 +436,12 @@ impl Device for UringDevice {
         AlignedBuf::new(len)
     }
 
-    async fn read_at(&self, block: u64, buf: AlignedBuf) -> IoResult<AlignedBuf> {
+    async fn read_at(&self, block: u64, mut buf: AlignedBuf) -> IoResult<AlignedBuf> {
         if let Err(e) = self.geo.check(block, buf.len) {
             return (Err(e), buf);
         }
+        // the kernel writes into the buffer: never into bytes that others share
+        buf.unshare();
         let len = buf.len;
         self.request(Op::Read(block), buf, len).await
     }
@@ -404,6 +460,20 @@ impl Device for UringDevice {
             // every completed write is durable already
             Durability::WriteThrough | Durability::Fua => Ok(()),
         }
+    }
+
+    /// The bytes as a write buffer with no copy, if they lie at an aligned address and are whole blocks.
+    #[cfg(feature = "bytes")]
+    fn view(&self, bytes: &bytes::Bytes) -> Option<AlignedBuf> {
+        let ptr = NonNull::new(bytes.as_ptr().cast_mut())?;
+        let fits = !bytes.is_empty()
+            && bytes.len().is_multiple_of(self.geo.block_size as usize)
+            && (ptr.as_ptr() as usize).is_multiple_of(ALIGN);
+        fits.then(|| AlignedBuf {
+            ptr,
+            len: bytes.len(),
+            shared: Some(bytes.clone()),
+        })
     }
 }
 
@@ -432,6 +502,67 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    thread_local! {
+        /// Aligned allocations alive in this thread: a test runs in a thread of its own.
+        pub(super) static LIVE: Cell<isize> = const { Cell::new(0) };
+    }
+
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn a_buffer_becomes_shared_bytes_without_a_copy_and_is_freed_with_the_last_owner() {
+        let live = || LIVE.with(Cell::get);
+        let buf = filled(5, 8192);
+        let at = buf.as_ref().as_ptr();
+        assert_eq!(live(), 1);
+        let shared = buf.into_shared();
+        assert_eq!(
+            (shared.as_ptr(), &shared[..]),
+            (at, &[5u8; 8192][..]),
+            "the same memory"
+        );
+        let (first, second) = (shared.slice(..4096), shared.clone());
+        drop(shared);
+        drop(first);
+        assert_eq!(live(), 1, "an owner is left");
+        drop(second);
+        assert_eq!(live(), 0, "freed with the last owner");
+    }
+
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn a_write_can_borrow_shared_bytes_and_never_changes_them() {
+        let live = || LIVE.with(Cell::get);
+        for (m, opts) in MODES.into_iter().enumerate() {
+            let tmp = Temp::new(&format!("view{m}"));
+            let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
+            let bytes = filled(6, 8192).into_shared();
+            // whole blocks at an aligned address: no copy
+            let view = d.view(&bytes).expect("aligned bytes");
+            assert_eq!((view.as_ref().as_ptr(), live()), (bytes.as_ptr(), 1));
+            let (r, view) = block_on(d.write_at(2, view));
+            r.unwrap();
+            let (r, back) = block_on(d.read_at(2, d.alloc(8192)));
+            assert_eq!((r, back.as_ref()), (Ok(()), &bytes[..]));
+            drop(back);
+            // a read into the view, and a change of it, go to a copy: the shared bytes stay as they are
+            block_on(d.write_at(9, filled(1, 8192))).0.unwrap();
+            let (r, mut read) = block_on(d.read_at(9, view));
+            assert_eq!((r, read.as_ref()), (Ok(()), &[1u8; 8192][..]));
+            read.as_mut().fill(2);
+            let mut view = d.view(&bytes).unwrap();
+            view.as_mut()[0] = 3;
+            assert_eq!(bytes[..], [6u8; 8192]);
+            // a view that comes back as bytes is the same bytes
+            assert_eq!(d.view(&bytes).unwrap().into_shared().as_ptr(), bytes.as_ptr());
+            // not aligned, or not whole blocks: the caller copies
+            assert!(d.view(&bytes.slice(1..4097)).is_none());
+            assert!(d.view(&bytes.slice(..100)).is_none());
+            assert!(d.view(&bytes::Bytes::new()).is_none());
+            drop((read, view, bytes));
+            assert_eq!(live(), 0);
         }
     }
 

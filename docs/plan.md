@@ -315,7 +315,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 17f | The freeze step under 10 ms | Not done: 57 ms in the benchmark (`design.md` 22.3) |
 | 19a | Prefix compression in leaves | Done. See `design.md` section 24 |
 | 19b | Compact interior pages | Put off: interior pages are 0.3 % of the benchmark tree (`plan-next.md` 19) |
-| 17+ | `bytes` conversions for device buffers | Not done |
+| 21 | `bytes` conversions for device buffers | Done, behind the feature `bytes`. See `design.md` section 26 |
 | 20a | Direct I/O with aligned buffers in `bt-uring`, durability modes | Done. See `design.md` section 25 |
 | 20b | Buffers registered with the ring | Not done: to decide after a run on a real drive |
 | - | `LICENSE` file | Not added: only the SPDX id in `Cargo.toml` |

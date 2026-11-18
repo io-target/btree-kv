@@ -1408,3 +1408,34 @@ Tests: every test of the crate runs in four modes (buffered; direct with
 `Sync`, `WriteThrough`, `Fua`), the store included; the buffer is
 aligned and zeroed; modes that would lose writes, and blocks that are not
 whole sectors, are refused.
+
+## 26. Buffers to and from `bytes` (21)
+
+A caller between a network and the device wants to pass data on without
+copying it. Behind the feature `bytes` (off by default, in `bt-io` and
+`bt-uring`), as in ceph-rust:
+
+| Call | Meaning |
+|---|---|
+| `IoBuf::into_shared(self) -> Bytes` | A buffer that was read becomes shared bytes that no longer change. The memory is freed when the last owner drops the bytes |
+| `Device::view(&Bytes) -> Option<Buf>` | A write buffer that uses the memory of the bytes. `None`: this device cannot; the caller copies into a buffer from `alloc` |
+
+| Buffer | `into_shared` | `view` |
+|---|---|---|
+| `Vec<u8>` (simulated device, file device) | No copy | `None`: a `Vec` must own its memory |
+| `AlignedBuf` (`bt-uring`) | No copy: the bytes own the buffer | No copy, if the bytes are whole blocks at an aligned address. Bytes that came from `into_shared` of an `AlignedBuf` are |
+| Any other buffer type | The default: one copy | The default: `None` |
+
+**A view is never written.** Shared bytes have other readers. So a view
+that is asked for `&mut`, or handed to `read_at`, first becomes a buffer
+of its own with a copy of the bytes.
+
+The engine itself does not use these calls: tree pages and log units are
+its own. They are for the caller's data path.
+
+Tests: the same memory before and after `into_shared`; the count of live
+aligned allocations falls to zero only when the last owner of the bytes
+drops them; a write through a view puts the right bytes on the device in
+all four modes; a read into a view and a change of a view leave the
+shared bytes as they were; bytes that are not aligned or not whole
+blocks give `None`. CI runs lints and tests with the feature on and off.

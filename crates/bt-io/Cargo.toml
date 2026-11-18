@@ -8,3 +8,10 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Conversions between device buffers and `bytes::Bytes` without a copy, for callers that pass data to and from a network.
+bytes = ["dep:bytes"]
+
+[dependencies]
+bytes = { version = "1.9", optional = true }

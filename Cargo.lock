@@ -20,6 +20,9 @@ dependencies = [
 [[package]]
 name = "bt-io"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+]
 
 [[package]]
 name = "bt-kv"
@@ -44,6 +47,7 @@ dependencies = [
  "bt-io",
  "bt-kv",
  "bt-tree",
+ "bytes",
  "io-uring",
  "libc",
 ]
@@ -54,6 +58,12 @@ version = "0.1.0"
 dependencies = [
  "bt-io",
 ]
+
+[[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cfg-if"
