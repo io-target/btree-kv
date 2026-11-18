@@ -370,6 +370,8 @@ fn a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commi
     for nth in (1..2000).step_by(7) {
         let d = dev(nth);
         let s = create(&d);
+        // requests in flight end in any order, so the crash finds any subset of them done
+        d.delay_up_to(1 + nth % 7);
         d.crash_at_write(nth);
         let acked = RefCell::new([0u64; 4]);
         let mut ex = Executor::new(nth);
@@ -574,6 +576,7 @@ fn a_crash_at_any_write_keeps_the_state_of_a_hook_in_step_with_its_checkpoint() 
         let d = dev(nth);
         let s = block_on(Store::create(d.clone(), cfg)).unwrap();
         let sums = with_sums(&s);
+        d.delay_up_to(1 + nth % 7);
         d.crash_at_write(nth);
         let mut ex = Executor::new(nth);
         for w in 0..4u64 {

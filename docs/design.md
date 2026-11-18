@@ -1522,3 +1522,34 @@ arena. In the store's run the engine's requests are fixed ones whenever
 there is an arena.
 
 What it saves has not been measured yet.
+
+## 29. A checkpoint writes many pages at once
+
+The first run on a real disk (a slow virtual NVMe: 3.8 ms a write)
+showed the benchmark at 6 % CPU with two requests in flight. A
+checkpoint wrote its pages **one after another**, each waiting for the
+one before. On memory that costs nothing; on a drive it wastes the queue
+the drive has.
+
+```
+ before:  take page 1, write, wait | take page 2, write, wait | ...
+ now:     take 1, 2, ... 32 in order, all writes in flight; as one ends, take the next
+```
+
+| Question | Answer |
+|---|---|
+| What must stay in order? | *Taking* the pages: children before parents. Taking a page seals it and puts its checksum into its parent, which is taken later |
+| What need not? | The writes. A write's result is noted for its own page only |
+| Is a crash still safe? | Yes. These pages go to addresses the previous checkpoint does not use, and nothing durable names them until the root slot is written, which waits for all of them and a sync. Any subset of them on the device is the old tree |
+| Changes meanwhile? | As before: a page that is out for its write is busy; a change that needs it waits for that write |
+| A failed write? | No more pages are taken; the writes in flight end; the first error is returned |
+
+The delta pages, the directory and the bitmap pages of a checkpoint are
+written the same way. The window is 32 requests.
+
+**Testing it.** The simulated device ended requests in the order they
+started, so a crash only ever found the *first* few of the writes in
+flight done. `SimDevice::delay_up_to(n)` now gives every request a
+random number of polls: requests end in any order, and a crash finds any
+subset done. The crash-at-every-write test of the checkpoint runs with
+and without it, and the store's two crash tests with tasks run with it.

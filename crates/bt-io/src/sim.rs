@@ -151,6 +151,8 @@ struct State {
     seen: u64,
     crash_at: Option<u64>,
     lose: Vec<u64>,
+    /// A read or write takes from 1 to this many polls.
+    delay: u64,
     stats: SimStats,
 }
 
@@ -181,6 +183,7 @@ impl SimDevice {
                 seen: 0,
                 crash_at: None,
                 lose: Vec::new(),
+                delay: 1,
                 stats: SimStats::default(),
             }),
         }
@@ -191,6 +194,27 @@ impl SimDevice {
         assert!(n > 0);
         let mut st = self.st.borrow_mut();
         st.crash_at = Some(st.seen + n);
+    }
+
+    /// From now on a read or write takes a random number of polls, from 1 to `polls`. Requests that are in flight
+    /// together then end in any order, as on a real drive, and a crash finds any subset of them done.
+    pub fn delay_up_to(&self, polls: u64) {
+        assert!(polls > 0);
+        self.st.borrow_mut().delay = polls;
+    }
+
+    /// Wait as long as this request takes.
+    async fn latency(&self) {
+        let polls = {
+            let mut st = self.st.borrow_mut();
+            match st.delay {
+                1 => 1,
+                max => 1 + st.next_random() % max,
+            }
+        };
+        for _ in 0..polls {
+            YieldNow(false).await;
+        }
     }
 
     /// The `n`-th write from now (1 = the next one) reports success but stores nothing.
@@ -260,7 +284,7 @@ impl Device for SimDevice {
         if let Err(e) = self.geo.check(block, buf.len()) {
             return (Err(e), buf);
         }
-        YieldNow(false).await;
+        self.latency().await;
         let mut st = self.st.borrow_mut();
         if st.dead {
             return (Err(Error::Dead), buf);
@@ -278,7 +302,7 @@ impl Device for SimDevice {
             Ok(n) => n as usize,
             Err(e) => return (Err(e), buf),
         };
-        YieldNow(false).await;
+        self.latency().await;
         let mut st = self.st.borrow_mut();
         if st.dead {
             return (Err(Error::Dead), buf);

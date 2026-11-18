@@ -106,6 +106,9 @@ enum Freeze {
     Again,
 }
 
+/// Device requests one piece of work of the tree keeps in flight, such as the page writes of a checkpoint.
+const WINDOW: usize = 32;
+
 /// Leaves whose delta entry is built in one step ahead of a freeze.
 const DRAFT_SLICE: usize = 256;
 
@@ -578,23 +581,71 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     async fn write_pages(&self, pages: usize) -> Result<()> {
-        // children before parents, the root last
-        for i in 0..pages {
+        // Children before parents, the root last: that is the order in which the pages are *taken*, because taking a
+        // page puts its checksum into its parent. The writes themselves need no order, so many are in flight: nothing
+        // names these pages before the root slot is written, and that waits for all of them.
+        self.in_flight(pages, |i| {
             let (addr, buf, live) = self.core.borrow_mut().ckpt_take(i);
-            let (r, buf) = self.write(addr, buf).await;
-            self.core.borrow_mut().ckpt_wrote(addr, buf, live, r.is_ok());
-            self.changed.notify();
-            r?;
-        }
-        let extra = self.core.borrow_mut().ckpt_extra_pages();
-        for (addr, buf) in extra {
-            self.write(addr, buf).await.0?;
-        }
-        let bitmap = self.core.borrow_mut().ckpt_bitmap_pages();
-        for (addr, buf) in bitmap {
-            self.write(addr, buf).await.0?;
-        }
+            async move {
+                let (r, buf) = self.write(addr, buf).await;
+                self.core.borrow_mut().ckpt_wrote(addr, buf, live, r.is_ok());
+                self.changed.notify();
+                r
+            }
+        })
+        .await?;
+        let mut extra = self.core.borrow_mut().ckpt_extra_pages().into_iter();
+        self.in_flight(extra.len(), |_| {
+            let (addr, buf) = extra.next().expect("counted");
+            async move { self.write(addr, buf).await.0 }
+        })
+        .await?;
+        let mut bitmap = self.core.borrow_mut().ckpt_bitmap_pages().into_iter();
+        self.in_flight(bitmap.len(), |_| {
+            let (addr, buf) = bitmap.next().expect("counted");
+            async move { self.write(addr, buf).await.0 }
+        })
+        .await?;
         self.dev.sync().await.map_err(Error::Io)
+    }
+
+    /// Run `count` pieces of work, `start(0)`, `start(1)`, ... in that order, with up to [`WINDOW`] of them in flight.
+    /// Returns when all that were started have ended. After a failure no more are started, and the first error is
+    /// returned.
+    async fn in_flight<F: Future<Output = Result<()>>>(
+        &self,
+        count: usize,
+        mut start: impl FnMut(usize) -> F,
+    ) -> Result<()> {
+        let mut flying: Vec<std::pin::Pin<Box<F>>> = Vec::new();
+        let (mut next, mut failed) = (0, None);
+        std::future::poll_fn(|cx| {
+            loop {
+                while failed.is_none() && next < count && flying.len() < WINDOW {
+                    flying.push(Box::pin(start(next)));
+                    next += 1;
+                }
+                let before = flying.len();
+                flying.retain_mut(|f| match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(r) => {
+                        if let Err(e) = r {
+                            failed.get_or_insert(e);
+                        }
+                        false
+                    }
+                    std::task::Poll::Pending => true,
+                });
+                if flying.is_empty() && (next == count || failed.is_some()) {
+                    return std::task::Poll::Ready(());
+                }
+                if flying.len() == before {
+                    // nothing ended: every one in flight left its waker with the device
+                    return std::task::Poll::Pending;
+                }
+            }
+        })
+        .await;
+        failed.map_or(Ok(()), Err)
     }
 
     async fn write_slot(&self, meta: &[u8]) -> Result<()> {
@@ -1427,9 +1478,18 @@ pub(crate) mod tests {
 
     #[test]
     fn a_crash_at_any_write_of_a_checkpoint_leaves_the_old_or_the_new_tree() {
+        // with requests that end in order, and with requests that end in any order: then a crash finds any subset of
+        // the writes in flight done
+        for delay in [1, 9] {
+            crash_at_any_write_of_a_checkpoint(delay);
+        }
+    }
+
+    fn crash_at_any_write_of_a_checkpoint(delay: u64) {
         let (mut olds, mut news) = (0, 0);
         for nth in 1.. {
             let (t, old, new) = two_states(nth);
+            t.dev.delay_up_to(delay);
             t.dev.crash_at_write(nth);
             if block_on(t.checkpoint(b"two")).is_ok() {
                 assert!(nth > 10, "the checkpoint has many writes");
