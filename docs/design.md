@@ -2235,3 +2235,40 @@ set, the chain, the parent). A freeze with 18 000 dirty leaves takes over
   need no flip at all;
 - bound the dirty leaves of one checkpoint, by making a commit wait
   earlier.
+
+## 35. Five changes from a profile on NVMe
+
+A profile of each run of the benchmark, taken on its own with call
+stacks, on a Samsung 9100 PRO set to write-through (the machine and
+the settings of 32.10: `write-through`, arena, 64 tasks, one core; here
+with a million commits in each measured run). Each row of the table is
+one thing the profile showed and what was done about it. No format
+changed.
+
+| What the profile showed | Share | The change |
+|---|---|---|
+| Every put went down the tree twice: once to see that its pages are in memory, once to change them | 15% of an in-cache run was the search of interior pages | The prepare phase keeps each way it found. The apply phase goes that way again while the shape of the tree is the one it was found in |
+
+### 35.1 The way of the prepare phase is used again
+
+`Core::apply` has two phases (section 5). Both went from the root to the
+leaf of every key. Nothing changes between the two, so the second
+descent found what the first had found.
+
+```
+ prepare:  for each put and delete:  locate(key)  ->  keep the path (the interior pages and the entry
+                                                      followed in each) and the leaf
+ apply:    for each put and delete:  shape of the tree as it was?   yes -> take the kept path
+                                                                    no  -> locate(key) again
+```
+
+`Core::shape` counts the changes of the tree's shape: a page added or
+dropped, and a range delete, which removes entries of interior pages.
+A page that gets a new address when it is first changed keeps its
+frame, so a kept path stays right across that. After the first split
+of a batch the rest of its operations go down again; overwrites and
+most inserts never get there.
+
+Test: one batch of 2 000 operations that splits leaves and interior
+pages many times, and deletes and overwrites between the splits, equals
+the model, also after a restart.

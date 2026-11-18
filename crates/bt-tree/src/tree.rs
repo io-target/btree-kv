@@ -1035,6 +1035,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_batch_that_splits_pages_on_its_way_still_finds_every_key() {
+        // The apply phase goes the ways the prepare phase found, as long as the shape of the tree is the same. This
+        // batch changes the shape many times: its puts split leaves and interior pages, and the operations after
+        // each split must find their keys in the tree as it is then.
+        let mut t = tree();
+        let mut model = BTreeMap::new();
+        for n in (0..2000).step_by(4) {
+            t.put(&key(n, 12), &[1; 300]).unwrap();
+            model.insert(key(n, 12), vec![1; 300]);
+        }
+        let height = t.height();
+        let mut b = Batch::new();
+        for n in 0..2000u64 {
+            match n % 4 {
+                // overwrite: the same way as before, no split
+                0 if n % 8 == 0 => {
+                    b.put(&key(n, 12), &[2; 300]);
+                    model.insert(key(n, 12), vec![2; 300]);
+                }
+                0 => {
+                    b.del(&key(n, 12));
+                    model.remove(&key(n, 12));
+                }
+                // new keys between the old ones: these split
+                _ => {
+                    b.put(&key(n, 12), &[3; 700]);
+                    model.insert(key(n, 12), vec![3; 700]);
+                }
+            }
+        }
+        t.apply(&b).unwrap();
+        assert!(t.height() > height, "the batch made the tree grow");
+        assert_same(&mut t, &model);
+        t.flush();
+        assert_same(&mut t.reopen(), &model);
+    }
+
+    #[test]
     fn random_batches_match_a_model() {
         for seed in 0..6 {
             let mut rng = Rng::new(seed);

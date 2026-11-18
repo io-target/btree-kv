@@ -250,6 +250,12 @@ pub(crate) struct Core<D: Device> {
     evictions: u64,
     /// The interior pages of the latest [`Core::locate`], root first.
     path: Vec<Hop>,
+    /// Counts the changes of the tree's shape: a page added or dropped, an entry of an interior page added or
+    /// removed. While it stands still, a path that [`Core::locate`] found is still the path.
+    shape: u64,
+    /// The paths the prepare phase of [`Core::apply`] found, one after the other, and the leaf each one ends in.
+    plan: Vec<Hop>,
+    plan_leaf: Vec<u32>,
     /// Keys whose delete left an empty leaf; [`Core::finish`] removes those leaves.
     emptied: Vec<Vec<u8>>,
     /// Keys whose delete left a leaf under a third full; [`Core::finish`] tries to merge those leaves.
@@ -313,6 +319,9 @@ impl<D: Device> Core<D> {
             installs: 0,
             evictions: 0,
             path: Vec::new(),
+            shape: 0,
+            plan: Vec::new(),
+            plan_leaf: Vec::new(),
             emptied: Vec::new(),
             thinned: Vec::new(),
         })
@@ -544,6 +553,7 @@ impl<D: Device> Core<D> {
 
     /// A new empty page in memory, dirty, at a fresh address.
     fn new_page(&mut self, kind: u8, level: u8) -> u32 {
+        self.shape += 1;
         let mut buf = self.dev.alloc(self.psz);
         page::init(buf.as_mut(), kind, level);
         let addr = self.alloc_addr();
@@ -563,6 +573,7 @@ impl<D: Device> Core<D> {
 
     /// Remove the page in frame `f` from the tree.
     fn drop_page(&mut self, f: u32) {
+        self.shape += 1;
         let frozen = self.is_frozen(f);
         let frame = self.frames[f as usize].take().expect("a live frame");
         self.map.remove(&frame.addr);
@@ -879,36 +890,70 @@ impl<D: Device> Core<D> {
         if self.alloc.free() < count * (2 * u64::from(self.height) + 1) + self.ckpt_reserve() {
             return Err(Error::NoSpace.into());
         }
+        // The way to each key is remembered. The apply phase uses it again as long as the shape of the tree is the
+        // one it was found in, which saves the second descent of every operation up to the first split.
+        let mut plan = std::mem::take(&mut self.plan);
+        let mut plan_leaf = std::mem::take(&mut self.plan_leaf);
+        plan.clear();
+        plan_leaf.clear();
+        let hops = usize::from(self.height) - 1;
+        let mut note = |core: &mut Self, key: &[u8]| -> std::result::Result<(), Want> {
+            let found = core.locate(key);
+            if let Ok(leaf) = found {
+                plan.extend_from_slice(&core.path);
+                plan_leaf.push(leaf);
+            }
+            found.map(drop)
+        };
+        let mut prepared = Ok(());
         let mut done = 0;
         for op in ops.clone() {
-            match op {
-                Op::Put { key, .. } => drop(self.find_leaf(key)?),
+            let r = match op {
+                Op::Put { key, .. } => note(self, key),
                 // a key inside an earlier range delete is gone by then: nothing to find
-                Op::Del { key } if inside(&ranges[..done], key) => {}
-                Op::Del { key } => drop(self.find_leaf(key)?),
+                Op::Del { key } if inside(&ranges[..done], key) => Ok(()),
+                Op::Del { key } => note(self, key),
                 Op::DelRange { start, end } if start < end => {
-                    self.find_leaf(start)?;
-                    self.find_leaf(end)?;
                     done += 1;
+                    self.find_leaf(start).and_then(|_| self.find_leaf(end)).map(drop)
                 }
-                Op::DelRange { .. } => {}
+                Op::DelRange { .. } => Ok(()),
+            };
+            if r.is_err() {
+                prepared = r;
+                break;
             }
+        }
+        let shape = self.shape;
+        let planned = |core: &mut Self, n: usize, key: &[u8]| -> u32 {
+            if core.shape != shape {
+                return core.locate(key).expect("prepared");
+            }
+            core.path.clear();
+            core.path.extend_from_slice(&plan[n * hops..(n + 1) * hops]);
+            plan_leaf[n]
+        };
+        if let Err(want) = prepared {
+            (self.plan, self.plan_leaf) = (plan, plan_leaf);
+            return Err(want.into());
         }
         // Prepared. From here on no page can be missing. Applying only splits pages that are in memory into pages
         // that are in memory. A range delete unlinks subtrees, but only keys inside its range were routed there, and
         // no later operation of the batch uses such a key. Empty pages are unlinked only in `finish`. So no key is
         // routed to a page that was not prepared.
-        let mut done = 0;
+        let (mut done, mut n) = (0, 0);
         for op in ops {
             match op {
                 Op::Put { key, val } => {
-                    let leaf = self.locate(key).expect("prepared");
+                    let leaf = planned(self, n, key);
+                    n += 1;
                     self.touch_path(leaf);
                     self.put_in(leaf, key, val);
                 }
                 Op::Del { key } if inside(&ranges[..done], key) => {}
                 Op::Del { key } => {
-                    let leaf = self.locate(key).expect("prepared");
+                    let leaf = planned(self, n, key);
+                    n += 1;
                     if page::search(self.buf(leaf), key).is_ok() {
                         self.touch_path(leaf);
                         self.del_in(leaf, key);
@@ -921,6 +966,7 @@ impl<D: Device> Core<D> {
                 Op::DelRange { .. } => {}
             }
         }
+        (self.plan, self.plan_leaf) = (plan, plan_leaf);
         self.finish();
         // free what can be freed without reading
         self.reap();
@@ -932,6 +978,8 @@ impl<D: Device> Core<D> {
     /// Remove every key from `a` to `b` (excluded). Only the two paths to `a` and `b` are used: a subtree that lies
     /// wholly between them is unlinked without being read.
     fn del_range(&mut self, a: &[u8], b: &[u8]) {
+        // it removes entries of interior pages without dropping a page that is in memory
+        self.shape += 1;
         let leaf = self.locate(a).expect("prepared");
         self.touch_path(leaf);
         let leaf = self.locate(b).expect("prepared");
