@@ -191,7 +191,14 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
-    eprintln!("delta cap: {cap_mb} MiB, {} tasks", tasks());
+    // bytes of a tree page: `BT_PAGE_SIZE`, 8192 if it is not set. The cache keeps its size in bytes.
+    let page_size: usize = std::env::var("BT_PAGE_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(8192);
+    let large_cache = (1usize << 16) * 8192 / page_size;
+    eprintln!("delta cap: {cap_mb} MiB, {} tasks, pages of {page_size} bytes", tasks());
     println!("| Run | Cache | {rate} | Payload B | Log B | Tree B | Tree / payload | Page reads |");
     println!("|---|---|---|---|---|---|---|---|");
     // a rank with most of the weight on a small part of the objects
@@ -199,7 +206,7 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
         ((rng.below(1 << 20) as f64 / (1u64 << 20) as f64).powi(8) * objects() as f64) as u64 % objects()
     };
     let uniform = |rng: &mut Rng| rng.below(objects());
-    for (label, cache_pages) in [("larger than the tree", 1 << 16), ("a quarter of the tree", 0)] {
+    for (label, cache_pages) in [("larger than the tree", large_cache), ("a quarter of the tree", 0)] {
         let (dev, runner) = make();
         let phase = Cell::new(Instant::now());
         // where the time of the whole run goes, the parts that are not measured as updates included
@@ -210,8 +217,8 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
             )
         };
         let mut cfg = Config {
-            page_size: 8192,
-            cache_pages: 1 << 16,
+            page_size,
+            cache_pages: large_cache,
             delta_cap: cap_mb << 20,
             log_blocks: 1 << 14,
             id: 1,

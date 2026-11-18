@@ -242,6 +242,7 @@ Environment variables of both benchmarks:
 | `BT_WORKLOAD=osd` | Transactions shaped like those of a Ceph OSD | three puts of 200 bytes |
 | `BT_OBJECTS`, `BT_UPDATES` | Objects created, commits per run | 200,000 each |
 | `BT_CACHE_PAGES`, `BT_DELTA_CAP_MB` | Override cache and delta cap | |
+| `BT_PAGE_SIZE` | Bytes of a tree page; the cache keeps its size in bytes | 8192 |
 | `BT_CREATE_ONLY` | Stop after the create run | |
 | `BT_ARENA_MB` (`bench_uring`) | Memory registered with the ring | 0 |
 | `BT_POLL=1` (`bench_uring`) | Never sleep; look for completions in a loop | off |

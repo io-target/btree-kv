@@ -2331,3 +2331,31 @@ Bytes written and page reads for each update did not change.
 | Overwrite, skewed | larger than the tree | 163 K | 175 K | +7% |
 | Overwrite, uniform | a quarter of the tree | 35 K | 40 K | +14% |
 | Overwrite, skewed | a quarter of the tree | 60 K | 69 K | +15% |
+
+### 35.5 The page size and the delta cap, measured
+
+The same benchmark with other settings (`BT_PAGE_SIZE` is new in the
+benchmark; the cache keeps its size in bytes). After the changes above,
+one run each; tree bytes for each update in brackets.
+
+| Pages | Delta cap | Create | Uniform, in cache | Skewed, in cache | Uniform, quarter cache | Skewed, quarter cache |
+|---|---|---|---|---|---|---|
+| 4 KiB | 64 MiB | 459 K | 84 K (2088) | 194 K (577) | 32 K (3000) | 69 K (1484) |
+| 8 KiB | 16 MiB | 504 K | 105 K (5912) | 231 K (1027) | 33 K (5275) | 76 K (2444) |
+| 8 KiB | 64 MiB | 502 K | 94 K (2097) | 223 K (579) | 30 K (3098) | 69 K (1702) |
+| 16 KiB | 64 MiB | 547 K | 107 K (2140) | 251 K (579) | 28 K (3261) | 72 K (1854) |
+
+- **A larger cap writes far fewer bytes**: 2.1 KiB against 5.9 KiB for a
+  uniform overwrite in the cache. A cap of 256 MiB writes the same as
+  64 MiB: the chains of this tree do not grow past 34 MiB.
+- **It is no longer faster.** Before the changes of this section the
+  cap of 64 MiB was also 10% faster (87 K against 79 K). Now it is 10%
+  slower (94 K against 105 K): the time that the bytes cost is gone, and
+  the larger set of chains costs more to settle and fold. The cap is a
+  choice between bytes on the drive and transactions a second.
+- **Large pages are faster when the tree is in the cache**, and small
+  pages are not. Papers measure 4 KiB as the best page for NVMe, for
+  engines that wait for the drive. This engine waits for its one core:
+  fewer, larger pages mean fewer pages to settle, fold and look up.
+- **With a small cache the page size hardly matters** for the rate, and
+  4 KiB pages write the fewest bytes.
