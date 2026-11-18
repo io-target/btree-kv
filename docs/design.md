@@ -2086,3 +2086,57 @@ second:
 - **The flush was the difference.** On a drive set to write-through the
   flush does nothing on the drive, but it is still a request that goes to
   the kernel and comes back at every durability point.
+
+### 32.9 A faster compare in the search of a page
+
+`page::search` is a binary search, and each step compared two keys as
+bytes, through a call. It was a fifth of the user time of a create run.
+
+Now the first eight bytes of the key that is looked for are taken once as
+a number that sorts as the bytes do (big-endian, a short key filled with
+zeros). Each step reads eight bytes of the page the same way and compares
+two numbers. Only when the numbers are equal are the keys compared as
+bytes: they are then the same in their first eight bytes, or differ only
+by zeros at the end.
+
+Three runs of the benchmark before and after (`write-through`, arena):
+create 414 K to 440 K transactions a second, uniform overwrites 76 K to
+79 K, skewed 182 K to 195 K. The runs with a small cache did not change.
+
+Test: for random keys of 0 to 12 bytes from small alphabets (with zeros,
+`0x7f`, `0x80` and `0xff`), in leaves and interior pages, the search
+gives what a plain compare of the keys gives.
+
+### 32.10 Where the comparison stands now
+
+Like for like (32.8): `write-through`, arena, the same loop device.
+ceph-rust's numbers are those of 31.4. Transactions a second:
+
+**Three puts of 200-byte values:**
+
+| Run | Cache | 31.4 | Now | ceph-rust |
+|---|---|---|---|---|
+| Create | larger than the tree | 206 K | 440 K | 399 K to 532 K |
+| Overwrite, uniform | larger than the tree | 47 K | 79 K | 74 K |
+| Overwrite, skewed | larger than the tree | 121 K | 195 K | 188 K |
+| Overwrite, uniform | a quarter of the tree | 23 K | 26 K | 16 K |
+| Overwrite, skewed | a quarter of the tree | 50 K | 59 K | 43 K |
+
+**The OSD-shaped transaction:**
+
+| Run | Cache | 31.4 | Now | ceph-rust |
+|---|---|---|---|---|
+| Create | larger than the tree | 138 K | 236 K | 193 K to 222 K |
+| Overwrite, uniform | larger than the tree | 66 K | 98 K | 72 K |
+| Overwrite, skewed | larger than the tree | 113 K | 162 K | 139 K |
+| Overwrite, uniform | a quarter of the tree | 28 K | 33 K | 9 K |
+| Overwrite, skewed | a quarter of the tree | 52 K | 55 K | 20 K |
+
+The numbers of 31.4 were taken in `sync` mode without the arena, so the
+first column is not only the code of that day. The plain-put rows are the
+mean of three runs; the OSD rows are one run.
+
+We are now level with ceph-rust on plain puts with the tree in memory,
+and ahead in the other runs. The lead with a small cache is the least
+sure, as said in 31.4. On the raw drive, without the loop device, the
+plain-put runs give the same numbers (create 444 K).

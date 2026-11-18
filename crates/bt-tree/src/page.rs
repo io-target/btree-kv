@@ -184,17 +184,45 @@ pub fn set_child(p: &mut [u8], i: usize, c: ChildRef) {
     p[at + 8..at + 12].copy_from_slice(&c.crc.to_le_bytes());
 }
 
+/// The first eight bytes of a key as a number that sorts as the key does; a shorter key is filled with zeros.
+///
+/// Two keys whose numbers differ compare as their numbers do. Two keys with the same number must be compared in
+/// full: they are the same in the first eight bytes, or differ only by zeros at the end.
+fn head(k: &[u8]) -> u64 {
+    let mut word = [0u8; 8];
+    let n = k.len().min(8);
+    word[..n].copy_from_slice(&k[..n]);
+    u64::from_be_bytes(word)
+}
+
 /// Where `k` is (`Ok`) or where it would be inserted (`Err`).
+///
+/// A binary search. Most steps are decided by one compare of two numbers ([`head`]); only keys that are the same
+/// in their first eight bytes are compared as bytes.
 pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
     let pre = prefix(p);
     let Some(k) = k.strip_prefix(pre) else {
         // every key starts with the prefix and `k` does not: it is below all of them or above all of them
         return Err(if k < pre { 0 } else { nslots(p) });
     };
+    let (slots, skip) = (base(p), if is_leaf(p) { 4 } else { 2 });
+    let want = head(k);
     let (mut lo, mut hi) = (0, nslots(p));
     while lo < hi {
         let mid = (lo + hi) / 2;
-        match suffix(p, mid).cmp(k) {
+        let off = u16_at(p, slots + 2 * mid);
+        let (at, klen) = (off + skip, u16_at(p, off));
+        // eight bytes from where the key starts, with what lies after a short key set to zero
+        let have = match p.get(at..at + 8) {
+            Some(bytes) if klen >= 8 => u64::from_be_bytes(bytes.try_into().unwrap()),
+            Some(bytes) => u64::from_be_bytes(bytes.try_into().unwrap()) & !(u64::MAX >> (8 * klen)),
+            None => head(&p[at..at + klen]),
+        };
+        let order = match have.cmp(&want) {
+            Ordering::Equal => p[at..at + klen].cmp(k),
+            order => order,
+        };
+        match order {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => return Ok(mid),
@@ -974,5 +1002,49 @@ mod tests {
         }
         let at = split_point(&p, &key(b'a', 4));
         assert!(at > (4 + m) / 3 && at < 2 * (4 + m) / 3);
+    }
+
+    #[test]
+    fn search_agrees_with_a_plain_compare_of_the_keys() {
+        // short keys, keys that are the same in eight bytes, zeros at the end, and bytes above 0x7f
+        let mut rng = Rng::new(77);
+        for round in 0..300 {
+            let mut keys = std::collections::BTreeSet::new();
+            let alphabet: &[u8] = if round % 2 == 0 {
+                &[0, 1, 0xff]
+            } else {
+                &[0, 0x7f, 0x80, b'a']
+            };
+            for _ in 0..40 {
+                let len = rng.below(13) as usize;
+                let key: Vec<u8> = (0..len)
+                    .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
+                    .collect();
+                keys.insert(key);
+            }
+            for is_leaf in [true, false] {
+                let mut p = vec![0u8; 4096];
+                init(&mut p, if is_leaf { LEAF } else { INTERIOR }, u8::from(!is_leaf));
+                for (i, key) in keys.iter().enumerate() {
+                    if is_leaf {
+                        // the last entry ends at the end of the page: fewer than eight bytes may follow its key
+                        assert!(insert_leaf(&mut p, i, key, &[9; 3][..i % 4]));
+                    } else {
+                        assert!(insert_child(&mut p, i, key, ChildRef { addr: 1, crc: 2 }));
+                    }
+                }
+                let sorted: Vec<&Vec<u8>> = keys.iter().collect();
+                for _ in 0..200 {
+                    let len = rng.below(13) as usize;
+                    let probe: Vec<u8> = (0..len)
+                        .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
+                        .collect();
+                    assert_eq!(search(&p, &probe), sorted.binary_search(&&probe), "{probe:?}");
+                }
+                for (i, key) in sorted.iter().enumerate() {
+                    assert_eq!(search(&p, key), Ok(i));
+                }
+            }
+        }
     }
 }
