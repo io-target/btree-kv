@@ -2186,3 +2186,52 @@ that page, and passes on. Debug builds check after each cleaning that no
 chain with an entry in a picked page was missed.
 
 Cleaning now takes 0.3 to 1 ms.
+
+### 34.2 Delta pages are planned in the freeze and filled later
+
+The freeze must decide which entries exist and where they go, because
+the bitmap of the checkpoint is taken there. It need not copy their
+bytes.
+
+```
+ freeze (one step)                       while the checkpoint writes
+ for each delta page:                    for 32 delta pages at a time:
+   which entries go into it (by size)      copy its entries into a buffer
+   give it an address                      sum it, note the checksum
+   add each entry to its chain             write it
+ give the directory its addresses        then the directory, with the checksums
+```
+
+| Rule | Why it is safe |
+|---|---|
+| The addresses are given in the freeze | The bitmap copy of the checkpoint has them, as before |
+| The bytes of an entry are taken from its chain when the page is filled | A chain keeps the changes of each entry in memory, and loses entries only when a checkpoint ends or in the next freeze. One checkpoint runs at a time |
+| The directory is built after the last delta page | It holds their checksums. Its addresses are known in the freeze, because their number follows from the number of delta pages |
+| The root slot is written after all of them | It names the head of the directory, which is known by then |
+
+The order of the writes on the device is the same as before, so the
+crash tests of sections 20 and 21 cover it unchanged.
+
+### 34.3 Where the freeze is now
+
+The same benchmark, the same machine, one run of each workload:
+
+| | Before | Now |
+|---|---|---|
+| A usual freeze | 10 to 14 ms | 8 to 9 ms |
+| The longest freeze | 25 ms | 20 ms |
+| Settle, usual | 5 to 7 ms | 6 ms |
+| Clean | 2 to 3 ms | 0.3 to 1 ms |
+| Pack, now plan | 2 to 6 ms | 1 to 2 ms |
+
+**The aim of 17f is met for the usual freeze and not for the longest.**
+What is left is settling: 0.6 µs for each dirty leaf, most of it waiting
+for memory (the leaf's frame, the map of addresses twice, the retired
+set, the chain, the parent). A freeze with 18 000 dirty leaves takes over
+10 ms whatever else is done. Two ways are open, and neither is small:
+
+- give a dirty leaf a new address only when the freeze decides to write
+  it whole, so that the leaves that get a delta entry, which are most,
+  need no flip at all;
+- bound the dirty leaves of one checkpoint, by making a commit wait
+  earlier.

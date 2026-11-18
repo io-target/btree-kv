@@ -134,12 +134,20 @@ pub(crate) fn start(p: &mut [u8]) -> usize {
     HDR
 }
 
+/// Bytes in use in a delta page of `psz` bytes after an entry with `len` bytes of changes is added to one with
+/// `used` bytes in use. `None`: it does not fit. A checkpoint plans its delta pages with this before it fills them.
+pub(crate) fn room(used: usize, len: usize, psz: usize) -> Option<usize> {
+    Some(used + ENTRY_HDR + len).filter(|&end| end <= psz)
+}
+
+/// Bytes in use in a delta page without entries.
+pub(crate) const EMPTY: usize = HDR;
+
 /// Add an entry to a delta page that has `used` bytes in use. `false`: it does not fit, and the page is unchanged.
 pub(crate) fn append(p: &mut [u8], used: &mut usize, e: Entry<'_>) -> bool {
-    let end = *used + ENTRY_HDR + e.changes.len();
-    if end > p.len() {
+    let Some(end) = room(*used, e.changes.len(), p.len()) else {
         return false;
-    }
+    };
     let at = *used;
     p[at..at + 8].copy_from_slice(&e.base.addr.to_le_bytes());
     p[at + 8..at + 12].copy_from_slice(&e.base.crc.to_le_bytes());

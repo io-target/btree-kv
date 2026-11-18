@@ -594,12 +594,18 @@ impl<D: Device + Clone> Tree<D> {
             }
         })
         .await?;
-        let mut extra = self.core.borrow_mut().ckpt_extra_pages().into_iter();
-        self.in_flight(extra.len(), |_| {
-            let (addr, buf) = extra.next().expect("counted");
-            async move { self.write(addr, buf).await.0 }
-        })
-        .await?;
+        // the delta pages are filled a window at a time, between the steps of other tasks; the directory is last
+        loop {
+            let mut extra = self.core.borrow_mut().ckpt_extra_pages(WINDOW).into_iter();
+            if extra.len() == 0 {
+                break;
+            }
+            self.in_flight(extra.len(), |_| {
+                let (addr, buf) = extra.next().expect("counted");
+                async move { self.write(addr, buf).await.0 }
+            })
+            .await?;
+        }
         let mut bitmap = self.core.borrow_mut().ckpt_bitmap_pages().into_iter();
         self.in_flight(bitmap.len(), |_| {
             let (addr, buf) = bitmap.next().expect("counted");

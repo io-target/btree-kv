@@ -312,7 +312,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 17+ | Benchmark with write-cost counters | Done (`cargo run --release -p bt-kv --example bench`) |
 | 18 | Checkpoint hook for caller state | Done. See `design.md` section 23 |
 | 17a-17e | Leaf deltas: formats, settling at the freeze, cleaning and folding, the cap as a setting, entries built ahead of the freeze | Done. See `design.md` sections 19 to 22 |
-| 17f | The freeze step under 10 ms | Not done: 57 ms in the benchmark (`design.md` 22.3) |
+| 17f | The freeze step under 10 ms | Partly: a usual freeze takes 8 to 9 ms, the longest 20 ms. What is left is settling each dirty leaf (`design.md` 34) |
 | 19a | Prefix compression in leaves | Done. See `design.md` section 24 |
 | 19b | Compact interior pages | Put off: interior pages are 0.3 % of the benchmark tree (`plan-next.md` 19) |
 | 21 | `bytes` conversions for device buffers | Done, behind the feature `bytes`. See `design.md` section 26 |

@@ -114,8 +114,11 @@ struct DeltaPage {
 /// A delta entry on its way to the device: the leaf version, its changes, and whether it restarts the chain.
 pub(crate) type Pending = (Base, Vec<u8>, bool);
 
-/// A delta page being filled: its buffer, the bytes in use, and its entries.
-type OpenDeltaPage<B> = (B, usize, Vec<Pending>);
+/// A delta page of a checkpoint that is not filled yet: its address, and the leaf versions with an entry in it.
+type DeltaPlan = (u64, Vec<(Base, bool)>);
+
+/// Bytes of one entry of the directory of delta pages: checkpoint, address, checksum.
+const DIR_ENTRY: usize = 20;
 
 /// What a delta page read at open holds: where it is, and its entries (base and changes).
 pub(crate) type LoadedDeltas = Vec<(ChildRef, u64, Vec<Pending>)>;
@@ -151,8 +154,12 @@ struct Ckpt<B> {
     generation: u64,
     /// Its pages, every child before its parent, the root last.
     order: Vec<Frozen>,
-    /// Its delta pages and directory pages, ready to write.
-    extra: Vec<(u64, B)>,
+    /// Its delta pages, not filled yet: the address of each, and the leaf versions whose entry of this checkpoint
+    /// goes into it (with the mark of a chain written again). The addresses are given in the freeze, the bytes are
+    /// copied and summed while the checkpoint writes, so that the freeze does not wait for them.
+    plan: std::collections::VecDeque<DeltaPlan>,
+    /// The directory of the delta pages is written anew: after the delta pages, because it holds their checksums.
+    dir_due: bool,
     /// Copies of pages that changed or were dropped after the freeze, before the checkpoint wrote them.
     images: AddrMap<B>,
     /// The pages in use at the freeze.
@@ -1292,7 +1299,7 @@ impl<D: Device> Core<D> {
         self.folded = 0;
         self.fold_freed = 0;
         self.fold_queue.clear();
-        let extra = self.delta_pages(entries);
+        let (plan, dir_due) = self.plan_delta_pages(entries);
         // the dirty pages that are left, every child before its parent, the root last
         let mut order = Vec::new();
         if let Some(&root) = self.map.get(&self.root.addr)
@@ -1301,7 +1308,7 @@ impl<D: Device> Core<D> {
             self.dirty_below(root, None, &mut order);
         }
         let mut retired: Vec<u64> = std::mem::take(&mut self.retired).into_iter().collect();
-        let clean = order.is_empty() && retired.is_empty() && extra.is_empty() && self.seq > 0;
+        let clean = order.is_empty() && retired.is_empty() && plan.is_empty() && !dir_due && self.seq > 0;
         if !clean {
             // a new bitmap will be written: the pages of the old one are free once this checkpoint is durable
             retired.extend(std::mem::take(&mut self.chain));
@@ -1309,7 +1316,8 @@ impl<D: Device> Core<D> {
         let ckpt = Ckpt {
             generation: self.generation,
             order,
-            extra,
+            plan,
+            dir_due,
             images: AddrMap::default(),
             bitmap: self.alloc.clone(),
             retired,
@@ -1615,41 +1623,102 @@ impl<D: Device> Core<D> {
             && self.alloc.free() > self.ckpt_reserve() + 64
     }
 
-    /// Pack the entries of a freeze into delta pages, and write the directory if the set of delta pages changed.
-    /// Returns the pages to write. Their addresses are in use from now on.
-    fn delta_pages(&mut self, entries: Vec<Pending>) -> Vec<(u64, D::Buf)> {
-        let mut out = Vec::new();
-        let mut open: Option<OpenDeltaPage<D::Buf>> = None;
+    /// Plan the delta pages of a freeze: which entries go into which page. Each page gets its address and each
+    /// entry its place in the chain of its leaf version now; the pages are filled later
+    /// ([`Core::ckpt_extra_pages`]). Returns the plan, and whether the directory must be written anew; its
+    /// addresses are given here too. All these addresses are in use from now on.
+    fn plan_delta_pages(&mut self, entries: Vec<Pending>) -> (std::collections::VecDeque<DeltaPlan>, bool) {
+        let mut plan = std::collections::VecDeque::new();
+        let mut open: Option<(usize, Vec<Pending>)> = None;
         for (base, changes, restart) in entries {
-            let entry = delta::Entry {
-                base: base.at,
-                checkpoint: base.checkpoint,
-                restart,
-                changes: &changes,
-            };
-            let fits = open
-                .as_mut()
-                .is_some_and(|(buf, used, _)| delta::append(buf.as_mut(), used, entry));
-            if !fits {
-                if let Some(full) = open.take() {
-                    out.push(self.seal_delta_page(full));
+            let used = open.as_ref().map_or(delta::EMPTY, |(used, _)| *used);
+            match delta::room(used, changes.len(), self.psz) {
+                Some(end) if open.is_some() => open.as_mut().expect("it is open").0 = end,
+                _ => {
+                    if let Some((_, full)) = open.take() {
+                        plan.push_back(self.place_delta_page(full));
+                    }
+                    let end = delta::room(delta::EMPTY, changes.len(), self.psz);
+                    open = Some((end.expect("an entry is at most a quarter page"), Vec::new()));
                 }
-                let mut buf = self.dev.alloc(self.psz);
-                let mut used = delta::start(buf.as_mut());
-                assert!(
-                    delta::append(buf.as_mut(), &mut used, entry),
-                    "an entry is at most a quarter page"
-                );
-                open = Some((buf, used, Vec::new()));
             }
-            open.as_mut().expect("a page is open").2.push((base, changes, restart));
+            open.as_mut().expect("a page is open").1.push((base, changes, restart));
         }
-        if let Some(last) = open {
-            out.push(self.seal_delta_page(last));
+        if let Some((_, last)) = open {
+            plan.push_back(self.place_delta_page(last));
         }
-        if !out.is_empty() || self.dir_dirty {
+        let dir_due = !plan.is_empty() || self.dir_dirty;
+        if dir_due {
             // the directory: every delta page with its checksum and checkpoint, as a chain of pages
             self.retired.extend(std::mem::take(&mut self.dir));
+            let pages = (self.dpages.len() * DIR_ENTRY).div_ceil(self.dir_page_bytes());
+            self.dir = (0..pages).map(|_| self.alloc_addr()).collect();
+            self.dir_dirty = false;
+        }
+        (plan, dir_due)
+    }
+
+    /// Bytes of directory entries in one directory page.
+    fn dir_page_bytes(&self) -> usize {
+        meta::bits_per_page(self.psz) / DIR_ENTRY * DIR_ENTRY
+    }
+
+    /// Give a planned delta page its address, and remember its entries in their chains.
+    fn place_delta_page(&mut self, entries: Vec<Pending>) -> DeltaPlan {
+        let addr = self.alloc_addr();
+        let page = DeltaPage {
+            // not known before the page is filled
+            crc: 0,
+            checkpoint: self.seq + 1,
+            live: entries.len() as u32,
+            total: entries.len() as u32,
+        };
+        self.dpages.insert(addr, page);
+        let mut named = Vec::with_capacity(entries.len());
+        for (base, changes, restart) in entries {
+            self.chain_add(base, changes, addr);
+            named.push((base, restart));
+        }
+        (addr, named)
+    }
+
+    /// The next delta pages of the running checkpoint, at most `max`, filled and ready to write; after the last of
+    /// them, the pages of the directory. Empty: all were given. They are written before the bitmap.
+    pub fn ckpt_extra_pages(&mut self, max: usize) -> Vec<(u64, D::Buf)> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            let ck = self.ckpt.as_mut().expect("a checkpoint is running");
+            let Some((addr, named)) = ck.plan.pop_front() else {
+                break;
+            };
+            let mut buf = self.dev.alloc(self.psz);
+            let mut used = delta::start(buf.as_mut());
+            for (base, restart) in named {
+                // the entry this checkpoint gave the chain is the one in this page
+                let chain = self.chains[&base.at.addr]
+                    .iter()
+                    .find(|c| c.base == base)
+                    .expect("the chain of an entry of the running checkpoint");
+                let (changes, _) = chain
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|(_, page)| *page == addr)
+                    .expect("the entry of this page");
+                let entry = delta::Entry {
+                    base: base.at,
+                    checkpoint: base.checkpoint,
+                    restart,
+                    changes,
+                };
+                assert!(delta::append(buf.as_mut(), &mut used, entry), "the plan counted it");
+            }
+            let crc = delta::seal(buf.as_mut(), addr, used);
+            self.dpages.get_mut(&addr).expect("a planned delta page").crc = crc;
+            out.push((addr, buf));
+        }
+        let ck = self.ckpt.as_mut().expect("a checkpoint is running");
+        if out.is_empty() && std::mem::take(&mut ck.dir_due) {
             let mut list: Vec<_> = self
                 .dpages
                 .iter()
@@ -1665,8 +1734,8 @@ impl<D: Device> Core<D> {
                         .chain(crc.to_le_bytes())
                 })
                 .collect();
-            let per_page = meta::bits_per_page(self.psz) / 20 * 20;
-            self.dir = (0..bytes.len().div_ceil(per_page)).map(|_| self.alloc_addr()).collect();
+            let per_page = self.dir_page_bytes();
+            debug_assert_eq!(bytes.len().div_ceil(per_page), self.dir.len());
             let mut next = ChildRef::default();
             for (i, part) in bytes.chunks(per_page).enumerate().rev() {
                 let addr = self.dir[i];
@@ -1676,31 +1745,8 @@ impl<D: Device> Core<D> {
                 out.push((addr, buf));
             }
             self.dir_head = next;
-            self.dir_dirty = false;
         }
         out
-    }
-
-    /// Give a full delta page its address, and remember its entries in their chains.
-    fn seal_delta_page(&mut self, (mut buf, used, entries): OpenDeltaPage<D::Buf>) -> (u64, D::Buf) {
-        let addr = self.alloc_addr();
-        let crc = delta::seal(buf.as_mut(), addr, used);
-        let page = DeltaPage {
-            crc,
-            checkpoint: self.seq + 1,
-            live: entries.len() as u32,
-            total: entries.len() as u32,
-        };
-        self.dpages.insert(addr, page);
-        for (base, changes, _) in entries {
-            self.chain_add(base, changes, addr);
-        }
-        (addr, buf)
-    }
-
-    /// The delta pages and directory pages of the running checkpoint, to write before the bitmap.
-    pub fn ckpt_extra_pages(&mut self) -> Vec<(u64, D::Buf)> {
-        std::mem::take(&mut self.ckpt.as_mut().expect("a checkpoint is running").extra)
     }
 
     fn dirty_below(&self, frame: u32, parent: Option<(u64, usize)>, order: &mut Vec<Frozen>) {
