@@ -1015,3 +1015,64 @@ the cache. Two known reasons, both the next steps of the plan: delta
 pages are not cleaned yet, so dead entries keep pages alive until the
 bound refuses new entries (17c); and the cap is still the default for
 every store size (17d).
+
+## 21. Leaf deltas: cleaning and folding (17c)
+
+### 21.1 Cleaning delta pages
+
+A delta page holds entries of many leaves. Entries die one by one, and a
+page with a single live entry still takes a whole page.
+
+```
+ at each freeze:
+   pick the delta pages in which at most a quarter of the entries is live (at most 16)
+   for every chain with an entry in one of them:
+       merge all its entries into one (for each key, its last change)
+       write that one entry again, in the delta pages of this freeze, marked "restart"
+   the picked pages now hold nothing live: they are retired
+```
+
+**The restart mark.** A chain may also have older entries in pages that
+were *not* picked. Those stay on the device. The merged entry holds
+everything since the base, so it is marked: at open, a restart entry
+voids every earlier entry of its chain. Without the mark, a reopen would
+apply an old entry to a base it was never made for. (ceph-rust marks its
+rewritten entries the same way: `delta::RESTART`.)
+
+A chain that gets a new entry in the same freeze is left alone, so a
+chain never has two entries in one checkpoint and their order is never in
+doubt.
+
+### 21.2 Folding old chains
+
+When the chains pass half the cap, or the delta pages half their bound,
+the oldest chains are folded: before a freeze the leaf is brought into
+memory and marked to be written whole, which ends its chain. At most 64
+per checkpoint. The queue of chains to fold is built anew before each
+freeze, because chains die when a checkpoint ends.
+
+### 21.3 A bug this work found: a page that arrives too late
+
+A read of a page can start, and the tree can give that page up before the
+read ends (a range delete drops it unread; a change moves it). The page
+that arrives is then a version nothing names. `install` used to put it in
+memory anyway, under its old address. Since leaves can now go back to an
+old address, that stale copy could share an address with a live page, and
+evicting it removed the live page from the lookup table.
+
+`install` now refuses a page whose address is retired or free. The caller
+runs its step again and asks for what it needs now.
+
+### 21.4 Tests
+
+- A budget of 64 KiB of chains (so at most 64 delta pages), 400 rounds of
+  overwrites with a checkpoint each: delta pages and chain bytes stay in
+  the budget, no page leaks, and the tree equals the model in memory and
+  after a restart.
+- Merging several lists of changes has the effect of applying them in
+  order.
+- A page handed to `install` after a range delete gave it up stays out.
+- The test with changes during 40 checkpoints is what caught the missing
+  restart mark.
+
+The benchmark now reports "chains not folded": 0 in every run.

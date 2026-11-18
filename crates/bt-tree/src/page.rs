@@ -30,7 +30,7 @@ pub const MIN_PAGE: usize = 4096;
 pub const MAX_PAGE: usize = 32768;
 
 /// The address of a child page and the checksum its image must have.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ChildRef {
     pub addr: u64,
     pub crc: u32,

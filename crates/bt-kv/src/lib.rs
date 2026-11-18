@@ -434,6 +434,12 @@ impl<D: Device + Clone> Store<D> {
         }
     }
 
+    /// Delta pages on the device, bytes of delta chains in memory, and chains that could not be folded.
+    pub fn delta_stats(&self) -> (usize, usize, u64) {
+        let (pages, bytes) = self.tree.delta_stats();
+        (pages, bytes, self.tree.fold_skipped())
+    }
+
     /// Tree pages of the device that are free.
     pub fn free_pages(&self) -> u64 {
         self.tree.free_pages()

@@ -111,5 +111,9 @@ fn main() {
         let store = bt_io::sim::block_on(Store::open(dev, cfg, |_, _| {})).unwrap();
         report("Overwrite, uniform", run(&store, UPDATES, &uniform), UPDATES);
         report("Overwrite, skewed", run(&store, UPDATES, &skew), UPDATES);
+        eprintln!(
+            "  delta pages, chain bytes, chains not folded: {:?}",
+            store.delta_stats()
+        );
     }
 }

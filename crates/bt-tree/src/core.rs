@@ -76,7 +76,7 @@ struct Frame<B> {
 }
 
 /// A version of a page on the device: where it is, its checksum, and the number of the checkpoint that wrote it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Base {
     pub at: ChildRef,
     pub checkpoint: u64,
@@ -97,15 +97,19 @@ struct DeltaPage {
     crc: u32,
     /// The checkpoint that wrote it: entries apply in this order.
     checkpoint: u64,
-    /// Entries whose leaf version is still on the device.
+    /// Entries whose leaf version is still on the device, of all the entries it was written with.
     live: u32,
+    total: u32,
 }
 
+/// A delta entry on its way to the device: the leaf version, its changes, and whether it restarts the chain.
+pub(crate) type Pending = (Base, Vec<u8>, bool);
+
 /// A delta page being filled: its buffer, the bytes in use, and its entries.
-type OpenDeltaPage<B> = (B, usize, Vec<(Base, Vec<u8>)>);
+type OpenDeltaPage<B> = (B, usize, Vec<Pending>);
 
 /// What a delta page read at open holds: where it is, and its entries (base and changes).
-pub(crate) type LoadedDeltas = Vec<(ChildRef, u64, Vec<(Base, Vec<u8>)>)>;
+pub(crate) type LoadedDeltas = Vec<(ChildRef, u64, Vec<Pending>)>;
 
 /// Where a page is right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +192,11 @@ pub(crate) struct Core<D: Device> {
     dir_head: ChildRef,
     /// The set of delta pages changed since the directory was written.
     dir_dirty: bool,
+    /// Leaf versions whose chains wait to be folded back into a whole leaf, oldest first from the end; and how many
+    /// were folded since the latest freeze.
+    fold_queue: Vec<Base>,
+    folded: usize,
+    fold_skipped: u64,
     /// The bitmap pages of the latest checkpoint.
     chain: Vec<u64>,
     /// The number of the latest checkpoint.
@@ -257,6 +266,9 @@ impl<D: Device> Core<D> {
             dir: Vec::new(),
             dir_head: ChildRef::default(),
             dir_dirty: false,
+            fold_queue: Vec::new(),
+            folded: 0,
+            fold_skipped: 0,
             chain: Vec::new(),
             seq: 0,
             meta: Vec::new(),
@@ -327,27 +339,39 @@ impl<D: Device> Core<D> {
         // the chains, in the order their entries were written
         deltas.sort_by_key(|(at, checkpoint, _)| (*checkpoint, at.addr));
         for (at, checkpoint, entries) in deltas {
-            let mut live = 0;
-            for (base, changes) in entries {
+            let page = DeltaPage {
+                crc: at.crc,
+                checkpoint,
+                live: 0,
+                total: entries.len() as u32,
+            };
+            t.dpages.insert(at.addr, page);
+            for (base, changes, restart) in entries {
                 // a leaf version whose address is free is gone, and its entries with it
-                if t.alloc.is_set(base.at.addr) {
-                    t.chain_add(base, changes, at.addr);
-                    live += 1;
+                if !t.alloc.is_set(base.at.addr) {
+                    continue;
                 }
+                if restart {
+                    // this entry holds everything since the base: what was loaded for it before is void
+                    let chains = t.chains.entry(base.at.addr).or_default();
+                    if let Some(chain) = chains.iter_mut().find(|c| c.base == base) {
+                        t.chain_bytes -= chain.bytes;
+                        chain.bytes = 0;
+                        for (_, page) in chain.entries.drain(..) {
+                            t.dpages.get_mut(&page).expect("a delta page loaded before").live -= 1;
+                        }
+                    }
+                }
+                t.chain_add(base, changes, at.addr);
+                t.dpages.get_mut(&at.addr).expect("this delta page").live += 1;
             }
-            if live > 0 {
-                t.dpages.insert(
-                    at.addr,
-                    DeltaPage {
-                        crc: at.crc,
-                        checkpoint,
-                        live,
-                    },
-                );
-            } else {
-                t.retired.insert(at.addr);
-                t.dir_dirty = true;
-            }
+        }
+        // a delta page with nothing live is not needed
+        let empty: Vec<u64> = t.dpages.iter().filter(|(_, d)| d.live == 0).map(|(&a, _)| a).collect();
+        for addr in empty {
+            t.dpages.remove(&addr);
+            t.retired.insert(addr);
+            t.dir_dirty = true;
         }
         Ok(t)
     }
@@ -515,6 +539,7 @@ impl<D: Device> Core<D> {
     fn evict(&mut self, f: u32) {
         let frame = self.frames[f as usize].take().expect("a live frame");
         debug_assert!(!frame.dirty);
+        debug_assert_eq!(self.map.get(&frame.addr), Some(&f), "one frame per address");
         self.map.remove(&frame.addr);
         self.free_frames.push(f);
     }
@@ -560,6 +585,12 @@ impl<D: Device> Core<D> {
     pub fn install(&mut self, want: Want, mut buf: D::Buf) -> Result<()> {
         let addr = want.child.addr;
         if self.map.contains_key(&addr) {
+            return Ok(());
+        }
+        // The read may have started before the tree gave this page up (a range delete, or a change that moved it):
+        // what arrives is then a version nothing names any more. It must not enter memory under an address that a
+        // page of the tree may come back to. The caller runs its step again and asks for what it needs now.
+        if self.retired.contains(&addr) || !self.alloc.is_set(addr) {
             return Ok(());
         }
         let p = buf.as_ref();
@@ -1182,6 +1213,11 @@ impl<D: Device> Core<D> {
         {
             self.settle(root, None, &mut entries);
         }
+        // clean the emptiest delta pages: their live chains are written again, merged, with the entries of this freeze
+        entries.extend(self.clean_delta_pages(&entries));
+        // the queue of chains to fold is built anew before each freeze: chains die at the end of a checkpoint
+        self.folded = 0;
+        self.fold_queue.clear();
         let extra = self.delta_pages(entries);
         // the dirty pages that are left, every child before its parent, the root last
         let mut order = Vec::new();
@@ -1220,7 +1256,7 @@ impl<D: Device> Core<D> {
     /// that when its changes fit a delta entry, which is added to `entries`. An interior page does it when it has no
     /// change of its own and none of its children is written. The new address the page had was never written and is
     /// free again.
-    fn settle(&mut self, f: u32, parent: Option<(u32, usize)>, entries: &mut Vec<(Base, Vec<u8>)>) -> bool {
+    fn settle(&mut self, f: u32, parent: Option<(u32, usize)>, entries: &mut Vec<Pending>) -> bool {
         let mut child_written = false;
         let leaf = page::is_leaf(self.buf(f));
         if !leaf {
@@ -1271,15 +1307,147 @@ impl<D: Device> Core<D> {
         }
         if !changes.is_empty() {
             self.pending += changes.len();
-            entries.push((base, changes));
+            entries.push((base, changes, false));
         }
         false
+    }
+
+    /// Most delta pages to have on the device: four times the cap, and at most a sixteenth of the device.
+    fn max_delta_pages(&self) -> usize {
+        (4 * self.delta_cap / self.psz).min(self.pages as usize / 16)
+    }
+
+    /// Pick the delta pages in which at most a quarter of the entries is live, at most 16 per freeze, and take their
+    /// live chains out: each such chain is returned as one merged entry, to be written again in this freeze. The
+    /// picked pages then hold nothing live and are retired. `pending`: entries this freeze already built; their
+    /// chains are left alone, so that a chain never gets two entries in one checkpoint.
+    fn clean_delta_pages(&mut self, pending: &[Pending]) -> Vec<Pending> {
+        let mut victims: Vec<u64> = self
+            .dpages
+            .iter()
+            .filter(|(_, d)| d.live * 4 <= d.total)
+            .map(|(&a, _)| a)
+            .collect();
+        victims.sort_unstable();
+        victims.truncate(16);
+        let mut out = Vec::new();
+        if victims.is_empty() {
+            return out;
+        }
+        let busy: HashSet<Base> = pending.iter().map(|(base, _, _)| *base).collect();
+        let Core {
+            chains,
+            dpages,
+            chain_bytes,
+            ..
+        } = self;
+        for chain in chains.values_mut().flatten() {
+            let hit = chain
+                .entries
+                .iter()
+                .any(|(_, page)| victims.binary_search(page).is_ok());
+            if !hit || busy.contains(&chain.base) {
+                continue;
+            }
+            let merged = delta::merge(chain.entries.iter().map(|(changes, _)| changes.as_slice()));
+            // older entries of this chain may stay on the device in pages that are not cleaned: this one voids them
+            out.push((chain.base, merged, true));
+            for (_, page) in chain.entries.drain(..) {
+                dpages.get_mut(&page).expect("the delta page of an entry").live -= 1;
+            }
+            *chain_bytes -= chain.bytes;
+            chain.bytes = 0;
+        }
+        let empty: Vec<u64> = self
+            .dpages
+            .iter()
+            .filter(|(_, d)| d.live == 0)
+            .map(|(&a, _)| a)
+            .collect();
+        for addr in empty {
+            self.dpages.remove(&addr);
+            self.retired.insert(addr);
+            self.dir_dirty = true;
+        }
+        out
+    }
+
+    /// Fold old chains back into whole leaves when the chains or the delta pages pass half their budget: the leaf
+    /// is brought into memory and marked to be written whole by the next checkpoint, which ends its chain. Oldest
+    /// chains first, at most 64 between two freezes. `Err(want)`: a page must be loaded first; call again.
+    pub fn fold(&mut self) -> std::result::Result<(), Want> {
+        let over = self.chain_bytes * 2 > self.delta_cap || self.dpages.len() * 2 > self.max_delta_pages();
+        if !over || self.folded >= 64 {
+            self.fold_queue.clear();
+            return Ok(());
+        }
+        if self.fold_queue.is_empty() {
+            // oldest first: by the checkpoint of the delta page that holds the first entry
+            let age = |c: &Chain| c.entries.first().map(|(_, page)| self.dpages[page].checkpoint);
+            let mut all: Vec<_> = self
+                .chains
+                .values()
+                .flatten()
+                .filter_map(|c| Some((age(c)?, c.base)))
+                .collect();
+            all.sort_unstable_by_key(|&(age, base)| std::cmp::Reverse((age, base.at.addr)));
+            self.fold_queue = all.into_iter().map(|(_, base)| base).collect();
+        }
+        while self.folded < 64 {
+            let Some(&base) = self.fold_queue.last() else {
+                break;
+            };
+            let addr = base.at.addr;
+            // a version the tree gave up needs no folding: its chain dies with it
+            let alive = self.chain_len(base) > 0 && !self.retired.contains(&addr);
+            if alive && self.alloc.free() > self.ckpt_reserve() + 256 {
+                let f = match self.map.get(&addr) {
+                    Some(&f) if self.frame(f).buf.is_some() => f,
+                    _ => {
+                        let want = Want {
+                            child: base.at,
+                            level: 0,
+                            scan: false,
+                        };
+                        return Err(want);
+                    }
+                };
+                let frame = self.frame(f);
+                if !frame.dirty && frame.base == Some(base) && page::nslots(self.buf(f)) > 0 {
+                    let key = page::key(self.buf(f), 0).to_vec();
+                    let leaf = self.locate(&key)?;
+                    if leaf == f {
+                        self.touch_path(leaf);
+                        self.frame_mut(leaf).whole = true;
+                        self.folded += 1;
+                    }
+                }
+            }
+            self.fold_queue.pop();
+        }
+        Ok(())
+    }
+
+    /// Give up folding the chain that is next in line (its leaf could not be brought in), and count it.
+    pub fn skip_fold(&mut self) {
+        self.fold_queue.pop();
+        self.fold_skipped += 1;
+    }
+
+    /// Chains whose leaf could not be loaded for folding.
+    pub fn fold_skipped(&self) -> u64 {
+        self.fold_skipped
+    }
+
+    /// Number of delta pages on the device, and bytes of chains in memory.
+    pub fn delta_stats(&self) -> (usize, usize) {
+        (self.dpages.len(), self.chain_bytes)
     }
 
     /// May a leaf version get one more delta entry of `len` bytes? One entry up to a quarter page, a chain up to half
     /// a page, all chains under the cap, the delta pages under their bound, and space left on the device.
     fn delta_room(&self, base: Base, len: usize) -> bool {
-        let max_pages = (4 * self.delta_cap / self.psz).min(self.pages as usize / 16);
+        let max_pages = self.max_delta_pages();
         len <= self.psz / 4
             && self.chain_len(base) + len <= self.psz / 2
             && self.chain_bytes + self.pending + len <= self.delta_cap
@@ -1289,13 +1457,14 @@ impl<D: Device> Core<D> {
 
     /// Pack the entries of a freeze into delta pages, and write the directory if the set of delta pages changed.
     /// Returns the pages to write. Their addresses are in use from now on.
-    fn delta_pages(&mut self, entries: Vec<(Base, Vec<u8>)>) -> Vec<(u64, D::Buf)> {
+    fn delta_pages(&mut self, entries: Vec<Pending>) -> Vec<(u64, D::Buf)> {
         let mut out = Vec::new();
         let mut open: Option<OpenDeltaPage<D::Buf>> = None;
-        for (base, changes) in entries {
+        for (base, changes, restart) in entries {
             let entry = delta::Entry {
                 base: base.at,
                 checkpoint: base.checkpoint,
+                restart,
                 changes: &changes,
             };
             let fits = open
@@ -1313,7 +1482,7 @@ impl<D: Device> Core<D> {
                 );
                 open = Some((buf, used, Vec::new()));
             }
-            open.as_mut().expect("a page is open").2.push((base, changes));
+            open.as_mut().expect("a page is open").2.push((base, changes, restart));
         }
         if let Some(last) = open {
             out.push(self.seal_delta_page(last));
@@ -1360,9 +1529,10 @@ impl<D: Device> Core<D> {
             crc,
             checkpoint: self.seq + 1,
             live: entries.len() as u32,
+            total: entries.len() as u32,
         };
         self.dpages.insert(addr, page);
-        for (base, changes) in entries {
+        for (base, changes, _) in entries {
             self.chain_add(base, changes, addr);
         }
         (addr, buf)

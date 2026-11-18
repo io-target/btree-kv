@@ -5,6 +5,7 @@
 //!
 //! delta page:   0 crc u32 (of bytes 4..) | 4 magic u32 | 8 self addr u64 | 16 entries u32 | 20 bytes u32 | 24 entries
 //! entry:        base addr u64 | base crc u32 | base checkpoint u64 | len u32 | changes
+//!               (the top bit of len: this entry restarts the chain; earlier entries of that base are void)
 //! ```
 //!
 //! An entry belongs to exactly one version of a leaf, its *base*: the page at that address, with that checksum, written
@@ -17,6 +18,7 @@ use bt_io::crc32c;
 const MAGIC: u32 = 0x5044_5442; // "BTDP"
 const HDR: usize = 24;
 const ENTRY_HDR: usize = 24;
+const RESTART: u32 = 1 << 31;
 const PUT: u8 = 1;
 const DEL: u8 = 2;
 
@@ -90,6 +92,24 @@ pub(crate) fn apply(p: &mut [u8], changes: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The net effect of several lists of changes, applied in order, as one list: for each key, its last change.
+pub(crate) fn merge<'a>(lists: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut last = std::collections::BTreeMap::new();
+    for mut rest in lists {
+        while let Some((key, val)) = next_change(&mut rest) {
+            last.insert(key, val);
+        }
+    }
+    let mut out = Vec::new();
+    for (key, val) in last {
+        match val {
+            Some(val) => push_put(&mut out, key, val),
+            None => push_del(&mut out, key),
+        }
+    }
+    out
+}
+
 /// The changes of one leaf since its base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Entry<'a> {
@@ -97,6 +117,9 @@ pub(crate) struct Entry<'a> {
     pub base: ChildRef,
     /// The number of the checkpoint that wrote that version.
     pub checkpoint: u64,
+    /// The entry holds everything since the base: earlier entries of this base are void. Set when a chain is
+    /// written again by cleaning.
+    pub restart: bool,
     pub changes: &'a [u8],
 }
 
@@ -116,7 +139,8 @@ pub(crate) fn append(p: &mut [u8], used: &mut usize, e: Entry<'_>) -> bool {
     p[at..at + 8].copy_from_slice(&e.base.addr.to_le_bytes());
     p[at + 8..at + 12].copy_from_slice(&e.base.crc.to_le_bytes());
     p[at + 12..at + 20].copy_from_slice(&e.checkpoint.to_le_bytes());
-    p[at + 20..at + 24].copy_from_slice(&(e.changes.len() as u32).to_le_bytes());
+    let len = e.changes.len() as u32 | if e.restart { RESTART } else { 0 };
+    p[at + 20..at + 24].copy_from_slice(&len.to_le_bytes());
     p[at + ENTRY_HDR..end].copy_from_slice(e.changes);
     let count = u32::from_le_bytes(p[16..20].try_into().unwrap()) + 1;
     p[16..20].copy_from_slice(&count.to_le_bytes());
@@ -146,7 +170,8 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
     let mut out = Vec::new();
     let mut at = HDR;
     for _ in 0..u32_at(16) {
-        let end = at.checked_add(ENTRY_HDR + u32_at(at.checked_add(20).filter(|&a| a + 4 <= used)?) as usize)?;
+        let len = u32_at(at.checked_add(20).filter(|&a| a + 4 <= used)?);
+        let end = at.checked_add(ENTRY_HDR + (len & !RESTART) as usize)?;
         if end > used {
             return None;
         }
@@ -163,6 +188,7 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
         out.push(Entry {
             base,
             checkpoint: u64_at(at + 12),
+            restart: len & RESTART != 0,
             changes,
         });
         at = end;
@@ -281,11 +307,13 @@ mod tests {
         let first = Entry {
             base: ChildRef { addr: 12, crc: 7 },
             checkpoint: 3,
+            restart: false,
             changes: &a,
         };
         let second = Entry {
             base: ChildRef { addr: 31, crc: 8 },
             checkpoint: 5,
+            restart: true,
             changes: &b,
         };
         assert!(append(&mut p, &mut used, first) && append(&mut p, &mut used, second));
@@ -318,6 +346,7 @@ mod tests {
             let e = Entry {
                 base: ChildRef { addr, crc: 1 },
                 checkpoint: 1,
+                restart: false,
                 changes: &c,
             };
             assert!(append(&mut p, &mut used, e));
@@ -335,6 +364,38 @@ mod tests {
             if let Some(found) = entries(&q, ChildRef { addr, crc }) {
                 assert!(found.len() <= 20);
             }
+        }
+    }
+
+    #[test]
+    fn merged_lists_have_the_effect_of_the_lists_in_order() {
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut model = BTreeMap::new();
+            for k in 0..20u8 {
+                model.insert(vec![k; 2], vec![k; 40]);
+            }
+            let (mut one_by_one, mut at_once) = (leaf(&model), leaf(&model));
+            let mut lists = Vec::new();
+            for _ in 0..4 {
+                let mut touched = BTreeMap::new();
+                for _ in 0..5 {
+                    let k = vec![rng.below(25) as u8; 2];
+                    touched.insert(k, (rng.below(3) > 0).then(|| rng.bytes_below(60)));
+                }
+                let mut list = Vec::new();
+                for (k, v) in &touched {
+                    match v {
+                        Some(v) => push_put(&mut list, k, v),
+                        None => push_del(&mut list, k),
+                    }
+                }
+                assert_eq!(apply(&mut one_by_one, &list), Ok(()));
+                lists.push(list);
+            }
+            let merged = merge(lists.iter().map(Vec::as_slice));
+            assert_eq!(apply(&mut at_once, &merged), Ok(()));
+            assert_eq!(content(&at_once), content(&one_by_one));
         }
     }
 }

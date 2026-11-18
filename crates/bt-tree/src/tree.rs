@@ -160,7 +160,7 @@ impl<D: Device + Clone> Tree<D> {
                         at: e.base,
                         checkpoint: e.checkpoint,
                     };
-                    (base, e.changes.to_vec())
+                    (base, e.changes.to_vec(), e.restart)
                 })
                 .collect();
             deltas.push((at, checkpoint, entries));
@@ -366,16 +366,34 @@ impl<D: Device + Clone> Tree<D> {
 
     async fn freeze_and_write(&self, at_freeze: impl FnOnce()) -> Result<()> {
         // a checkpoint must not hold dead subtrees: after it, nothing would remember to free them
+        let (mut last, mut tries) = (None, 0);
         let pages = loop {
-            let want = {
+            let (want, folding) = {
                 let mut core = self.core.borrow_mut();
                 match core.reap() {
-                    // the freeze, in the step that found nothing dead
-                    None => break core.freeze(),
-                    Some(want) => want,
+                    // old chains are folded first; then the freeze, in the step that found nothing left to do
+                    None => match core.fold() {
+                        Ok(()) => break core.freeze(),
+                        Err(want) => (want, true),
+                    },
+                    Some(want) => (want, false),
                 }
             };
-            self.load_dead(want).await?;
+            if !folding {
+                self.load_dead(want).await?;
+                continue;
+            }
+            if self.loading.borrow().contains(&want.child.addr) {
+                // another task reads that page: wait for it
+                self.changed.wait().await;
+                continue;
+            }
+            // the same page wanted again and again, or a page that does not load: leave that chain as it is
+            tries = if last == Some(want.child.addr) { tries + 1 } else { 0 };
+            last = Some(want.child.addr);
+            if matches!(self.make_available(want).await, Err(Error::Corrupt(_))) || tries >= 8 {
+                self.core.borrow_mut().skip_fold();
+            }
         };
         at_freeze();
         self.write_pages(pages).await
@@ -511,6 +529,16 @@ impl<D: Device + Clone> Tree<D> {
         (self.reads.get(), self.writes.get())
     }
 
+    /// Chains whose leaf could not be loaded for folding.
+    pub fn fold_skipped(&self) -> u64 {
+        self.core.borrow().fold_skipped()
+    }
+
+    /// Number of delta pages on the device, and bytes of delta chains in memory.
+    pub fn delta_stats(&self) -> (usize, usize) {
+        self.core.borrow().delta_stats()
+    }
+
     /// Number of dirty pages in memory.
     pub fn dirty_pages(&self) -> usize {
         self.core.borrow().dirty_pages()
@@ -557,6 +585,11 @@ pub(crate) mod tests {
     /// The tree of the latest checkpoint on `dev`.
     pub fn open(dev: Rc<SimDevice>) -> T {
         T(block_on(Tree::open(dev, CFG)).unwrap())
+    }
+
+    /// The tree of the latest checkpoint on `dev`, with another configuration.
+    pub fn open_with(dev: Rc<SimDevice>, cfg: Config) -> T {
+        T(block_on(Tree::open(dev, cfg)).unwrap())
     }
 
     pub fn tree() -> T {
@@ -1832,5 +1865,75 @@ pub(crate) mod tests {
         t.flush();
         let bitmap_pages = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64);
         assert_eq!(dev.stats().writes - writes, u64::from(t.height()) + bitmap_pages + 1);
+    }
+
+    #[test]
+    fn delta_pages_are_cleaned_and_old_chains_folded_so_both_stay_in_their_budget() {
+        // a small budget: 64 KiB of chains, so at most 64 delta pages
+        let cfg = Config {
+            page_size: PSZ,
+            delta_cap: 64 << 10,
+            ..Config::DEFAULT
+        };
+        let dev = Rc::new(SimDevice::new(4096, 3000, 0));
+        let mut t = T(block_on(Tree::create(dev.clone(), cfg)).unwrap());
+        let mut model = Model::new();
+        for n in 0..4000 {
+            let (k, v) = (key(n, 8), vec![n as u8; 150]);
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        t.flush();
+        let mut rng = Rng::new(120);
+        let (mut most_pages, mut most_bytes, mut low) = (0, 0, u64::MAX);
+        for round in 0..400 {
+            for _ in 0..40 {
+                let k = key(rng.below(4000), 8);
+                let v = vec![round as u8; 100 + rng.below(100) as usize];
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            t.flush();
+            let (pages, bytes) = t.0.delta_stats();
+            (most_pages, most_bytes) = (most_pages.max(pages), most_bytes.max(bytes));
+            low = low.min(t.0.free_pages());
+            if round % 100 == 99 {
+                assert_same(&mut t, &model);
+                assert_same(&mut open_with(Rc::new(dev.restart()), cfg), &model);
+            }
+        }
+        assert!(most_pages <= 64 && most_pages > 8, "{most_pages} delta pages");
+        assert!(most_bytes <= 64 << 10, "{most_bytes} bytes of chains");
+        assert!(low > 1500, "free pages fell to {low}");
+    }
+
+    #[test]
+    fn a_page_that_arrives_after_the_tree_gave_it_up_is_not_installed() {
+        let (mut t, _) = filled(3000, &mut Rng::new(130));
+        let t = t.reopen();
+        let tree = &t.0;
+        // find the leaf of a key without loading it: load only what the way to it needs above the leaf
+        let k = key(2500, 8);
+        let want = loop {
+            let want = tree.core.borrow().find(&k).unwrap_err();
+            if want.level == 0 {
+                break want;
+            }
+            block_on(tree.make_available(want)).unwrap();
+        };
+        // its read is "in flight": the bytes are on their way
+        let block = tree.core.borrow().block_of(want.child.addr);
+        let (r, buf) = block_on(tree.dev.read_at(block, tree.dev.alloc(PSZ)));
+        r.unwrap();
+        // meanwhile a range delete drops that leaf, unread: it lies between the two ends of the range
+        block_on(tree.del_range(&key(1000, 8), &key(4000, 8))).unwrap();
+        tree.core.borrow_mut().install(want, buf).unwrap();
+        assert_eq!(
+            tree.core.borrow().state_of(want.child.addr),
+            PageState::Absent,
+            "the stale leaf stays out"
+        );
+        assert_eq!(block_on(tree.get(&k)), Ok(None));
+        assert!(block_on(tree.check()).is_ok());
     }
 }
