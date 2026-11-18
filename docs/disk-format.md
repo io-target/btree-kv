@@ -618,7 +618,57 @@ mode and in the `fua` mode alike. On a drive with a write cache the
 `sync` mode adds a flush at each durability point (after each log unit,
 before and after the root slot); that was not traced here.
 
-## 14. Versions
+## 14. Running out of pages
+
+There is no pool of "leaf pages". Every page of the tree area has the
+same size, and leaves, interior pages, delta pages, directory pages and
+bitmap pages all take their addresses from the one bitmap of section 8.
+A freed leaf's address may become a delta page, and the other way round.
+
+When the free pages do not cover a batch, the batch is refused with
+`NoSpace` **before anything changes**. The store stays whole and works
+on; it is not poisoned.
+
+```
+ before a batch changes anything:
+
+   need    = operations * (2 * height + 1)      worst case: one page dirtied per level,
+                                                 one split per level, and a new root
+   reserve = 2 * bitmap pages + 2 * directory pages + 1 delta page
+
+   free pages < need + reserve ?   ->  NoSpace, nothing changed, nothing logged
+   else                            ->  apply; from here an allocation cannot fail
+```
+
+| Rule | Why |
+|---|---|
+| The check comes before the first change | A batch is never left half applied |
+| A range delete counts as two operations | It changes two paths |
+| The reserve is kept back for the checkpoint | A nearly full store can still write its bitmap, its directory and a delta page, and so can always make a checkpoint |
+| The device must have at least 8 pages at format | Else `create` gives `NoSpace` |
+
+What a caller sees on a full store:
+
+| Call | Result |
+|---|---|
+| `commit` | `Err(Tree(NoSpace))` |
+| Reads and scans | Work as before |
+| Deletes and range deletes | Need a few free pages too: a page that changes gets a new address first |
+| Delete data, then `checkpoint()`, then try again | The freed pages are usable, and commits go through |
+
+Three things to know:
+
+| Point | Detail |
+|---|---|
+| The estimate is pessimistic | A batch can be refused while pages are still free: the check assumes a split at every level for every operation |
+| Space comes back late | A replaced page is free only when the next checkpoint's root slot is durable (section 8). Near the limit a `checkpoint()` may be needed before a retry succeeds |
+| Delta pages give way to leaves | With fewer free pages than the reserve plus 64, a checkpoint writes no new delta entry. Delta pages are also held to a sixteenth of the device, and to four times `delta_cap` |
+
+The size of a store is fixed at format: `pages` in the root slot never
+changes. The way out of a full store is to delete keys, or to make a
+larger store and copy the data over.
+
+## 15. Versions
 
 | Structure | Version field | Now | Older versions read |
 |---|---|---|---|
