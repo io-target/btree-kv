@@ -322,6 +322,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 22 | Batch size limit by the pages a batch misses | Done. See `design.md` 12.2 |
 | 22 | Benchmark on a disk | Done on a virtual disk (`design.md` 27, 30). Done on a real NVMe drive set to write-through, with a profile and ceph-rust next to it (`design.md` 31). A drive with power-loss protection is still to do |
 | - | A profile on NVMe: one descent for each operation, one kernel call for a round of requests, and three smaller things | Done. 8% to 30% more transactions a second. See `design.md` section 35 |
+| - | Format 2: the bitmap written as change lists; feature bits, room and a second copy for the superblock; feature bits and room in the root slot | Done. On a device of 256 GiB the tree bytes for each update fall by half with a small cache. Older stores are not read. See `design.md` section 36 |
 | - | `Tree::check` on a cold tree is quadratic | Done: the tree is loaded level by level first (`design.md` 33) |
 
 ## 8. Conventions

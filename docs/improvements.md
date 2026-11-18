@@ -1,4 +1,4 @@
-# Improvements: research, what was tried, what is proposed
+# Improvements: research, what was tried, what was built
 
 A round of research into the on-disk layout and the B+tree
 implementation, with measurements on a real NVMe drive.
@@ -8,7 +8,7 @@ implementation, with measurements on a real NVMe drive.
 | Research of the literature and of production engines | Done: [`research/btree-improvements-report.md`](research/btree-improvements-report.md) |
 | Five changes to the implementation, found by profiling | Done and measured: +8% to +30%. [`design.md`](design.md) section 35 |
 | The page size and the delta cap as settings | Measured: section 3 here, `design.md` 35.5 |
-| A more generic on-disk format | **Proposed**, not built: section 4 here. It needs a decision |
+| A more generic on-disk format | **Built** as format 2: section 4 here, [`design.md`](design.md) section 36. Two parts of the proposal were left out, with the reason |
 | More candidates for the implementation | Ranked: section 5 here |
 
 ## 1. How the work was done
@@ -33,7 +33,7 @@ implementation, with measurements on a real NVMe drive.
 
 ## 2. What changed in the code, and what it gave
 
-No format changed. Details and tests: [`design.md`](design.md) section 35.
+These five changed no format. Details and tests: [`design.md`](design.md) section 35.
 
 | Change | Where |
 |---|---|
@@ -102,13 +102,13 @@ change; the report gives what other engines use.
 The first three matter most with a small cache: a cache of 4 925 pages
 makes a checkpoint for every 615 dirty pages, about a hundred a second.
 
-## 4. A more generic on-disk format (proposed)
+## 4. A more generic on-disk format (format 2)
 
 The format of today is in [`disk-format.md`](disk-format.md). The
 research compared it with LMDB, bbolt, redb, SQLite, WiredTiger, ext4,
 XFS, btrfs, bcachefs and ZFS.
 
-### 4.1 Where it stands
+### 4.1 Where it stood before format 2
 
 | Point | This engine | The engines surveyed | Verdict |
 |---|---|---|---|
@@ -122,71 +122,55 @@ XFS, btrfs, bcachefs and ZFS.
 | The size of the store | Not stored; fixed | In each commit record (LMDB, bbolt, WiredTiger) | Blocks growth |
 | A reference | Address + checksum | WiredTiger adds a size, in units | Blocks pages of two sizes |
 
-### 4.2 The proposal: one break, then flags
+### 4.2 What was built: one break, then flags
 
-Change the format once, so that later changes are a flag and not a
-break.
+The format was changed once, so that later changes are a flag and not a
+break. The fields are in [`disk-format.md`](disk-format.md) sections 3,
+7 and 8; the reasons and the tests in [`design.md`](design.md) section
+36.
 
-**Superblock, version 2.** One block; a second copy in block 1; the log
-starts at block 2.
+| Proposed | Built? | Note |
+|---|---|---|
+| Superblock with `compat`, `ro_compat`, `incompat` | Yes | Unknown `compat` bit: go on. Unknown bit in the other two: refuse. There is no read-only open, so `ro_compat` refuses too |
+| `header_len` and spare bytes | Yes | 128 bytes, 47 of them zero |
+| `block_size`, `checksum_type` in the superblock | Yes | |
+| `log_start`, `log_blocks`, `tree_start` | Yes | Open reads the places from the superblock |
+| A second copy of the superblock | Yes | Block 1. Open takes it when block 0 is damaged or cannot be read |
+| Feature bits for the tree | Yes, added | `incompat` in the root slot: the tree does not know the superblock |
+| `tree_blocks` in the root slot | No need | `pages` was there already |
+| `Store::open` without a `Config` | No | Open still checks the caller's `Config` against the superblock |
+| A count of units in each reference | **No** | No use yet. It is now a feature bit away, not a format break |
+| A flags byte in each page header | **No** | The same |
+| Old stores still read | **No** | The project is young: there are none to keep |
 
-| Offset | Size | Field | Why |
+**The bitmap.** Three ways were on the table:
+
+| Way | Cost of a checkpoint | Verdict |
+|---|---|---|
+| Write only the bitmap pages with a changed bit | Follows the spread of the changes. One 8 KiB bitmap page covers 510 MiB | No: the pages a checkpoint gives up lie anywhere, so most bitmap pages change |
+| Write a list of what changed; the whole bitmap now and then | Follows the changes | **Built** |
+| Write nothing; build it at open by walking the tree | None | No: open time grows with the tree, and a storage daemon must be back fast after a crash |
+
+There is no setting for it. A checkpoint writes the list while all
+lists together are no longer than the bitmap, else the whole bitmap. So
+it never writes more than before, and open reads at most twice the
+bitmap.
+
+### 4.3 What it gave
+
+On a device of 256 GiB, where the bitmap is 4 MiB (`design.md` 36.4):
+
+| Run, cache a quarter of the tree | Tree bytes for each update, before | After | Transactions a second |
 |---|---|---|---|
-| 0 | 4 | `crc` | As today |
-| 4 | 4 | `magic` `BTKV` | As today |
-| 8 | 4 | `version` = 2 | |
-| 12 | 4 | `header_len` | A reader knows how much it understands |
-| 16 | 8 | `id` | As today |
-| 24 | 8 | `compat` | A feature an old reader may ignore |
-| 32 | 8 | `ro_compat` | An old reader may read, not write |
-| 40 | 8 | `incompat` | An old reader must refuse |
-| 48 | 4 | `block_size` | The store says what it was made with |
-| 52 | 4 | `page_size` | As today |
-| 56 | 8 | `log_start` | The log by place and length, not by position: it can move or grow |
-| 64 | 8 | `log_blocks` | As today |
-| 72 | 8 | `tree_start` | |
-| 80 | 1 | `checksum_type` | 1 = CRC-32C |
-| 81 | 47 | zero | Room |
+| Overwrite, uniform | 10 172 | 5 250 | 29 K to 31 K |
+| Overwrite, skewed | 4 520 | 2 456 | 67 K to 71 K |
 
-| Rule | Source |
-|---|---|
-| Unknown `compat` bit: go on. Unknown `ro_compat` bit: read only. Unknown `incompat` bit: refuse | ext4, btrfs |
-| Spare bytes are zero and mean nothing. No setting is written "for later" | SQLite still carries header fields that must be 64, 32, 32 |
-| The copy is at a fixed early block, not at the end | A copy at the end must move when the store grows |
-| `Store::open` can read the configuration from the superblock | Today the caller must repeat it exactly |
+With the tree in the cache the gain is 3% to 12% of the bytes. On the
+2 GiB store of the other tables nothing changed.
 
-**Root slot, version 3.** One new field: `tree_blocks`, the size of the
-tree area. Then growing a store is one checkpoint.
-
-**References and pages.** One spare byte in each:
-
-| Where | New | What it opens |
-|---|---|---|
-| A reference | A count of units (1 today) | Interior and leaf pages of two sizes; runs of pages |
-| A page header | A flags byte | A feature of one page, such as key heads in its slots |
-
-**The bitmap.** Three ways, from the smallest step:
-
-| Way | Cost of a checkpoint | Risk |
-|---|---|---|
-| Write only the bitmap pages with a changed bit | Follows the spread of the changes. One 8 KiB bitmap page covers 512 MiB | Low. Uniform overwrites still touch most pages |
-| Write a list of what was taken and freed; the whole bitmap every N checkpoints | Follows the changes | Medium: a new part of recovery |
-| Write nothing; build it at open by walking the tree | None | Open time grows with the tree |
-
-Today's cost: 16 MiB for each TiB of 8 KiB pages, at every checkpoint.
-That is arithmetic. On the 2 GiB store of the benchmark it is 4 pages,
-which is why no run shows it.
-
-### 4.3 What it costs
-
-| Item | Note |
-|---|---|
-| Code | Small in `bt-kv` (superblock) and `bt-tree/src/meta.rs` (slot). The bitmap is the large part |
-| Old stores | A version 1 superblock is still read; the layout follows the version |
-| Speed | None gained. This buys the room that later changes need |
-| Tests | Old formats open; an unknown `incompat` bit is refused; a damaged block 0 opens from the copy |
-
-**To decide:** whether to break the format now, and which bitmap way.
+**Left to do:** each freeze still copies the bitmap in memory and each
+checkpoint compares two copies. That grows with the device (about 3% to
+7% of the rate at 256 GiB with a small cache).
 
 ## 5. Candidates for the implementation
 
@@ -204,7 +188,8 @@ engines; none of it is a promise here.
 | 6 | Interior pages reached by frame, not through the hash map | Hash table 10.7 ns against 1.8 ns for an access | `Core::resident` was 4% before section 35 | No | Low to medium |
 | 7 | More reads in flight for one batch | 16.5 K to 183 K transactions with 128 reads in flight | A batch loads its missing pages one after the other | No | Medium |
 | 8 | The checksum of a loaded page | | 9% with a small cache. It is the check that finds damage: keep it | | |
-| 9 | Free space saved by what changed (4.2) | ZFS: sync 37.6 s to 22.7 s | Not seen at 2 GiB | Yes | Medium to high |
+| 9 | Free space saved by what changed (4.2) | ZFS: sync 37.6 s to 22.7 s | **Done** (`design.md` 36.1): half the tree bytes at 256 GiB with a small cache | Yes | |
+| 9a | The bitmap in memory: keep the changed words, not a copy and a comparison at every checkpoint | | The rate at 256 GiB is 3% to 7% under the rate at 2 GiB | No | Low to medium |
 | 10 | Changes of interior pages as deltas | Parents double to triple the bytes of a leaf that moves | Not measured apart | Yes | High |
 
 Left out by the evidence: block compression, per-key delta encoding,
@@ -226,6 +211,7 @@ echo "write back" > /sys/block/<nvme>/queue/write_cache
 | `BT_PAGE_SIZE=4096 \| 8192 \| 16384` | The page size (new) |
 | `BT_DELTA_CAP_MB=64` | The delta cap |
 | `BT_WORKLOAD=osd` | The OSD-shaped transaction |
+| `BT_STORE_GB=256` | The size of the device, and so of the bitmap (new) |
 
 A profile of one run alone: start the benchmark, then
 `perf record -g -p <pid> -- sleep 8` while that run is going. Build with

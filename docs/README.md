@@ -96,7 +96,7 @@ that this engine was modelled on. From [`design.md`](design.md) section
 | [`code-map.md`](code-map.md) | Which file does what, and a reading order through the code | 15 min |
 | [`contributing.md`](contributing.md) | The rules every change must keep, tests, commit style | 10 min |
 | [`glossary.md`](glossary.md) | The words used in the code and the docs | look-up |
-| [`improvements.md`](improvements.md) | Research, what was tried and measured on NVMe, and a proposed format 2 | 15 min |
+| [`improvements.md`](improvements.md) | Research, what was tried and measured on NVMe, and what format 2 took from it | 15 min |
 | [`plan.md`](plan.md) | The agreed design and why each decision was made | 20 min |
 | [`design.md`](design.md) | What is built, section by section, with measurements | reference |
 | [`plan-next.md`](plan-next.md) | What is left to do | 10 min |

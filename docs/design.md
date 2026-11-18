@@ -2509,3 +2509,50 @@ both it is not a store; an unknown bit in `compat` opens, in the other
 two words it is refused; a longer `header_len` opens; another version or
 checksum type is refused; places outside the device or over each other
 are refused without a panic.
+
+### 36.4 Numbers
+
+The benchmark of section 35.4 (three puts of 200-byte values, 64 tasks,
+write-through, a million commits in each run), on the same drive, with
+the device of the store set to 256 GiB (`BT_STORE_GB`, new in the
+benchmark). The data is the same as on 2 GiB; only the bitmap grows,
+from 4 pages to 514. One run each. "Before" is the commit before the
+change lists.
+
+**Tree bytes written for each update:**
+
+| Run | Cache | Before | After | |
+|---|---|---|---|---|
+| Create | larger than the tree | 913 | 808 | -12% |
+| Overwrite, uniform | larger than the tree | 6 098 | 5 930 | -3% |
+| Overwrite, skewed | larger than the tree | 1 124 | 1 059 | -6% |
+| Overwrite, uniform | a quarter of the tree | 10 172 | 5 250 | -48% |
+| Overwrite, skewed | a quarter of the tree | 4 520 | 2 456 | -46% |
+
+**Transactions a second:**
+
+| Run | Cache | Before | After |
+|---|---|---|---|
+| Create | larger than the tree | 468 K | 489 K |
+| Overwrite, uniform | larger than the tree | 105 K | 101 K |
+| Overwrite, skewed | larger than the tree | 227 K | 226 K |
+| Overwrite, uniform | a quarter of the tree | 29 K | 31 K |
+| Overwrite, skewed | a quarter of the tree | 67 K | 71 K |
+
+- **With a small cache the bytes are halved.** There a checkpoint comes
+  a hundred times a second and each one wrote 4 MiB of bitmap. Now the
+  bytes for each update are those of the store of 2 GiB (5 256 and
+  2 433): the size of the device no longer shows in what is written.
+- **With the tree in the cache little changes**: checkpoints are few,
+  so the bitmap was a small part.
+- **The rate gains less than the bytes**, 6% with a small cache. This
+  engine waits for its one core, not for the drive.
+- **On 2 GiB nothing changed**, rate and bytes, within the noise of one
+  run (33 K and 32 K, 76 K and 76 K; 5 276 and 5 256 bytes).
+
+**What still grows with the device.** The rate on 256 GiB stays a
+little under the rate on 2 GiB (31 K against 32 K, 71 K against 76 K).
+Each freeze copies the bitmap in memory, as before, and each checkpoint
+now also compares two of them: 4 MiB each, a hundred times a second.
+Keeping the words that changed since the last checkpoint, in place of
+the copy and the comparison, would take that away. Not done.
