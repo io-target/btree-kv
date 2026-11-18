@@ -168,9 +168,11 @@ On a device of 256 GiB, where the bitmap is 4 MiB (`design.md` 36.4):
 With the tree in the cache the gain is 3% to 12% of the bytes. On the
 2 GiB store of the other tables nothing changed.
 
-**Left to do:** each freeze still copies the bitmap in memory and each
-checkpoint compares two copies. That grows with the device (about 3% to
-7% of the rate at 256 GiB with a small cache).
+**In memory too.** Each freeze copied the bitmap and each checkpoint
+compared two copies, which cost 3% to 7% of the rate at 256 GiB with a
+small cache. The bitmap now keeps the words that changed
+(`design.md` 36.5): 30 K to 33 K and 71 K to 76 K, the rates of the
+2 GiB store.
 
 ## 5. Candidates for the implementation
 
@@ -189,7 +191,7 @@ engines; none of it is a promise here.
 | 7 | More reads in flight for one batch | 16.5 K to 183 K transactions with 128 reads in flight | A batch loads its missing pages one after the other | No | Medium |
 | 8 | The checksum of a loaded page | | 9% with a small cache. It is the check that finds damage: keep it | | |
 | 9 | Free space saved by what changed (4.2) | ZFS: sync 37.6 s to 22.7 s | **Done** (`design.md` 36.1): half the tree bytes at 256 GiB with a small cache | Yes | |
-| 9a | The bitmap in memory: keep the changed words, not a copy and a comparison at every checkpoint | | The rate at 256 GiB is 3% to 7% under the rate at 2 GiB | No | Low to medium |
+| 9a | The bitmap in memory: keep the changed words, not a copy and a comparison at every checkpoint | | **Done** (`design.md` 36.5): the rate at 256 GiB is the rate at 2 GiB | No | |
 | 10 | Changes of interior pages as deltas | Parents double to triple the bytes of a leaf that moves | Not measured apart | Yes | High |
 
 Left out by the evidence: block compression, per-key delta encoding,

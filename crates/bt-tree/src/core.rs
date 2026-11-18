@@ -12,7 +12,7 @@
 //! into its parent, bottom-up.
 
 use crate::addr::{AddrMap, AddrSet};
-use crate::alloc::Bitmap;
+use crate::alloc::{Bitmap, Changes};
 use crate::batch::{Op, Ops};
 use crate::delta;
 use crate::meta::{self, Slot};
@@ -162,8 +162,9 @@ struct Ckpt<B> {
     dir_due: bool,
     /// Copies of pages that changed or were dropped after the freeze, before the checkpoint wrote them.
     images: AddrMap<B>,
-    /// The pages in use at the freeze.
-    bitmap: Bitmap,
+    /// The pages in use at the freeze, as the words in which they differ from the bitmap of the checkpoint before
+    /// ([`Core::saved`]). Nothing is copied or compared that did not change.
+    bitmap: Changes,
     /// Pages its tree had given up before the freeze: free once it is durable.
     retired: Vec<u64>,
     root: ChildRef,
@@ -396,6 +397,9 @@ impl<D: Device> Core<D> {
             }
         }
         (t.root, t.height, t.seq, t.bitmap_head) = (slot.root, slot.height, slot.seq, slot.bitmap);
+        // from here on the bitmap notes its changes: against what is on the device now
+        let mut alloc = alloc;
+        drop(alloc.take_changed());
         (t.saved, t.changes, t.changes_head) = (alloc.clone(), changes, slot.changes);
         (t.alloc, t.chain, t.meta) = (alloc, chain, slot.meta);
         (t.dir, t.dir_head) = (dir, slot.deltas);
@@ -1394,7 +1398,13 @@ impl<D: Device> Core<D> {
             plan,
             dir_due,
             images: AddrMap::default(),
-            bitmap: self.alloc.clone(),
+            // A checkpoint with nothing to write leaves the changed words where they are, for the next one. Else
+            // these are all words in which the bitmap now can differ from the one on the device.
+            bitmap: if clean {
+                Changes::default()
+            } else {
+                self.alloc.take_changed()
+            },
             retired,
             root: self.root,
             height: self.height,
@@ -1957,20 +1967,20 @@ impl<D: Device> Core<D> {
         let mut out = Vec::new();
         if !ck.clean {
             for &addr in &ck.retired {
-                ck.bitmap.clear(addr);
+                ck.bitmap.clear(&self.saved, addr);
             }
             let per_page = meta::bits_per_page(self.psz);
-            let whole = ck.bitmap.byte_len().div_ceil(per_page);
+            let whole = self.saved.byte_len().div_ceil(per_page);
             // Runs in one page. The pages of the list are in use too, and each can add a run to the list: with one
             // run of room kept in every page, they always fit.
             let runs_per_page = per_page / 8;
-            let count = ck.bitmap.diff(&self.saved).len().div_ceil(runs_per_page - 1);
+            let count = ck.bitmap.runs(&self.saved).len().div_ceil(runs_per_page - 1);
             if !self.chain.is_empty() && self.changes.len() + count <= whole {
                 let pages: Vec<u64> = (0..count).map(|_| self.alloc_addr()).collect();
                 for &addr in &pages {
-                    ck.bitmap.set(addr);
+                    ck.bitmap.set(&self.saved, addr);
                 }
-                let runs = ck.bitmap.diff(&self.saved);
+                let runs = ck.bitmap.runs(&self.saved);
                 let bytes: Vec<u8> = runs.iter().flat_map(|r| r.to_le_bytes()).collect();
                 // every page is written, also one that the runs did not reach: the newest list comes first, then
                 // the older ones
@@ -1992,14 +2002,14 @@ impl<D: Device> Core<D> {
                 // the old bitmap and its lists are free once this checkpoint is durable
                 let old: Vec<u64> = self.chain.drain(..).chain(self.changes.drain(..)).collect();
                 for &addr in &old {
-                    ck.bitmap.clear(addr);
+                    ck.bitmap.clear(&self.saved, addr);
                 }
                 ck.retired.extend(old);
                 self.chain = (0..whole).map(|_| self.alloc_addr()).collect();
                 for &addr in &self.chain {
-                    ck.bitmap.set(addr);
+                    ck.bitmap.set(&self.saved, addr);
                 }
-                let bits = ck.bitmap.to_bytes();
+                let bits = ck.bitmap.to_bytes(&self.saved);
                 // last page first: each page names the next one and its checksum
                 let mut next = ChildRef::default();
                 for (i, part) in bits.chunks(per_page).enumerate().rev() {
@@ -2044,7 +2054,7 @@ impl<D: Device> Core<D> {
         self.seq += 1;
         self.meta = meta.to_vec();
         if !ck.clean {
-            self.saved = ck.bitmap;
+            ck.bitmap.apply(&mut self.saved);
         }
         for addr in ck.retired {
             self.alloc.clear(addr);

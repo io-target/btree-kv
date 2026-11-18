@@ -2376,6 +2376,7 @@ none to keep.
 | Part | Before | Now | Section |
 |---|---|---|---|
 | Bitmap | Written whole at every checkpoint | A list of what changed; the whole bitmap when the lists are as long | 36.1 |
+| Bitmap in memory | Copied at every freeze | The words that changed are kept; nothing is copied or compared | 36.5 |
 | Root slot | Version 2, 84 bytes | Version 3, 128 bytes: the change lists, a word of feature bits, room | 36.2 |
 | Superblock | Version 1, 40 bytes, one copy | Version 2, 128 bytes, in blocks 0 and 1: three words of feature bits, where the log and the tree start, room | 36.3 |
 
@@ -2415,7 +2416,7 @@ A checkpoint that changed ten pages wrote all of them.
 | A checkpoint writes | At most as many pages as the bitmap has |
 | Open reads | At most twice the pages of the bitmap. No walk of the tree |
 | Memory | One more copy of the bitmap: as the latest checkpoint left it (`Core::saved`) |
-| Work in a checkpoint | The two bitmaps are compared word by word. The freeze copied the bitmap before, so this is the same order of work |
+| Work in a checkpoint | Follows the words of the bitmap that changed (section 36.5). At first the two bitmaps were compared word by word |
 
 New pages get addresses one after the other, so they make few runs. The
 pages a checkpoint gives up lie anywhere, and make about one run each.
@@ -2556,4 +2557,57 @@ little under the rate on 2 GiB (31 K against 32 K, 71 K against 76 K).
 Each freeze copies the bitmap in memory, as before, and each checkpoint
 now also compares two of them: 4 MiB each, a hundred times a second.
 Keeping the words that changed since the last checkpoint, in place of
-the copy and the comparison, would take that away. Not done.
+the copy and the comparison, takes that away: section 36.5.
+
+### 36.5 The words that changed are kept
+
+After 36.1 the bytes written no longer grew with the device, but the
+work in memory did:
+
+| Step | Work, for each checkpoint | On 256 GiB |
+|---|---|---|
+| The freeze copied the bitmap (so since section 8) | The whole bitmap | 4 MiB |
+| The checkpoint compared its copy with the bitmap of the one before | Two whole bitmaps | 8 MiB |
+
+With a small cache there are a hundred checkpoints a second.
+
+Now the bitmap notes each word that changes, once, in a list
+(`Bitmap::take_changed`; one mark bit for each word keeps a word from
+being listed twice). A checkpoint's bitmap is not a copy any more. It
+is `Changes`: the bitmap of the checkpoint before, plus the words that
+differ.
+
+```
+ set, clear, alloc:   change the word, note its index if it is not noted yet
+
+ freeze:              take the noted words, as they are now        (no copy of the bitmap)
+ checkpoint:          clear the retired pages and set its own pages, in those words;
+                      a word that was not noted is taken from the bitmap of the checkpoint before
+                      the runs of the change list = those words XOR the same words before
+ root slot durable:   write those words into the bitmap of the checkpoint before   (`Core::saved`)
+```
+
+| Point | Detail |
+|---|---|
+| Why the noted words are enough | Every change of the bitmap goes through `set` and `clear`. A word that is not noted is as the latest checkpoint left it |
+| A word that changed and changed back | Is noted, and adds no run |
+| A checkpoint with nothing to write | Leaves the noted words in place for the next one |
+| The whole bitmap, when it is due | Built from the bitmap before and those words. That is the size of the bitmap, as the write is |
+| The format | Not touched. The same lists are written |
+
+Test: thirty rounds of random takes, frees and retired pages on maps
+from 1 to 300 000 pages; in each round the runs, the bytes and the
+bitmap that come from the changed words equal those of a full copy
+compared word by word.
+
+The benchmark of 36.4 on 256 GiB, cache a quarter of the tree, one run
+each:
+
+| Run | Compare (36.1) | Changed words | The store of 2 GiB |
+|---|---|---|---|
+| Overwrite, uniform | 30 K | 33 K | 32 K to 33 K |
+| Overwrite, skewed | 71 K | 76 K | 76 K |
+| Longest freeze | 13.6 ms | 8.6 ms | |
+
+The size of the device no longer shows in the rate. Bytes written are
+the same. With the tree in the cache nothing changed (103 K and 227 K).

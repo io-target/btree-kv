@@ -81,6 +81,7 @@ section of [`design.md`](design.md).
 | Root slot | One of two pages (A, B) that name the root of a checkpoint. The valid one with the greater number wins | 8.1 |
 | Bitmap | One bit per page: in use or free. On the device: the whole bitmap of some checkpoint, plus a change list for each one since | 8.1, 36.1 |
 | Change list (of the bitmap) | The runs of pages whose bit a checkpoint changed. Written in place of the whole bitmap | 36.1 |
+| Changed words | The words of the bitmap that changed since the latest checkpoint. A checkpoint works on those only | 36.5 |
 | Feature bits | Words in the superblock and the root slot. A bit names a change of the format; code that does not know a bit refuses the store | 36.2, 36.3 |
 | Retired | A page the latest checkpoint uses that the tree no longer needs. Free once the next root slot is durable | 8.3 |
 | Freeze | The one step that starts a checkpoint. From then on it owns the tree as it was | 11 |

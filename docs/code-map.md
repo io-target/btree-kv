@@ -84,7 +84,7 @@ each file.
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
 | `delta.rs` | 445 | the changes of a delta entry, delta page: `apply`, `merge`, parse | Device content: errors, never panics |
 | `meta.rs` | 265 | root slot, chain pages (bitmap, its change lists, delta directory) | Versioned and checksummed, with feature bits |
-| `alloc.rs` | 250 | the bitmap | One bit per page, a search hint, a free count; the runs where two bitmaps differ |
+| `alloc.rs` | 250 | the bitmap | One bit per page, a search hint, a free count; the words that changed, and a bitmap given as those words (`Changes`) |
 | `addr.rs` | 65 | `AddrMap`, `AddrSet` | A cheap hasher for page addresses |
 | `error.rs` | 45 | `Error` | |
 

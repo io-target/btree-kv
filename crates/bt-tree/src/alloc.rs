@@ -1,14 +1,34 @@
 //! Which pages of the device are in use: one bit per page, kept in memory.
+//!
+//! A checkpoint must write how the bitmap changed since the checkpoint before. The map remembers which of its words
+//! changed ([`Bitmap::take_changed`]), so that a checkpoint looks at those words only: [`Changes`] is a bitmap given
+//! as another bitmap and the words that differ from it.
+
+use std::collections::BTreeMap;
 
 /// A set of page addresses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Bitmap {
     words: Vec<u64>,
     pages: u64,
     used: u64,
     /// Where the next search starts.
     hint: u64,
+    /// The words that changed since [`Bitmap::take_changed`], each once, and a mark for each word that is in the
+    /// list (one bit per word).
+    changed: Vec<u32>,
+    marks: Vec<u64>,
 }
+
+/// Two maps are equal when they hold the same pages. Where the next search starts, and what changed since when, is
+/// not part of that.
+impl PartialEq for Bitmap {
+    fn eq(&self, other: &Bitmap) -> bool {
+        self.pages == other.pages && self.words == other.words
+    }
+}
+
+impl Eq for Bitmap {}
 
 /// Longest run of pages one entry of a change list names.
 const MAX_RUN: u64 = 1 << 16;
@@ -34,7 +54,29 @@ impl Bitmap {
             pages,
             used: 0,
             hint: 0,
+            changed: Vec::new(),
+            marks: vec![0; pages.div_ceil(64 * 64) as usize],
         }
+    }
+
+    /// Note that word `i` changed.
+    fn mark(&mut self, i: usize) {
+        let (mark, bit) = (&mut self.marks[i / 64], 1 << (i % 64));
+        if *mark & bit == 0 {
+            *mark |= bit;
+            self.changed.push(i as u32);
+        }
+    }
+
+    /// The words that changed since the last call (or since the map was made), as they are now. A word that
+    /// changed and changed back is among them.
+    pub fn take_changed(&mut self) -> Changes {
+        let mut words = BTreeMap::new();
+        for i in std::mem::take(&mut self.changed) {
+            self.marks[i as usize / 64] &= !(1 << (i % 64));
+            words.insert(i, self.words[i as usize]);
+        }
+        Changes { words }
     }
 
     pub fn pages(&self) -> u64 {
@@ -53,12 +95,14 @@ impl Bitmap {
         assert!(!self.is_set(addr) && addr < self.pages, "page {addr} is in use");
         self.words[(addr / 64) as usize] |= 1 << (addr % 64);
         self.used += 1;
+        self.mark((addr / 64) as usize);
     }
 
     pub fn clear(&mut self, addr: u64) {
         assert!(self.is_set(addr), "page {addr} is not in use");
         self.words[(addr / 64) as usize] &= !(1 << (addr % 64));
         self.used -= 1;
+        self.mark((addr / 64) as usize);
     }
 
     /// Turn the bits of `len` pages from `addr` over. `false`: they are not all pages of the map, and nothing changed.
@@ -74,36 +118,19 @@ impl Bitmap {
             } else {
                 self.used += 1;
             }
+            self.mark((a / 64) as usize);
         }
         true
     }
 
     /// Where this map and `other`, a map of the same pages, differ: runs of pages, each as [`run`] packs it.
-    /// Toggling them in either map gives the other.
+    /// Toggling them in either map gives the other. It looks at every word: [`Changes::runs`] is the way that does
+    /// not.
+    #[cfg(test)]
     pub fn diff(&self, other: &Bitmap) -> Vec<u64> {
         debug_assert_eq!(self.pages, other.pages);
-        let mut runs = Vec::new();
-        // the run that is open: its first page and its length
-        let (mut start, mut len) = (0, 0);
-        for (i, (a, b)) in self.words.iter().zip(&other.words).enumerate() {
-            let mut x = a ^ b;
-            while x != 0 {
-                let addr = i as u64 * 64 + u64::from(x.trailing_zeros());
-                x &= x - 1;
-                if len > 0 && addr == start + len && len < MAX_RUN {
-                    len += 1;
-                } else {
-                    if len > 0 {
-                        runs.push(run(start, len));
-                    }
-                    (start, len) = (addr, 1);
-                }
-            }
-        }
-        if len > 0 {
-            runs.push(run(start, len));
-        }
-        runs
+        let words = self.words.iter().zip(&other.words).enumerate();
+        runs_of(words.map(|(i, (a, b))| (i as u64, a ^ b)))
     }
 
     /// Take a free page. `None`: there is none.
@@ -148,6 +175,8 @@ impl Bitmap {
             .collect();
         let used = words.iter().map(|w| u64::from(w.count_ones())).sum();
         let m = Bitmap {
+            marks: vec![0; pages.div_ceil(64 * 64) as usize],
+            changed: Vec::new(),
             words,
             pages,
             used,
@@ -157,6 +186,85 @@ impl Bitmap {
         (pages..m.words.len() as u64 * 64)
             .all(|a| m.words[(a / 64) as usize] >> (a % 64) & 1 == 0)
             .then_some(m)
+    }
+}
+
+/// The runs of the bits set in `words`: pairs of a word's index and its bits, in the order of the index.
+fn runs_of(words: impl Iterator<Item = (u64, u64)>) -> Vec<u64> {
+    let mut runs = Vec::new();
+    // the run that is open: its first page and its length
+    let (mut start, mut len) = (0, 0);
+    for (i, mut x) in words {
+        while x != 0 {
+            let addr = i * 64 + u64::from(x.trailing_zeros());
+            x &= x - 1;
+            if len > 0 && addr == start + len && len < MAX_RUN {
+                len += 1;
+            } else {
+                if len > 0 {
+                    runs.push(run(start, len));
+                }
+                (start, len) = (addr, 1);
+            }
+        }
+    }
+    if len > 0 {
+        runs.push(run(start, len));
+    }
+    runs
+}
+
+/// A bitmap, given as the words in which it differs from another one, its **base**. Every call takes the base.
+///
+/// A checkpoint builds its bitmap like this from the bitmap of the checkpoint before: the work and the memory follow
+/// what changed, not the size of the device.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Changes {
+    /// The words that may differ from the base, by index, as they are in this bitmap.
+    words: BTreeMap<u32, u64>,
+}
+
+impl Changes {
+    fn word<'a>(&'a mut self, base: &Bitmap, addr: u64) -> (&'a mut u64, u64) {
+        assert!(addr < base.pages, "page {addr} is not on the device");
+        let i = (addr / 64) as usize;
+        (self.words.entry(i as u32).or_insert(base.words[i]), 1 << (addr % 64))
+    }
+
+    pub fn set(&mut self, base: &Bitmap, addr: u64) {
+        let (word, bit) = self.word(base, addr);
+        assert!(*word & bit == 0, "page {addr} is in use");
+        *word |= bit;
+    }
+
+    pub fn clear(&mut self, base: &Bitmap, addr: u64) {
+        let (word, bit) = self.word(base, addr);
+        assert!(*word & bit != 0, "page {addr} is not in use");
+        *word &= !bit;
+    }
+
+    /// Where this bitmap differs from its base: runs of pages, each as [`run`] packs it.
+    pub fn runs(&self, base: &Bitmap) -> Vec<u64> {
+        let words = self.words.iter();
+        runs_of(words.map(|(&i, &w)| (u64::from(i), w ^ base.words[i as usize])))
+    }
+
+    /// The whole bitmap as bytes, for the device.
+    pub fn to_bytes(&self, base: &Bitmap) -> Vec<u8> {
+        let mut bytes = base.to_bytes();
+        for (&i, w) in &self.words {
+            bytes[i as usize * 8..][..8].copy_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Make the base this bitmap.
+    pub fn apply(self, base: &mut Bitmap) {
+        for (i, w) in self.words {
+            let word = &mut base.words[i as usize];
+            base.used = base.used - u64::from(word.count_ones()) + u64::from(w.count_ones());
+            *word = w;
+        }
     }
 }
 
@@ -190,6 +298,57 @@ mod tests {
             }
             assert_eq!((c.to_bytes(), c.free()), (b.to_bytes(), b.free()));
             assert!(a.diff(&a).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_words_that_changed_give_the_bitmap_and_its_runs_without_a_look_at_the_rest() {
+        let mut rng = bt_io::sim::Rng::new(9);
+        for pages in [1, 64, 65, 5000, 300_000] {
+            // `saved` is the bitmap of the checkpoint before; `map` goes on from it
+            let mut map = Bitmap::new(pages);
+            let mut saved = map.clone();
+            for round in 0..30 {
+                let mut retired = Vec::new();
+                for _ in 0..rng.below(40) {
+                    match rng.below(4) {
+                        0 => drop(map.alloc()),
+                        // a page set and cleared again: its word is among the changed ones, with no bit changed
+                        1 => {
+                            if let Some(addr) = map.alloc() {
+                                map.clear(addr);
+                            }
+                        }
+                        _ => {
+                            let addr = rng.below(pages);
+                            if map.is_set(addr) && saved.is_set(addr) && !retired.contains(&addr) {
+                                retired.push(addr);
+                            }
+                        }
+                    }
+                }
+                // the checkpoint: the map as it is, without the retired pages, with a page of its own
+                let mut want = map.clone();
+                let mut ck = map.take_changed();
+                for &addr in &retired {
+                    ck.clear(&saved, addr);
+                    want.clear(addr);
+                }
+                let own = map.alloc();
+                if let Some(addr) = own {
+                    ck.set(&saved, addr);
+                    want.set(addr);
+                }
+                assert_eq!(ck.runs(&saved), want.diff(&saved), "{pages} pages, round {round}");
+                assert_eq!(ck.to_bytes(&saved), want.to_bytes());
+                ck.apply(&mut saved);
+                assert_eq!((&saved, saved.free()), (&want, want.free()));
+                // the checkpoint is durable: the retired pages are free in the map too
+                for addr in retired {
+                    map.clear(addr);
+                }
+                assert_eq!(map, saved);
+            }
         }
     }
 
