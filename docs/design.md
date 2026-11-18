@@ -1632,3 +1632,31 @@ arena of 700 MiB (enough for the whole cache and the log units):
 - **The arena's gain is not known.** With 4 ms a write, the pinning it
   saves (well under a microsecond a page) cannot show. It needs a fast
   drive to be measured.
+
+### 30.3 The same disk set to write-through
+
+For a test, the block layer was told that this disk keeps its writes
+(`echo "write through" > /sys/block/nvme0n1/queue/write_cache`). It then
+sends the disk no flush and no FUA, as for a drive with power-loss
+protection. The setting was put back afterwards. Updates per second, 64
+tasks:
+
+| Run | Cache | `sync` | `fua` | `write-through` |
+|---|---|---|---|---|
+| Create | larger than the tree | 16 K | 14 K | 18 K |
+| Overwrite, uniform | larger than the tree | 3 K | 3 K | 3 K |
+| Overwrite, skewed | larger than the tree | 8 K | 7 K | 7 K |
+| Overwrite, uniform | a quarter of the tree | 2 K | 2 K | 1 K |
+| Overwrite, skewed | a quarter of the tree | 4 K | 5 K | 2 K |
+| The whole run | | 4 min 41 s | 5 min 07 s | 6 min 18 s |
+
+- **`sync` is now as fast as the other modes** (create 3 K to 16 K, the
+  whole run 9 min 56 s to 4 min 41 s): its `fdatasync` no longer reaches
+  the disk. So on a write-through drive the safe default mode costs
+  nothing that these runs can show, and `Durability::WriteThrough` saves
+  only the system call.
+- **The three modes are the same within the noise of this machine.** The
+  differences between columns here are as large as between two runs of
+  one mode in section 30.2.
+- The uniform overwrites are held back by the disk's 4 ms a write, as
+  before. System time is again about 2.5 times user time.
