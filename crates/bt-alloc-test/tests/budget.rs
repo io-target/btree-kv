@@ -52,6 +52,7 @@ fn store(keys: u64) -> Store<Rc<SimDevice>> {
     let cfg = Config {
         page_size: 4096,
         cache_pages: 1 << 14,
+        delta_cap: 16 << 20,
         log_blocks: 4096,
         id: 1,
         checkpoint_interval: Duration::from_secs(5),

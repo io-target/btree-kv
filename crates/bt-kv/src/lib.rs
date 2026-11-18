@@ -80,6 +80,8 @@ pub struct Config {
     pub page_size: usize,
     /// Most tree pages to keep in memory.
     pub cache_pages: usize,
+    /// Most bytes of leaf delta chains to keep in memory; 0 turns leaf deltas off. See `bt_tree::Config`.
+    pub delta_cap: usize,
     /// Device blocks of the log ring.
     pub log_blocks: u64,
     /// A number that is new for every format of the device. It keeps a log of an earlier store from being replayed.
@@ -166,6 +168,8 @@ pub struct Stats {
     pub tree_bytes: u64,
     /// Bytes written to the log.
     pub log_bytes: u64,
+    /// The longest freeze step so far, in microseconds: the one step of a checkpoint that other tasks wait for.
+    pub freeze_max_micros: u64,
 }
 
 /// A key-value store on the device `D`.
@@ -198,7 +202,7 @@ impl<D: Device + Clone> Store<D> {
         let tcfg = bt_tree::Config {
             page_size: cfg.page_size,
             cache_pages: cfg.cache_pages,
-            ..bt_tree::Config::DEFAULT
+            delta_cap: cfg.delta_cap,
         };
         let wal = Wal::create(
             Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?,
@@ -244,7 +248,7 @@ impl<D: Device + Clone> Store<D> {
         let tcfg = bt_tree::Config {
             page_size: cfg.page_size,
             cache_pages: cfg.cache_pages,
-            ..bt_tree::Config::DEFAULT
+            delta_cap: cfg.delta_cap,
         };
         let tree = Tree::open(
             Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?,
@@ -431,6 +435,7 @@ impl<D: Device + Clone> Store<D> {
             page_reads: reads,
             tree_bytes: writes * self.cfg.page_size as u64,
             log_bytes: self.wal.bytes_written(),
+            freeze_max_micros: self.tree.freeze_max().as_micros() as u64,
         }
     }
 

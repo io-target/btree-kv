@@ -57,6 +57,7 @@ fn run(store: &Store<Rc<SimDevice>>, updates: u64, pick: &dyn Fn(&mut Rng) -> u6
     drop(ex);
     let (after, secs) = (store.stats(), start.elapsed().as_secs_f64());
     let d = Stats {
+        freeze_max_micros: after.freeze_max_micros,
         page_reads: after.page_reads - before.page_reads,
         tree_bytes: after.tree_bytes - before.tree_bytes,
         log_bytes: after.log_bytes - before.log_bytes,
@@ -65,6 +66,12 @@ fn run(store: &Store<Rc<SimDevice>>, updates: u64, pick: &dyn Fn(&mut Rng) -> u6
 }
 
 fn main() {
+    // the cap of the delta chains in MiB: `BT_DELTA_CAP_MB=0` turns leaf deltas off
+    let cap_mb: usize = std::env::var("BT_DELTA_CAP_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    eprintln!("delta cap: {cap_mb} MiB");
     println!("| Run | Cache | Updates/s (CPU only) | Payload B | Log B | Tree B | Tree / payload | Page reads |");
     println!("|---|---|---|---|---|---|---|---|");
     // a rank with most of the weight on a small part of the objects
@@ -76,6 +83,7 @@ fn main() {
         let mut cfg = Config {
             page_size: 8192,
             cache_pages: 1 << 16,
+            delta_cap: cap_mb << 20,
             log_blocks: 1 << 14,
             id: 1,
             checkpoint_interval: Duration::from_secs(5),
@@ -112,8 +120,9 @@ fn main() {
         report("Overwrite, uniform", run(&store, UPDATES, &uniform), UPDATES);
         report("Overwrite, skewed", run(&store, UPDATES, &skew), UPDATES);
         eprintln!(
-            "  delta pages, chain bytes, chains not folded: {:?}",
-            store.delta_stats()
+            "  delta pages, chain bytes, chains not folded: {:?}; longest freeze: {} us",
+            store.delta_stats(),
+            store.stats().freeze_max_micros
         );
     }
 }

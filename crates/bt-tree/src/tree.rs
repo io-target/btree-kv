@@ -64,6 +64,8 @@ pub struct Tree<D: Device> {
     /// Pages read from and written to the device.
     reads: Cell<u64>,
     writes: Cell<u64>,
+    /// The longest freeze step so far.
+    freeze_max: Cell<std::time::Duration>,
 }
 
 impl<D: Device> std::fmt::Debug for Tree<D> {
@@ -83,6 +85,7 @@ impl<D: Device + Clone> Tree<D> {
             changed: Event::default(),
             reads: Cell::new(0),
             writes: Cell::new(0),
+            freeze_max: Cell::default(),
         }
     }
 
@@ -373,7 +376,13 @@ impl<D: Device + Clone> Tree<D> {
                 match core.reap() {
                     // old chains are folded first; then the freeze, in the step that found nothing left to do
                     None => match core.fold() {
-                        Ok(()) => break core.freeze(),
+                        Ok(()) => {
+                            // the freeze settles leaves and builds their entries: its cost grows with the dirty leaves
+                            let start = std::time::Instant::now();
+                            let pages = core.freeze();
+                            self.freeze_max.set(self.freeze_max.get().max(start.elapsed()));
+                            break pages;
+                        }
                         Err(want) => (want, true),
                     },
                     Some(want) => (want, false),
@@ -532,6 +541,11 @@ impl<D: Device + Clone> Tree<D> {
     /// Chains whose leaf could not be loaded for folding.
     pub fn fold_skipped(&self) -> u64 {
         self.core.borrow().fold_skipped()
+    }
+
+    /// The longest freeze step so far: the one step of a checkpoint that other calls of the tree wait for.
+    pub fn freeze_max(&self) -> std::time::Duration {
+        self.freeze_max.get()
     }
 
     /// Number of delta pages on the device, and bytes of delta chains in memory.

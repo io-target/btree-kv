@@ -11,6 +11,7 @@ type Dev = Rc<SimDevice>;
 const CFG: Config = Config {
     page_size: 4096,
     cache_pages: 4096,
+    delta_cap: 16 << 20,
     log_blocks: 2048,
     id: 1,
     checkpoint_interval: Duration::from_secs(5),
@@ -418,4 +419,28 @@ fn a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commi
         assert!(block_on(after.check()).is_ok());
     }
     assert!(crashes > 30, "{crashes} crash points");
+}
+
+#[test]
+fn the_delta_cap_of_the_store_reaches_the_tree() {
+    for (cap, deltas) in [(0, false), (16 << 20, true)] {
+        let cfg = Config { delta_cap: cap, ..CFG };
+        let d = dev(1);
+        let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+        let mut model = Model::new();
+        for round in 0..2u8 {
+            // the second round changes a little of leaves that are on the device
+            for n in (0..2000).step_by(if round == 0 { 1 } else { 50 }) {
+                let mut b = s.batch(&[]);
+                b.put(&key(n), &[round; 100]);
+                model.insert(key(n), vec![round; 100]);
+                block_on(s.commit(b)).unwrap();
+            }
+            block_on(s.checkpoint()).unwrap();
+        }
+        let (pages, bytes, _) = s.delta_stats();
+        assert_eq!((pages > 0, bytes > 0), (deltas, deltas), "cap {cap}");
+        let again = block_on(Store::open(Rc::new(d.restart()), cfg, |_, _| {})).unwrap();
+        assert_same(&again, &model);
+    }
 }

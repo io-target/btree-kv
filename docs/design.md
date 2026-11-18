@@ -1076,3 +1076,68 @@ runs its step again and asks for what it needs now.
   restart mark.
 
 The benchmark now reports "chains not folded": 0 in every run.
+
+## 22. Leaf deltas: the cap as a setting, and what it buys (17d)
+
+`delta_cap` is now a field of `bt_kv::Config` too, and the store hands it
+to its tree. 0 turns leaf deltas off. The default stays 16 MiB, the value
+ceph-rust uses per tree.
+
+### 22.1 The benchmark with three caps
+
+The benchmark of section 18 reads the cap from `BT_DELTA_CAP_MB`. Tree
+bytes per update, **bitmap, delta pages and directory included**; the
+tree of the run holds about 150 MB of records:
+
+| Run | Cache | No deltas | Cap 16 MiB | Cap 64 MiB | Cap 256 MiB |
+|---|---|---|---|---|---|
+| Overwrite, uniform | larger than the tree | 10215 | 6725 | 3039 | **2615** |
+| Overwrite, skewed | larger than the tree | 3956 | 2430 | 698 | 1271 |
+| Overwrite, uniform | a quarter of the tree | 24609 | 9185 | 3964 | 3943 |
+| Overwrite, skewed | a quarter of the tree | 9498 | 4279 | 1437 | 1307 |
+| Chain bytes in memory at the end | | 0 | 15 MB | 43 to 46 MB | 31 to 40 MB |
+
+What the numbers say:
+
+- **The plan's criterion is met only with a cap that fits the tree.**
+  Under 3 KiB per uniform overwrite in the cache needs the 256 MiB cap
+  (2615, 4.0 times the payload). 64 MiB misses it by a little (3039).
+  The default 16 MiB gives 6725: most leaves get no chain, because the
+  cap is full.
+- **A sizing rule.** With a cap that never binds, the chains of this
+  tree take 31 to 46 MB: about a quarter to a third of the tree. A chain
+  is at most half a page, so chains can never take more than half the
+  leaves' bytes. A store that wants the full gain sets the cap to about
+  a third of its tree; this memory is on top of the page cache.
+- **A larger cap is not always better.** The skewed run in the cache
+  writes 698 bytes with 64 MiB and 1271 with 256 MiB. This is one run
+  each; the reason was not looked for.
+- **Page reads do not change.** Deltas save writes, not reads.
+- **Updates per second did not change** in a way one run can show (12 K
+  to 14 K per second of CPU for the uniform run).
+
+### 22.2 The cost of the freeze step
+
+The freeze is the one step of a checkpoint that every other task waits
+for. It used to be free of work. Now it settles leaves and builds their
+entries, so its cost grows with the number of dirty leaves. `Stats` has
+the longest freeze so far (`freeze_max_micros`).
+
+| Cap | Longest freeze, cache larger than the tree | Longest freeze, quarter cache |
+|---|---|---|
+| 16 MiB | 85 ms | 33 ms |
+| 64 MiB | 145 ms | 34 ms |
+| 256 MiB | 110 ms | 37 ms |
+
+(The three runs shared one machine, so the times are somewhat high.)
+
+**This is a real stall.** For up to about 0.1 s no commit and no read of
+that tree runs. It is worst when the cache is large, because then a
+checkpoint has the most dirty leaves. ceph-rust cuts its freeze into
+slices for this reason. Slicing is not built here; it is now in
+[`plan-next.md`](plan-next.md) as item 17e.
+
+### 22.3 Test
+
+A store made with cap 0 writes no delta pages; the same work with a cap
+writes some; both read back the same after a restart.

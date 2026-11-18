@@ -354,6 +354,7 @@ mod tests {
         let cfg = Config {
             page_size: 4096,
             cache_pages: 256,
+            delta_cap: 16 << 20,
             log_blocks: 1024,
             id: 9,
             checkpoint_interval: Duration::from_secs(5),

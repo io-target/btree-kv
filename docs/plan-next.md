@@ -131,6 +131,12 @@ its way to being freed.
 | 17c | Folding the oldest chains (64 per checkpoint) and cleaning old delta pages | A long overwrite run on a small device: delta pages stay under their bound and no page leaks |
 | 17d | The cap as configuration; the cost of the freeze step measured; benchmark numbers in `design.md` | The benchmark with a cache larger and smaller than the tree. Criterion: tree bytes per uniform overwrite, **bitmap included**, fall from about 10 KiB to under 3 KiB when the tree is in the cache |
 
+| 17e | **Added after 17d measured it.** Slice the freeze: it now stalls every task for up to about 0.1 s when many leaves are dirty (`design.md` 22.2). Settle the leaves in slices before the freeze, as ceph-rust does, so the freeze itself is short again | The longest freeze of the benchmark falls under 10 ms; the model tests with changes between the slices |
+
+17a to 17d are done. Result of 17d: the criterion (under 3 KiB) is met
+with a cap of about a third of the tree, not with the default 16 MiB
+(`design.md` 22.1).
+
 ### 17.8 Decisions
 
 | Question | Decision | Why |
