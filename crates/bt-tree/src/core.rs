@@ -11,6 +11,7 @@
 //! changed page is dirty. Writing the dirty pages then needs no address fix-ups, only the checksum of each child put
 //! into its parent, bottom-up.
 
+use crate::addr::{AddrMap, AddrSet};
 use crate::alloc::Bitmap;
 use crate::batch::{Op, Ops};
 use crate::delta;
@@ -19,7 +20,7 @@ use crate::page::{self, ChildRef, INTERIOR, LEAF};
 use crate::{Config, Error, Result};
 use bt_io::Device;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 mod scan;
 pub use scan::Cursor;
@@ -147,7 +148,7 @@ struct Ckpt<B> {
     /// Its delta pages and directory pages, ready to write.
     extra: Vec<(u64, B)>,
     /// Copies of pages that changed or were dropped after the freeze, before the checkpoint wrote them.
-    images: HashMap<u64, B>,
+    images: AddrMap<B>,
     /// The pages in use at the freeze.
     bitmap: Bitmap,
     /// Pages its tree had given up before the freeze: free once it is durable.
@@ -176,7 +177,7 @@ pub(crate) struct Core<D: Device> {
     /// Where [`Core::draft`] goes on.
     draft_next: u32,
     free_frames: Vec<u32>,
-    map: HashMap<u64, u32>,
+    map: AddrMap<u32>,
     root: ChildRef,
     /// Levels of the tree: 1 when the root is a leaf.
     height: u8,
@@ -184,14 +185,14 @@ pub(crate) struct Core<D: Device> {
     alloc: Bitmap,
     /// Pages the tree no longer uses but the latest checkpoint still does. They are free once the next checkpoint is
     /// durable.
-    retired: HashSet<u64>,
+    retired: AddrSet,
     /// The delta chains, by the address of their leaf version. Usually one per address.
-    chains: HashMap<u64, Vec<Chain>>,
+    chains: AddrMap<Vec<Chain>>,
     chain_bytes: usize,
     /// Most bytes of chains to keep in memory; 0 turns leaf deltas off.
     delta_cap: usize,
     /// The delta pages on the device, and the pages of their directory.
-    dpages: HashMap<u64, DeltaPage>,
+    dpages: AddrMap<DeltaPage>,
     dir: Vec<u64>,
     dir_head: ChildRef,
     /// The set of delta pages changed since the directory was written.
@@ -261,15 +262,15 @@ impl<D: Device> Core<D> {
             frames: Vec::new(),
             draft_next: 0,
             free_frames: Vec::new(),
-            map: HashMap::new(),
+            map: AddrMap::default(),
             root: ChildRef::default(),
             height: 1,
             alloc: Bitmap::new(geo.blocks / bpp),
-            retired: HashSet::new(),
-            chains: HashMap::new(),
+            retired: AddrSet::default(),
+            chains: AddrMap::default(),
             chain_bytes: 0,
             delta_cap: cfg.delta_cap,
-            dpages: HashMap::new(),
+            dpages: AddrMap::default(),
             dir: Vec::new(),
             dir_head: ChildRef::default(),
             dir_dirty: false,
@@ -1274,7 +1275,7 @@ impl<D: Device> Core<D> {
             generation: self.generation,
             order,
             extra,
-            images: HashMap::new(),
+            images: AddrMap::default(),
             bitmap: self.alloc.clone(),
             retired,
             root: self.root,

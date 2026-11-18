@@ -2,6 +2,7 @@
 //!
 //! See `docs/design.md`.
 
+mod addr;
 mod alloc;
 mod batch;
 mod core;
