@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>The B+ tree at a glance</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root { --color-paper:#f5f5f5; --color-ink:#2d3142; --color-muted:#4f5d75; --color-accent:#bf4520;
+      --font-sans:'Geist', system-ui, sans-serif; --font-serif:'Instrument Serif', serif; --font-mono:'Geist Mono', ui-monospace, monospace; }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink); min-height: 100vh;
+      display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400; letter-spacing: -0.02em; line-height: 1.15; color: var(--color-ink); margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 1000px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · btree</p>
+    <h1>The B+ tree at a glance</h1>
+    <div class="diagram-container">
+    <svg viewBox="0 0 1000 548" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="btree-glance-title btree-glance-desc">
+      <title id="btree-glance-title">The B+ tree at a glance</title>
+      <desc id="btree-glance-desc">The root slot names the root of the tree, an interior page whose entries name leaf pages, and three chains of pages: the whole bitmap, the change lists and the delta directory; the directory names delta pages, and a delta entry applies to one leaf.</desc>
+      <defs>
+        <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/></pattern>
+        <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+      </defs>
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+      <rect width="100%" height="100%" fill="url(#dots)" opacity="0.55"/>
+
+      <!-- connectors, behind the nodes -->
+      <line x1="364" y1="96" x2="364" y2="151" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <path d="M322,208 V236 Q322,244 314,244 H164 Q156,244 156,252 V279" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <line x1="364" y1="208" x2="364" y2="279" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <path d="M406,208 V236 Q406,244 414,244 H564 Q572,244 572,252 V279" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <path d="M448,54 H690 Q696,54 696,60 V62 Q696,68 702,68 H743" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <path d="M448,68 H664 Q672,68 672,76 V156 Q672,164 680,164 H743" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <path d="M448,82 H640 Q648,82 648,90 V252 Q648,260 656,260 H743" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <line x1="828" y1="304" x2="828" y2="391" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <path d="M744,420 H580 Q572,420 572,412 V337" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+
+      <!-- arrow labels -->
+      <rect x="374" y="116" width="36" height="14" fill="#f5f5f5"/>
+      <text x="392" y="126" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em" text-anchor="middle">ROOT</text>
+      <rect x="374" y="256" width="68" height="14" fill="#f5f5f5"/>
+      <text x="408" y="266" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em" text-anchor="middle">CHILD REFS</text>
+      <rect x="838" y="340" width="68" height="14" fill="#f5f5f5"/>
+      <text x="872" y="350" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em" text-anchor="middle">ADDR + CRC</text>
+      <rect x="640" y="400" width="36" height="14" fill="#f5f5f5"/>
+      <text x="658" y="410" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em" text-anchor="middle">BASE</text>
+
+      <!-- the tree -->
+      <rect x="280" y="40" width="168" height="56" rx="6" fill="#f5f5f5"/>
+      <rect x="280" y="40" width="168" height="56" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+      <text x="296" y="64" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Root slot</text>
+      <text x="296" y="80" fill="#bf4520" font-size="9" font-family="'Geist Mono', monospace">page 0 or 1, newest wins</text>
+      <rect x="280" y="152" width="168" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="296" y="176" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Interior page</text>
+      <text x="296" y="192" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">the root: keys, child refs</text>
+      <rect x="72" y="280" width="168" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="88" y="304" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Leaf page</text>
+      <text x="88" y="320" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">prefix, keys, values</text>
+      <rect x="280" y="280" width="168" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="296" y="304" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Leaf page</text>
+      <text x="296" y="320" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">sorted by key</text>
+      <rect x="488" y="280" width="168" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="504" y="304" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Leaf page</text>
+      <text x="504" y="320" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">base of a delta entry</text>
+
+      <!-- the chains -->
+      <rect x="744" y="40" width="168" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="760" y="64" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Whole bitmap</text>
+      <text x="760" y="80" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">one bit per page</text>
+      <rect x="760" y="90" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <line x1="792" y1="96" x2="807" y2="96" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <rect x="808" y="90" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <line x1="840" y1="96" x2="855" y2="96" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <rect x="856" y="90" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="744" y="136" width="168" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="760" y="160" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Change lists</text>
+      <text x="760" y="176" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">bits changed since</text>
+      <rect x="760" y="186" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <line x1="792" y1="192" x2="807" y2="192" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <rect x="808" y="186" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <line x1="840" y1="192" x2="855" y2="192" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <rect x="856" y="186" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="744" y="232" width="168" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="760" y="256" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Delta directory</text>
+      <text x="760" y="272" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">one entry per delta page</text>
+      <rect x="760" y="282" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <line x1="792" y1="288" x2="807" y2="288" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <rect x="808" y="282" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <line x1="840" y1="288" x2="855" y2="288" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <rect x="856" y="282" width="32" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+
+      <!-- delta page -->
+      <rect x="744" y="392" width="168" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="760" y="416" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Delta page</text>
+      <text x="760" y="432" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">entries of many leaves</text>
+      <rect x="760" y="442" width="40" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="804" y="442" width="40" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="848" y="442" width="40" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+
+      <!-- legend strip -->
+      <line x1="40" y1="508" x2="72" y2="508" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <text x="84" y="511" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">names it: address + checksum</text>
+      <line x1="268" y1="508" x2="300" y2="508" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+      <text x="312" y="511" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">applies to it</text>
+      <rect x="412" y="502" width="20" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <line x1="432" y1="508" x2="447" y2="508" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <rect x="448" y="502" width="20" height="12" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1"/>
+      <text x="480" y="511" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">chain page: each names the next</text>
+      <text x="684" y="511" fill="#4f5d75" font-size="11" font-style="italic" font-family="'Instrument Serif', serif">A checkpoint is all that its root slot reaches.</text>
+    </svg>
+    </div>
+  </div>
+</body>
+</html>

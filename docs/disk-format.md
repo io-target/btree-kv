@@ -10,6 +10,7 @@ picture is in [`architecture.md`](architecture.md).
 
 - [1. The device at a glance](#1-the-device-at-a-glance)
   - [1.1 All structures](#11-all-structures)
+  - [1.2 The B+ tree at a glance](#12-the-b-tree-at-a-glance)
 - [2. Rules all formats share](#2-rules-all-formats-share)
   - [2.1 Units of size](#21-units-of-size)
   - [2.2 `ChildRef`: a reference](#22-childref-a-reference)
@@ -91,6 +92,30 @@ region**.
 | 9.4 | Delta directory page | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | When the set of delta pages changed |
 
 The first column is the section of this file.
+
+### 1.2 The B+ tree at a glance
+
+What one checkpoint looks like inside the tree area. Everything is
+reached from the root slot.
+
+![The root slot names the interior root page, whose entries name the leaf pages; it also names three chains of pages: the whole bitmap, the change lists and the delta directory. The directory names delta pages, and a delta entry applies to one leaf](diagrams/btree-glance.png)
+
+| Part | In one line | Section |
+|---|---|---|
+| Root slot | The entry point of a checkpoint. Two exist; the valid one with the greater number wins | 6 |
+| Interior page | Sorted keys, each with a reference to a child page. The root is one, unless the tree is a single leaf | 5 |
+| Leaf page | The keys and values, sorted, with the shared start of the keys stored once | 5 |
+| `ChildRef` | A reference: the address of a page and the checksum it must have | 2.2 |
+| Chain page | A page that names the next one. It holds what does not fit in one page | 2.3 |
+| Whole bitmap | A chain. One bit per page of the tree area: in use or free | 7.1 |
+| Change lists | A chain. The bits that changed in each checkpoint since the whole bitmap was written | 7.2 |
+| Delta directory | A chain. Its entries list the delta pages | 9.4 |
+| Directory entry | Names one delta page: the checkpoint that wrote it, its address, its checksum | 9.4 |
+| Delta page | Small changes of many leaves, packed into one page in place of writing each leaf | 9 |
+| Delta entry | The changes of one leaf. It names the leaf version it applies to: its base | 9.2 |
+
+The log is not in this picture. The root slot's meta says where its
+replay starts (section 6.2).
 
 ## 2. Rules all formats share
 
