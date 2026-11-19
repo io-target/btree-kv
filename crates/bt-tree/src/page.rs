@@ -483,6 +483,10 @@ pub fn insert_child(p: &mut [u8], i: usize, k: &[u8], c: ChildRef) -> bool {
 }
 
 /// Remove entry `i`.
+///
+/// The bytes of the lowest entry of the heap go back to the gap, where the next insert can use them at once. The
+/// bytes of any other entry become a hole. An entry that is written again and again with values of other lengths is
+/// the lowest each time but the first, so it leaves one hole and no more.
 pub fn remove(p: &mut [u8], i: usize) {
     let n = nslots(p);
     if n == 1 {
@@ -493,7 +497,11 @@ pub fn remove(p: &mut [u8], i: usize) {
     let (here, end) = (slots_at(p) + SLOT * i, slots_at(p) + SLOT * n);
     p.copy_within(here + SLOT..end, here);
     put_u16(p, field::NSLOTS, n - 1);
-    put_u16(p, field::HOLES, holes(p) + len);
+    if off == heap(p) {
+        put_u16(p, field::HEAP, off + len);
+    } else {
+        put_u16(p, field::HOLES, holes(p) + len);
+    }
 }
 
 /// Write `v` over the value of leaf entry `i`, if it is as long as the value that is there. `false`: it is not, and
@@ -690,6 +698,30 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_value_written_again_and_again_leaves_one_hole() {
+        let mut p = vec![0u8; 8192];
+        init(&mut p, LEAF, 0);
+        for i in 0..20u8 {
+            assert!(insert_leaf(&mut p, i as usize, &[b'k', i], &[i; 100]));
+        }
+        let (start, free) = (heap(&p), free_space(&p));
+        for round in 0..1000usize {
+            // another length each time, never more than at first
+            let v = vec![1u8; 1 + round % 100];
+            remove(&mut p, 7);
+            assert!(insert_leaf(&mut p, 7, &[b'k', 7], &v));
+            assert_eq!(value(&p, 7), &v[..]);
+            // the first removal left a hole; every later one gave its bytes back, so nothing was ever moved together
+            assert_eq!(holes(&p), 106, "round {round}");
+            assert!(heap(&p) >= start - 106, "round {round}");
+            assert_eq!(free_space(&p), free + 100 - v.len());
+        }
+        for i in 0..20u8 {
+            assert_eq!(key(&p, i as usize).as_ref(), &[b'k', i]);
         }
     }
 

@@ -102,7 +102,7 @@ the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
 | Interior entry `i` | Leads to the child that holds every key from its own key up to the key of entry `i + 1`. Entry 0 also takes every smaller key |
 | Child reference | The child's address and the checksum its image must have |
 | Limits | Key up to 1/8 of a page. Key plus value up to a quarter page minus 32 bytes, so an insert always fits after one split |
-| Free space | A removed entry leaves a hole (`holes`). An insert that needs the hole first moves the entries together |
+| Free space | A removed entry leaves a hole (`holes`), unless it was the lowest of the heap: then its bytes go back to the gap. An insert that needs the holes first moves the entries together |
 | Split | The upper half, by bytes, moves to an empty page. Both sides keep at least one entry |
 | Seal | Before a page is written: stamp its address and LSN, then set the checksum over bytes 4 to the end |
 | Prefix | Since page version 2 a leaf stores the first bytes that all its keys share once, between the header and the slots. See section 24 |
@@ -2617,8 +2617,8 @@ the same. With the tree in the cache nothing changed (103 K and 227 K).
 `page.rs` was the one file whose shape followed the page of ceph-rust
 closely: the layout comment, the names of the header fields, the helper
 that places a slot. It is written again here from the format, and the
-magic of a tree page is now the bytes `BT`. One thing changed in
-behaviour on the way (37.1).
+magic of a tree page is now the bytes `BT`. Two things changed in
+behaviour on the way (37.1 and 37.2).
 
 | Change | Detail |
 |---|---|
@@ -2626,6 +2626,7 @@ behaviour on the way (37.1).
 | Magic | `0x5442`, the bytes `BT`, like the start of every other magic. A page with the old magic is not read (`disk-format.md` 10.1) |
 | An entry is written in one call | `put_parts` writes the lengths, the key and the value or child one after the other |
 | Search of an interior page | Leaves out the bytes its keys share (37.1) |
+| Remove | The bytes of the lowest entry go back to the gap (37.2) |
 
 ### 37.1 The search leaves out what the keys of an interior page share
 
@@ -2669,3 +2670,38 @@ slower on interior pages.
 Test: the search of interior pages of 1 to 50 entries, with an empty
 first key and with first keys that share some, all or none of the shared
 bytes, equals a search that goes through the keys one by one.
+
+### 37.2 Remove gives the bytes of the lowest entry back
+
+A removed entry left a hole, always. An insert that needed the hole then
+moved all entries together. Now, if the removed entry is the lowest of
+the heap, the heap just starts higher.
+
+The lowest entry is the one put last. So a value that is written again
+with another length is the lowest from its second write on: each write
+uses the bytes of the one before, and the page is left with one hole.
+(A value of the same length is written in place and never gets here.)
+
+Test: a value written a thousand times with other lengths leaves one
+hole, and the entries are never moved together.
+
+### 37.3 Numbers
+
+`bench_uring` on the drive of section 31 (`write-through`, 64 tasks,
+arena), two runs before and two after, in turn:
+
+| Run | Cache | Before | After |
+|---|---|---|---|
+| Overwrite, uniform | larger than the tree | 103 K, 102 K | 102 K, 102 K |
+| Overwrite, skewed | larger than the tree | 222 K, 225 K | 229 K, 225 K |
+| Overwrite, uniform | a quarter of the tree | 32 K, 33 K | 33 K, 33 K |
+| Overwrite, skewed | a quarter of the tree | 74 K, 76 K | 76 K, 77 K |
+| OSD workload, uniform | larger than the tree | 112 K, 111 K | 113 K, 114 K |
+| OSD workload, skewed | a quarter of the tree | 69 K, 68 K | 69 K, 69 K |
+| Create of 1 M objects, six runs | | 430 K to 436 K | 427 K to 434 K |
+
+Nothing moves outside the spread of the runs, and the bytes written are
+the same. The tree of the benchmark has two levels and values of one
+length, so neither change has much to do in it. The gain of 37.1 is for
+deeper trees with long shared keys; that of 37.2 for values that change
+their length.
