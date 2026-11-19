@@ -291,7 +291,11 @@ applies several operations in one step.
 `Tree::check` walks the whole tree: levels count down to the leaves, keys
 are in order across the tree and inside the range their parent gives
 them, only the root may be an empty leaf, and every page in memory is
-reached exactly once. The model test runs random puts and deletes against
+reached exactly once. The range of a child has two ends: from its key in
+the parent up to the key of the next child. The upper end matters as
+much as the lower one: a key above it sits in the wrong child, where no
+lookup goes, though the keys of the tree are still in order. The keys of
+an interior page must rise too. The model test runs random puts and deletes against
 a `BTreeMap` in phases that grow and shrink the tree, and calls `check`
 after each phase.
 

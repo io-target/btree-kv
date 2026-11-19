@@ -522,6 +522,15 @@ impl<D: Device> Core<D> {
         self.map.iter().filter(leaf).map(|(&a, _)| a).collect()
     }
 
+    /// The root page, to damage it: for tests of [`Core::check`].
+    #[cfg(test)]
+    pub fn root_page_mut(&mut self) -> &mut [u8] {
+        let Ok(f) = self.resident(self.root, self.height - 1) else {
+            panic!("the root is not in memory");
+        };
+        self.buf_mut(f)
+    }
+
     /// The pages of the latest whole bitmap, and of the change lists written since.
     #[cfg(test)]
     pub fn bitmap_pages(&self) -> (Vec<u64>, Vec<u64>) {
@@ -2085,7 +2094,7 @@ impl<D: Device> Core<D> {
     pub fn check(&self) -> Try<usize> {
         let mut seen = Vec::new();
         let mut last: Option<Vec<u8>> = None;
-        let keys = self.check_page(self.root, self.height - 1, None, &mut last, &mut seen)?;
+        let keys = self.check_page(self.root, self.height - 1, None, None, &mut last, &mut seen)?;
         if seen.len() != self.map.len() {
             let bad = format!("{} pages in memory, {} reached", self.map.len(), seen.len());
             return Err(Error::Corrupt(bad).into());
@@ -2148,6 +2157,7 @@ impl<D: Device> Core<D> {
         child: ChildRef,
         level: u8,
         low: Option<&[u8]>,
+        high: Option<&[u8]>,
         last: &mut Option<Vec<u8>>,
         seen: &mut Vec<u64>,
     ) -> Try<usize> {
@@ -2166,6 +2176,9 @@ impl<D: Device> Core<D> {
             return Err(bad("clean, but not the version its parent names"));
         }
         if level > 0 {
+            if (1..n).any(|i| page::suffix(p, i - 1) >= page::suffix(p, i)) {
+                return Err(bad("separators out of order"));
+            }
             let mut keys = 0;
             for i in 0..n {
                 // entry 0 also takes the keys below its own key, so its range starts where the parent's does
@@ -2173,7 +2186,12 @@ impl<D: Device> Core<D> {
                 if i > 0 && low.is_some_and(|low| page::suffix(p, i) <= low) {
                     return Err(bad("separator below its range"));
                 }
-                keys += self.check_page(page::child(p, i), level - 1, from, last, seen)?;
+                // the range of a child ends where the next one starts, or where the range of this page ends
+                let to = if i + 1 < n { Some(page::suffix(p, i + 1)) } else { high };
+                if i > 0 && high.is_some_and(|high| page::suffix(p, i) >= high) {
+                    return Err(bad("separator above its range"));
+                }
+                keys += self.check_page(page::child(p, i), level - 1, from, to, last, seen)?;
             }
             return Ok(keys);
         }
@@ -2182,6 +2200,9 @@ impl<D: Device> Core<D> {
             let k = &*k;
             if low.is_some_and(|low| k < low) {
                 return Err(bad("key below its range"));
+            }
+            if high.is_some_and(|high| k >= high) {
+                return Err(bad("key above its range"));
             }
             if last.as_deref().is_some_and(|last| last >= k) {
                 return Err(bad("keys out of order"));

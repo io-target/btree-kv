@@ -971,6 +971,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_check_finds_a_child_that_holds_keys_of_the_next_one() {
+        // A lookup of such a key goes to the next child and finds nothing, though the keys of the tree are in order.
+        for (damage, why) in [(1, "key above its range"), (0, "separators out of order")] {
+            let mut t = tree();
+            for n in 0..200 {
+                t.put(&key(n, 8), &[7; 300]).unwrap();
+            }
+            assert_eq!((t.height(), t.check()), (2, Ok(200)));
+            {
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                // the key of entry 2 becomes a key that lies in child 1, or the key of entry 1 again
+                let first: u64 = String::from_utf8_lossy(page::suffix(root, 1)).parse().unwrap();
+                let child = page::child(root, 2);
+                page::remove(root, 2);
+                assert!(page::insert_child(root, 2, &key(first + damage, 8), child));
+            }
+            match t.check() {
+                Err(Error::Corrupt(found)) => assert!(found.ends_with(why), "{found}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn deleting_everything_leaves_one_empty_leaf() {
         let mut t = tree();
         for n in 0..4000 {
