@@ -9,8 +9,8 @@ picture is in [`architecture.md`](architecture.md).
 ## Contents
 
 - [1. The device at a glance](#1-the-device-at-a-glance)
-  - [1.1 All structures](#11-all-structures)
-  - [1.2 The B+ tree at a glance](#12-the-b-tree-at-a-glance)
+  - [1.1 The B+ tree at a glance](#11-the-b-tree-at-a-glance)
+  - [1.2 All structures](#12-all-structures)
 - [2. Rules all formats share](#2-rules-all-formats-share)
   - [2.1 Units of size](#21-units-of-size)
   - [2.2 `ChildRef`: a reference](#22-childref-a-reference)
@@ -77,7 +77,15 @@ a device that starts at block 0 of its own. So every block number inside
 the log, and every page address inside the tree, is **relative to its
 region**.
 
-### 1.1 All structures
+### 1.1 The B+ tree at a glance
+
+What one checkpoint looks like. Everything is reached from the root
+slot. The boxes are rows of the table in 1.2. The log ring holds the
+log units and lies outside the tree area.
+
+![The root slot names the interior root page, whose entries name the leaf pages; it also names three chains of pages: the whole bitmap, the change lists and the delta directory. The directory names delta pages, and a delta entry applies to one leaf. The root slot also holds the position in the log ring where replay starts](diagrams/btree-glance.png)
+
+### 1.2 All structures
 
 | # | Structure | What it is | Region | Size | Magic | Code | Written |
 |---|---|---|---|---|---|---|---|
@@ -98,14 +106,6 @@ region**.
 The first column is the section of this file. A **chain page** names
 the next page of its chain: it holds what does not fit in one page
 (section 2.3).
-
-### 1.2 The B+ tree at a glance
-
-What one checkpoint looks like. Everything is reached from the root
-slot. The boxes are rows of the table in 1.1. The log ring holds the
-log units and lies outside the tree area.
-
-![The root slot names the interior root page, whose entries name the leaf pages; it also names three chains of pages: the whole bitmap, the change lists and the delta directory. The directory names delta pages, and a delta entry applies to one leaf. The root slot also holds the position in the log ring where replay starts](diagrams/btree-glance.png)
 
 ## 2. Rules all formats share
 
