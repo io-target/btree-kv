@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 1000 548" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="btree-glance-title btree-glance-desc" id="btree-glance-root">
       <title id="btree-glance-title">The B+ tree at a glance</title>
-      <desc id="btree-glance-desc">The root slot names the root of the tree, an interior page whose entries name leaf pages, and three chains of pages: the whole bitmap, the change lists and the delta directory; the directory names delta pages, and a delta entry applies to one leaf.</desc>
+      <desc id="btree-glance-desc">The root slot names the root of the tree, an interior page whose entries name leaf pages, and three chains of pages: the whole bitmap, the change lists and the delta directory; the directory names delta pages, and a delta entry applies to one leaf. The meta of the root slot holds the position in the log ring where replay starts.</desc>
       <defs>
       <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
       #btree-glance-root { --color-paper:#f5f5f5; --color-ink:#2d3142; --color-muted:#4f5d75; --color-accent:#bf4520;
@@ -15,6 +15,7 @@
       <rect width="100%" height="100%" fill="url(#btree-glance-dots)" opacity="0.55"/>
 
       <!-- connectors, behind the nodes -->
+      <line x1="280" y1="68" x2="225" y2="68" stroke="#4f5d75" stroke-width="1" marker-end="url(#btree-glance-arrow)"/>
       <line x1="364" y1="96" x2="364" y2="151" stroke="#4f5d75" stroke-width="1" marker-end="url(#btree-glance-arrow)"/>
       <path d="M322,208 V236 Q322,244 314,244 H164 Q156,244 156,252 V279" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#btree-glance-arrow)"/>
       <line x1="364" y1="208" x2="364" y2="279" stroke="#4f5d75" stroke-width="1" marker-end="url(#btree-glance-arrow)"/>
@@ -34,6 +35,14 @@
       <text x="872" y="350" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em" text-anchor="middle">ADDR + CRC</text>
       <rect x="640" y="400" width="36" height="14" fill="#f5f5f5"/>
       <text x="658" y="410" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em" text-anchor="middle">BASE</text>
+
+      <rect x="228" y="46" width="48" height="14" fill="#f5f5f5"/>
+      <text x="252" y="56" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em" text-anchor="middle">POSITION</text>
+
+      <!-- the log -->
+      <rect x="72" y="40" width="152" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="88" y="64" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Log ring</text>
+      <text x="88" y="80" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">replay starts here</text>
 
       <!-- the tree -->
       <rect x="280" y="40" width="168" height="56" rx="6" fill="#f5f5f5"/>

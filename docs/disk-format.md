@@ -98,7 +98,7 @@ The first column is the section of this file.
 What one checkpoint looks like inside the tree area. Everything is
 reached from the root slot.
 
-![The root slot names the interior root page, whose entries name the leaf pages; it also names three chains of pages: the whole bitmap, the change lists and the delta directory. The directory names delta pages, and a delta entry applies to one leaf](diagrams/btree-glance.png)
+![The root slot names the interior root page, whose entries name the leaf pages; it also names three chains of pages: the whole bitmap, the change lists and the delta directory. The directory names delta pages, and a delta entry applies to one leaf. The root slot also holds the position in the log ring where replay starts](diagrams/btree-glance.png)
 
 | Part | In one line | Section |
 |---|---|---|
@@ -113,9 +113,8 @@ reached from the root slot.
 | Directory entry | Names one delta page: the checkpoint that wrote it, its address, its checksum | 9.4 |
 | Delta page | Small changes of many leaves, packed into one page in place of writing each leaf | 9 |
 | Delta entry | The changes of one leaf. It names the leaf version it applies to: its base | 9.2 |
-
-The log is not in this picture. The root slot's meta says where its
-replay starts (section 6.2).
+| Log ring | The batches committed since this checkpoint. It lies outside the tree area | 4 |
+| Position | Where replay starts in the log. The store keeps it in the meta of the root slot | 4.2, 6.2 |
 
 ## 2. Rules all formats share
 
