@@ -351,7 +351,8 @@ enum Op {
 }
 
 impl UringDevice {
-    /// Create the file, `blocks` blocks long and reading as zeroes. It must not exist yet.
+    /// Create the file, `blocks` blocks long and reading as zeroes, with all its blocks on the drive. It must not
+    /// exist yet.
     pub fn create(path: &Path, block_size: u32, blocks: u64) -> Result<UringDevice> {
         UringDevice::create_with(path, block_size, blocks, Options::default())
     }
@@ -367,7 +368,12 @@ impl UringDevice {
             .create_new(true)
             .open(path)
             .map_err(io)?;
-        file.set_len(u64::from(block_size) * blocks).map_err(io)?;
+        // Every block is written once: see `bt_io::file::fill`. Through a second handle, since a handle for direct
+        // I/O takes only aligned buffers; what that leaves in the page cache is dropped again.
+        let plain = OpenOptions::new().write(true).open(path).map_err(io)?;
+        bt_io::file::fill(&plain, u64::from(block_size) * blocks).map_err(io)?;
+        // SAFETY: a call on a file descriptor that is open; it gives advice and touches no memory of this process.
+        unsafe { libc::posix_fadvise(plain.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         UringDevice::with(file, block_size, blocks, opts)
     }
 
@@ -938,6 +944,21 @@ mod tests {
             }
             ex.run();
         }
+    }
+
+    #[test]
+    fn a_new_file_has_all_its_blocks_on_the_drive() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = Temp::new("fill");
+        drop(UringDevice::create(&tmp.0, 4096, 256).unwrap());
+        let meta = std::fs::metadata(&tmp.0).unwrap();
+        // a file with a length and no blocks would say 0 here
+        assert_eq!(meta.len(), 256 * 4096);
+        assert!(
+            meta.blocks() * 512 >= meta.len(),
+            "{} blocks of 512 bytes",
+            meta.blocks()
+        );
     }
 
     #[test]

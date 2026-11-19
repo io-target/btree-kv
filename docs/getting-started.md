@@ -218,7 +218,12 @@ let store = Store::open(dev.clone(), cfg, |_, _| {}).await?;
 |---|---|---|
 | `Sync` (default) | Any file, any drive | `fdatasync` |
 | `WriteThrough` | A drive with power-loss protection, direct I/O only | Nothing |
-| `Fua` | A drive with a volatile write cache, direct I/O only | Nothing; each write carries FUA |
+| `Fua` | A drive with a volatile write cache, or a file; direct I/O only | Nothing; each write carries FUA |
+
+For a store in a file, make the file with `UringDevice::create` and take
+`Fua`. `create` writes the whole file once, which a file system needs
+before it is fast (about a second for each gigabyte). A file you made
+yourself must be written once too; `fallocate` is not enough.
 
 You bring the executor. One that sleeps calls `UringDevice::wait` when it
 has nothing to run; one that never sleeps calls `UringDevice::poll`.

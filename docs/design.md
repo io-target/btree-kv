@@ -442,6 +442,40 @@ reads and writes. Its `sync` is `fdatasync`, which is where a write that
 sits in the page cache reaches the media. Its calls block, so it is for
 tests, tools and small stores.
 
+**A new file is written once, all of it.** `FileDevice::create` and
+`UringDevice::create` give the file its length and then write zeroes to
+every block (`bt_io::file::fill`). A file that only has a length has no
+blocks on the drive. The file system then gives it blocks at the first
+write to each part, and a sync after such a write waits for the journal
+of the file system. The store pays that at every commit, until each part
+of the file has been written once.
+
+`bench_uring` on a file on XFS (the drive of section 31 set to
+write-through, `sync` mode, 64 tasks, arena), transactions a second:
+
+| Run | Cache | Only a length | `fallocate` | Written once |
+|---|---|---|---|---|
+| Create | larger than the tree | 123 K | 182 K | 435 K |
+| Overwrite, uniform | larger than the tree | 27 K | 39 K | 79 K |
+| Overwrite, skewed | larger than the tree | 109 K | 106 K | 197 K |
+| Overwrite, uniform | a quarter of the tree | 24 K | 27 K | 32 K |
+| Overwrite, skewed | a quarter of the tree | 54 K | 61 K | 72 K |
+
+| Point | Detail |
+|---|---|
+| `fallocate` is not enough | It reserves the blocks but marks them as not written. The first write to each still changes the file system's own records |
+| The cost | About a second for each gigabyte on a fast drive, once, at create |
+| A file made elsewhere | `open` takes it as it is. Write it once first |
+| A block device | Not touched: `create` is for files |
+| Not a method of `Device` | It is a step of making a file, done once before there is a device. A drive, SPDK or the simulator has nothing to do for it |
+
+On such a file the three modes of `bt-uring` (section 25) give, two runs
+each: create 435 K with `sync`, 488 K with `fua`, 477 K with
+`write-through`; uniform overwrites 80 K, 93 K and 93 K. So for a file,
+`Fua` is the mode to take: it is correct on any drive, since each write
+is durable with what the file system needs to find it again, and it
+saves the `fdatasync`.
+
 ## 7. Many calls in flight
 
 Every call of `Tree` takes `&self`. While one call waits for the device,
@@ -1547,7 +1581,8 @@ caller says which drive it has:
 | Rule | Why |
 |---|---|
 | `WriteThrough` and `Fua` are refused without direct I/O | Through the page cache a completed write is only in memory |
-| They are meant for a block device, or a file whose blocks are all allocated | A file system may hold back its own metadata for a file that grows |
+| `WriteThrough` is meant for a block device, or a file whose blocks were all written once | A file system may hold back its own records for a file that grows. `create` writes a new file once (6.4) |
+| For a file, take `Fua` | Correct on any drive, and faster than `Sync`: 488 K against 435 K transactions a second at create (6.4) |
 | The engine still calls `sync` at every durability point | The mode is the device's business. The engine's order of writes is the same on every drive |
 
 The first version of the engine aims at write-through drives. `Fua` is
