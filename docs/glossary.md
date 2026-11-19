@@ -3,6 +3,16 @@
 The words of the code and the docs, in one place. "Design" points to a
 section of [`design.md`](design.md).
 
+## Contents
+
+- [Storage and I/O](#storage-and-io)
+- [The tree](#the-tree)
+- [Changes](#changes)
+- [Log](#log)
+- [Checkpoints](#checkpoints)
+- [Leaf deltas](#leaf-deltas)
+- [Guarantees](#guarantees)
+
 ## Storage and I/O
 
 | Term | Meaning | Design |

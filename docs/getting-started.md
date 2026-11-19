@@ -3,6 +3,21 @@
 How to build the workspace, run a first program, and use the API.
 For the big picture see [`architecture.md`](architecture.md).
 
+## Contents
+
+- [1. Build and test](#1-build-and-test)
+- [2. Add it to your project](#2-add-it-to-your-project)
+- [3. A first program](#3-a-first-program)
+- [4. The API in one table](#4-the-api-in-one-table)
+- [5. Three things to know before you rely on it](#5-three-things-to-know-before-you-rely-on-it)
+  - [5.1 Visible before durable](#51-visible-before-durable)
+  - [5.2 Limits](#52-limits)
+  - [5.3 Errors](#53-errors)
+- [6. Configuration](#6-configuration)
+- [7. A real drive: `bt-uring`](#7-a-real-drive-bt-uring)
+- [8. Your own device](#8-your-own-device)
+- [9. Benchmark knobs](#9-benchmark-knobs)
+
 ## 1. Build and test
 
 You need current stable Rust (2024 edition). `bt-uring` needs Linux.

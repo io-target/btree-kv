@@ -17,6 +17,16 @@ let lsn = store.commit(b).await?;                 // returns when durable
 store.get_with(b"fruit/apple", |v| v.len()).await?;   // zero copy
 ```
 
+## Contents
+
+- [Why it may fit you](#why-it-may-fit-you)
+- [Features](#features)
+- [Architecture at a glance](#architecture-at-a-glance)
+- [Status](#status)
+- [Speed](#speed)
+- [Documentation map](#documentation-map)
+- [License](#license)
+
 ## Why it may fit you
 
 | You want | What the engine does |

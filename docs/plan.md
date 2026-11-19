@@ -9,6 +9,29 @@ is three notes on the B+tree of croit's Rust Ceph OSD:
 - [The B+tree of ceph-rust explained](https://ming1.github.io/storage/ceph-rust-btree-explained): how the reference tree is used and built.
 - [ceph-rust FlashStore OSD design](https://ming1.github.io/storage/ceph-rust-flashstore-osd-design), sections 8 and 9: the tree, its review and the on-disk layout.
 
+## Contents
+
+- [1. Goal](#1-goal)
+- [2. The layers](#2-the-layers)
+- [3. The API a caller sees](#3-the-api-a-caller-sees)
+- [4. Guarantees a user must know](#4-guarantees-a-user-must-know)
+  - [4.1 Visible before durable](#41-visible-before-durable)
+  - [4.2 Crash safety](#42-crash-safety)
+  - [4.3 Errors](#43-errors)
+- [5. Core design](#5-core-design)
+  - [5.1 Async, and the one rule that keeps it correct](#51-async-and-the-one-rule-that-keeps-it-correct)
+  - [5.2 Checkpoint beside the transactions](#52-checkpoint-beside-the-transactions)
+  - [5.3 The device trait](#53-the-device-trait)
+  - [5.4 Zero copy](#54-zero-copy)
+  - [5.5 Hooks for the caller](#55-hooks-for-the-caller)
+  - [5.6 Ready for more than one thread later](#56-ready-for-more-than-one-thread-later)
+- [6. Tests](#6-tests)
+- [7. Commit order](#7-commit-order)
+- [7a. Status](#7a-status)
+- [8. Conventions](#8-conventions)
+- [9. Not in this plan](#9-not-in-this-plan)
+- [10. Diagram sources](#10-diagram-sources)
+
 ## 1. Goal
 
 A small, embedded key-value engine built on a B+tree and a write-ahead

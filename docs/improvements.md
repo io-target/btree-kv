@@ -11,6 +11,20 @@ implementation, with measurements on a real NVMe drive.
 | A more generic on-disk format | **Built** as format 2: section 4 here, [`design.md`](design.md) section 36. Two parts of the proposal were left out, with the reason |
 | More candidates for the implementation | Ranked: section 5 here |
 
+## Contents
+
+- [1. How the work was done](#1-how-the-work-was-done)
+- [2. What changed in the code, and what it gave](#2-what-changed-in-the-code-and-what-it-gave)
+- [3. Settings: what they buy](#3-settings-what-they-buy)
+  - [3.1 Settings that exist](#31-settings-that-exist)
+  - [3.2 Policy that is fixed in the code today](#32-policy-that-is-fixed-in-the-code-today)
+- [4. A more generic on-disk format (format 2)](#4-a-more-generic-on-disk-format-format-2)
+  - [4.1 Where it stood before format 2](#41-where-it-stood-before-format-2)
+  - [4.2 What was built: one break, then flags](#42-what-was-built-one-break-then-flags)
+  - [4.3 What it gave](#43-what-it-gave)
+- [5. Candidates for the implementation](#5-candidates-for-the-implementation)
+- [6. Running the benchmark again](#6-running-the-benchmark-again)
+
 ## 1. How the work was done
 
 ```

@@ -2,6 +2,30 @@
 
 The engine's weakest point is not speed but a format that cannot change: a 40-byte single-copy superblock with one version field and no reserved bytes has no equivalent among the production engines surveyed, and almost every worthwhile improvement below needs one new field somewhere. So the first change is a one-time format break that adds feature-flag sets, reserved space, a second superblock copy, a size field in the root slot and a spare byte in page headers and references; after that, later changes become flags instead of breaks. The second change is the best-measured performance technique in the literature for keys with long shared prefixes: shortest-separator selection at leaf splits plus a page prefix on interior pages, which the sources measure at **+25% to +120% lookup throughput** and which, by arithmetic on this engine's format, roughly **triples interior fan-out**. Third, the free-space bitmap must stop being rewritten whole: at 8 KiB pages it costs **16 MiB (2048 pages) per TiB at every checkpoint**, and no surveyed engine except bbolt pays a cost proportional to device size per commit. On the CPU and I/O side the evidence points at three cheap, format-neutral steps: keep interior pages pinned and reach them without the hash map, put more reads in flight per `io_uring_enter` when the cache is smaller than the tree, and add a commit-wait knob so more commits share one 4 KiB log block. Techniques that look attractive but that the evidence argues against for this engine are block compression, per-key delta encoding, fingerprint leaves, Bε-tree buffering, mmap-style buffer managers and value logs. Every "expected benefit" for this engine in this report is an inference; the sources measured other engines, mostly at 4 KiB pages, in memory, and often with many threads.
 
+## Contents
+
+- [The 40-byte superblock is the only structure with no way to evolve](#the-40-byte-superblock-is-the-only-structure-with-no-way-to-evolve)
+  - [Feature flags and reserved bytes are universal; a lone version byte is not](#feature-flags-and-reserved-bytes-are-universal-a-lone-version-byte-is-not)
+  - [A second copy costs one block and removes the one unrecoverable failure](#a-second-copy-costs-one-block-and-removes-the-one-unrecoverable-failure)
+  - [References and page headers need one spare field each](#references-and-page-headers-need-one-spare-field-each)
+  - [The bitmap rewrite is the one cost that grows with the device](#the-bitmap-rewrite-is-the-one-cost-that-grows-with-the-device)
+  - [Growth needs the size in the root slot and a segmented allocator](#growth-needs-the-size-in-the-root-slot-and-a-segmented-allocator)
+- [Most space-for-speed knobs need no format change at all](#most-space-for-speed-knobs-need-no-format-change-at-all)
+- [Shorter separators are the best-measured gain for long-prefix keys](#shorter-separators-are-the-best-measured-gain-for-long-prefix-keys)
+  - [Prefix on interior pages plus shortest separators: the 1977 pair still wins](#prefix-on-interior-pages-plus-shortest-separators-the-1977-pair-still-wins)
+  - [Heads in the slot pay only after the prefix is right](#heads-in-the-slot-pay-only-after-the-prefix-is-right)
+  - [What the evidence says to leave out](#what-the-evidence-says-to-leave-out)
+- [Write cost now sits in parents, padding and pacing, not in leaf payload](#write-cost-now-sits-in-parents-padding-and-pacing-not-in-leaf-payload)
+  - [The shared delta page is the hard variant; a byte budget is the right cap](#the-shared-delta-page-is-the-hard-variant-a-byte-budget-is-the-right-cap)
+  - [Parents roughly double the bytes of every leaf that moves](#parents-roughly-double-the-bytes-of-every-leaf-that-moves)
+  - [One 4 KiB block per commit is the floor; only batching lowers it](#one-4-kib-block-per-commit-is-the-floor-only-batching-lowers-it)
+  - [Checkpoint work should follow log bytes, and freed pages should be discarded](#checkpoint-work-should-follow-log-bytes-and-freed-pages-should-be-discarded)
+- [Fewer serial cache misses, and more reads in flight](#fewer-serial-cache-misses-and-more-reads-in-flight)
+  - [Pin interior pages and reach them without the map](#pin-interior-pages-and-reach-them-without-the-map)
+  - [With a small cache, in-flight depth sets throughput](#with-a-small-cache-in-flight-depth-sets-throughput)
+- [The candidates, ranked](#the-candidates-ranked)
+- [Conclusion](#conclusion)
+
 ## The 40-byte superblock is the only structure with no way to evolve
 
 ### Feature flags and reserved bytes are universal; a lone version byte is not

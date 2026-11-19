@@ -4,6 +4,16 @@ How work is done here, and the rules a change must keep. New to the
 code? Read [`architecture.md`](architecture.md) and
 [`code-map.md`](code-map.md) first.
 
+## Contents
+
+- [1. Before you send a change](#1-before-you-send-a-change)
+- [2. How a change is shaped](#2-how-a-change-is-shaped)
+- [3. The rules of the code](#3-the-rules-of-the-code)
+  - [A common mistake](#a-common-mistake)
+- [4. Tests](#4-tests)
+- [5. Writing docs](#5-writing-docs)
+- [6. Good first steps](#6-good-first-steps)
+
 ## 1. Before you send a change
 
 All of these must pass. CI runs them too.

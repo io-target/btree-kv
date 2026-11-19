@@ -4,6 +4,20 @@ Which file does what, and an order to read them in. Made from a
 knowledge graph of the code base (378 nodes, 895 edges) and checked
 against the source.
 
+## Contents
+
+- [1. The tree of files](#1-the-tree-of-files)
+- [2. Layers](#2-layers)
+- [3. File by file](#3-file-by-file)
+  - [3.1 `bt-io`](#31-bt-io)
+  - [3.2 `bt-tree`](#32-bt-tree)
+  - [3.3 `bt-wal`](#33-bt-wal)
+  - [3.4 `bt-kv`](#34-bt-kv)
+  - [3.5 Outside the split](#35-outside-the-split)
+- [4. A reading tour](#4-a-reading-tour)
+- [5. Where do I look for ...?](#5-where-do-i-look-for-)
+- [6. The knowledge graph](#6-the-knowledge-graph)
+
 ## 1. The tree of files
 
 ```

@@ -4,6 +4,19 @@ The shape of the engine on one page. Each part links to the section of
 [`design.md`](design.md) that has the details, and [`plan.md`](plan.md)
 says why each decision was made.
 
+## Contents
+
+- [1. The crates](#1-the-crates)
+- [2. On the device](#2-on-the-device)
+- [3. The one rule: no change spans an `.await`](#3-the-one-rule-no-change-spans-an-await)
+- [4. The write path: a commit](#4-the-write-path-a-commit)
+- [5. The checkpoint](#5-the-checkpoint)
+- [6. Recovery](#6-recovery)
+- [7. The read path](#7-the-read-path)
+- [8. Memory](#8-memory)
+- [9. Failure model](#9-failure-model)
+- [10. Rules that hold in every commit](#10-rules-that-hold-in-every-commit)
+
 ## 1. The crates
 
 ```mermaid

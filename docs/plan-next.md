@@ -26,6 +26,24 @@ spans an `.await`.
 
 ---
 
+## Contents
+
+- [17. Leaf deltas](#17-leaf-deltas)
+  - [17.1 The problem](#171-the-problem)
+  - [17.2 The idea](#172-the-idea)
+  - [17.3 Design, as in ceph-rust](#173-design-as-in-ceph-rust)
+  - [17.4 How this fits our tree](#174-how-this-fits-our-tree)
+  - [17.5 On the device](#175-on-the-device)
+  - [17.6 The life of a chain](#176-the-life-of-a-chain)
+  - [17.7 Commits](#177-commits)
+  - [17.8 Decisions](#178-decisions)
+- [18. Checkpoint hook](#18-checkpoint-hook)
+- [19. Prefix compression, then compact interior pages](#19-prefix-compression-then-compact-interior-pages)
+- [20. Direct I/O in `bt-uring`](#20-direct-io-in-bt-uring)
+- [21. `bytes` conversions](#21-bytes-conversions)
+- [22. Housekeeping](#22-housekeeping)
+- [Not planned, to stay with ceph-rust](#not-planned-to-stay-with-ceph-rust)
+
 ## 17. Leaf deltas
 
 ### 17.1 The problem
