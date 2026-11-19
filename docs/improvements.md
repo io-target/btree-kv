@@ -126,7 +126,7 @@ XFS, btrfs, bcachefs and ZFS.
 
 The format was changed once, so that later changes are a flag and not a
 break. The fields are in [`disk-format.md`](disk-format.md) sections 3,
-6 and 7; the reasons and the tests in [`design.md`](design.md) section
+5.1 and 6; the reasons and the tests in [`design.md`](design.md) section
 36.
 
 | Proposed | Built? | Note |
