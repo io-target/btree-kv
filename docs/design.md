@@ -242,8 +242,11 @@ the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
 
 **Checks on load.** `page::validate` runs on every page read from a
 device. It checks the checksum, magic, version, own address, that kind
-and level agree, that slots and entries lie inside the page, that keys
-are in strict order, and that an interior page is not empty. After it
+and level agree, that slots and entries lie inside the page, that no two
+entries share a byte, that the heap is exactly its entries and its
+holes, that keys are in strict order, and that an interior page is not
+empty. The two rules about the heap keep the count of free space true:
+an insert trusts it when it moves the entries together. After it
 returns `Ok`, no accessor can panic on that page. A fuzz test damages
 pages at random, fixes the checksum, and reads every page that still
 passes.

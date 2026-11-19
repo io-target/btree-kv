@@ -474,7 +474,7 @@ always fits after one split.
 | Remove | The slot goes. The bytes of the lowest entry go back to the gap: `heap` moves up. The bytes of any other entry stay in the heap as a hole, counted in `holes` |
 | Overwrite one value many times, with other lengths | The entry is the lowest from its second write on, so each write uses the bytes of the one before. One hole is left, and the entries are never moved together |
 | Search in an interior page | The keys are whole, so they often start with the same bytes. The search finds what the second and the last key share, and leaves those bytes out of every compare |
-| Load from the device | `validate`: checksum, magic, version, own address, kind against level, no prefix in an interior or version 1 page, slots and heap not overlapping, `frag` inside the heap, every entry inside the heap, every key within the key limit, keys in strict order, an interior page not empty. Then the checksum must equal the one in the parent's entry, and the level the one the parent expects |
+| Load from the device | `validate`: checksum, magic, version, own address, kind against level, no prefix in an interior or version 1 page, slots and heap not overlapping, every entry inside the heap, no two entries sharing a byte, the heap exactly its entries plus `holes`, every key within the key limit, keys in strict order, an interior page not empty. Then the checksum must equal the one in the parent's entry, and the level the one the parent expects |
 
 ### 5.3 Leaf deltas: delta pages and their directory
 

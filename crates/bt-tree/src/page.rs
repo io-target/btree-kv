@@ -624,21 +624,50 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
     }
     let min = if leaf { 4 } else { 2 + ChildRef::LEN };
     let mut prev: Option<&[u8]> = None;
+    // one bit for each byte of the page: set where an entry lies
+    let mut taken = [0u64; MAX_PAGE / 64];
+    let mut entries = 0;
     for i in 0..n {
         let off = slot(p, i);
         if off < lo || off + min > p.len() {
             return Err("an entry lies outside the heap");
         }
-        if prefix_len(p) + u16_at(p, off) > max_key(p.len()) || off + entry_len(p, off) > p.len() {
+        let len = entry_len(p, off);
+        if prefix_len(p) + u16_at(p, off) > max_key(p.len()) || off + len > p.len() {
             return Err("an entry is too long");
         }
+        if !take(&mut taken, off, off + len) {
+            return Err("two entries share bytes");
+        }
+        entries += len;
         let k = suffix(p, i);
         if prev.is_some_and(|prev| prev >= k) {
             return Err("keys are not in order");
         }
         prev = Some(k);
     }
+    // Free space is counted from this. If it said more than there is, an insert would move the entries together
+    // and then find no room.
+    if entries + holes(p) != p.len() - lo {
+        return Err("the heap is not its entries and its holes");
+    }
     Ok(())
+}
+
+/// Set the bits `from..to`. `false`: one of them was set before, and nothing more is said about `bits`.
+fn take(bits: &mut [u64], from: usize, to: usize) -> bool {
+    let mut at = from;
+    while at < to {
+        let (word, bit) = (at / 64, at % 64);
+        let n = (64 - bit).min(to - at);
+        let mask = (u64::MAX >> (64 - n)) << bit;
+        if bits[word] & mask != 0 {
+            return false;
+        }
+        bits[word] |= mask;
+        at += n;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -699,6 +728,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn validate_refuses_entries_that_share_bytes_and_free_space_that_is_not_there() {
+        let mut p = vec![0u8; 4096];
+        init(&mut p, LEAF, 0);
+        // the value of `a` holds the bytes of an entry: the key `b` with a value of two bytes
+        let inner = [1, 0, 2, 0, b'b', 9, 9];
+        assert!(insert_leaf(&mut p, 0, b"a", &[&inner[..], &[0; 13]].concat()));
+        assert!(insert_leaf(&mut p, 1, b"b", &[9, 9]));
+        seal(&mut p, 3, 1);
+        assert_eq!(validate(&p, 3), Ok(()));
+
+        // The slot of `b` names the bytes inside `a`. Every entry is in the heap, the keys are in order, and the
+        // lengths of the entries still add up to the heap: only the shared bytes tell.
+        let mut shared = p.clone();
+        let inside = slot(&shared, 0) + 4 + 1;
+        let at = slots_at(&shared) + SLOT;
+        put_u16(&mut shared, at, inside);
+        seal(&mut shared, 3, 1);
+        assert_eq!(validate(&shared, 3), Err("two entries share bytes"));
+
+        // more holes than the heap has: an insert would count on room that is not there
+        let mut holes = p.clone();
+        put_u16(&mut holes, field::HOLES, 8);
+        seal(&mut holes, 3, 1);
+        assert_eq!(validate(&holes, 3), Err("the heap is not its entries and its holes"));
+
+        // a hole that is not counted: bytes of the heap that are lost
+        let mut lost = p.clone();
+        let at = slot(&lost, 1) - 8;
+        put_u16(&mut lost, field::HEAP, at);
+        seal(&mut lost, 3, 1);
+        assert_eq!(validate(&lost, 3), Err("the heap is not its entries and its holes"));
     }
 
     #[test]
