@@ -79,42 +79,33 @@ region**.
 
 ### 1.1 All structures
 
-| # | Structure | Region | Size | Magic | Code | Written |
-|---|---|---|---|---|---|---|
-| 3 | Superblock | Blocks 0 and 1 | 128 bytes in 1 block, twice | `BTKV` | `bt-kv/src/lib.rs` | Once, at create |
-| 4 | Log unit | Log ring | 1 to 64 blocks | `BTWU` | `bt-wal/src/lib.rs` | At each commit group |
-| 4.3 | Batch | Inside a log record | Variable | none | `bt-tree/src/batch.rs` | With its unit |
-| 5 | Tree page | Tree area, page 2 and up | 1 page | `0xb7ee` | `bt-tree/src/page.rs` | At a checkpoint |
-| 6 | Root slot | Tree area, page 0 and 1 | 1 page | `BTRS` | `bt-tree/src/meta.rs` | Last write of a checkpoint |
-| 7.1 | Bitmap page | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/meta.rs` | When the change lists are as long as the bitmap |
-| 7.2 | Change list page | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | At a checkpoint |
-| 9 | Delta page | Tree area, page 2 and up | 1 page | `BTDP` | `bt-tree/src/delta.rs` | At a checkpoint |
-| 9.4 | Delta directory page | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | When the set of delta pages changed |
+| # | Structure | What it is | Region | Size | Magic | Code | Written |
+|---|---|---|---|---|---|---|---|
+| 2.2 | `ChildRef` | A reference: the address of a page and the checksum it must have | Inside pages and the root slot | 12 bytes | none | `bt-tree/src/page.rs` | With what holds it |
+| 3 | Superblock | Says that the device is a store, and how it was made | Blocks 0 and 1 | 128 bytes in 1 block, twice | `BTKV` | `bt-kv/src/lib.rs` | Once, at create |
+| 4 | Log unit | One write to the log ring: the batches that were committed together | Log ring | 1 to 64 blocks | `BTWU` | `bt-wal/src/lib.rs` | At each commit group |
+| 4.2 | Position | Where replay starts in the log | In the meta of the root slot | 20 bytes | none | `bt-wal/src/lib.rs` | With the root slot |
+| 4.3 | Batch | The operations of one commit | Inside a log record | Variable | none | `bt-tree/src/batch.rs` | With its unit |
+| 5 | Tree page: interior | Sorted keys, each with a reference to a child page. The root is one, unless the tree is a single leaf | Tree area, page 2 and up | 1 page | `0xb7ee` | `bt-tree/src/page.rs` | At a checkpoint |
+| 5 | Tree page: leaf | The keys and values, sorted, with the shared start of the keys stored once | Tree area, page 2 and up | 1 page | `0xb7ee` | `bt-tree/src/page.rs` | At a checkpoint |
+| 6 | Root slot | The entry point of a checkpoint. Two exist; the valid one with the greater number wins | Tree area, page 0 and 1 | 1 page | `BTRS` | `bt-tree/src/meta.rs` | Last write of a checkpoint |
+| 7.1 | Bitmap page | A chain page. One bit per page of the tree area: in use or free | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/meta.rs` | When the change lists are as long as the bitmap |
+| 7.2 | Change list page | A chain page. The bits that changed in each checkpoint since the whole bitmap was written | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | At a checkpoint |
+| 9 | Delta page | Small changes of many leaves, packed into one page in place of writing each leaf | Tree area, page 2 and up | 1 page | `BTDP` | `bt-tree/src/delta.rs` | At a checkpoint |
+| 9.2 | Delta entry | The changes of one leaf. It names the leaf version it applies to: its base | Inside a delta page | 24 bytes and its changes | none | `bt-tree/src/delta.rs` | With its delta page |
+| 9.4 | Delta directory page | A chain page. Each 20-byte entry names one delta page: the checkpoint that wrote it, its address, its checksum | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | When the set of delta pages changed |
 
-The first column is the section of this file.
+The first column is the section of this file. A **chain page** names
+the next page of its chain: it holds what does not fit in one page
+(section 2.3).
 
 ### 1.2 The B+ tree at a glance
 
-What one checkpoint looks like inside the tree area. Everything is
-reached from the root slot.
+What one checkpoint looks like. Everything is reached from the root
+slot. The boxes are rows of the table in 1.1. The log ring holds the
+log units and lies outside the tree area.
 
 ![The root slot names the interior root page, whose entries name the leaf pages; it also names three chains of pages: the whole bitmap, the change lists and the delta directory. The directory names delta pages, and a delta entry applies to one leaf. The root slot also holds the position in the log ring where replay starts](diagrams/btree-glance.png)
-
-| Part | In one line | Section |
-|---|---|---|
-| Root slot | The entry point of a checkpoint. Two exist; the valid one with the greater number wins | 6 |
-| Interior page | Sorted keys, each with a reference to a child page. The root is one, unless the tree is a single leaf | 5 |
-| Leaf page | The keys and values, sorted, with the shared start of the keys stored once | 5 |
-| `ChildRef` | A reference: the address of a page and the checksum it must have | 2.2 |
-| Chain page | A page that names the next one. It holds what does not fit in one page | 2.3 |
-| Whole bitmap | A chain. One bit per page of the tree area: in use or free | 7.1 |
-| Change lists | A chain. The bits that changed in each checkpoint since the whole bitmap was written | 7.2 |
-| Delta directory | A chain. Its entries list the delta pages | 9.4 |
-| Directory entry | Names one delta page: the checkpoint that wrote it, its address, its checksum | 9.4 |
-| Delta page | Small changes of many leaves, packed into one page in place of writing each leaf | 9 |
-| Delta entry | The changes of one leaf. It names the leaf version it applies to: its base | 9.2 |
-| Log ring | The batches committed since this checkpoint. It lies outside the tree area | 4 |
-| Position | Where replay starts in the log. The store keeps it in the meta of the root slot | 4.2, 6.2 |
 
 ## 2. Rules all formats share
 
