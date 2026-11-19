@@ -506,10 +506,10 @@ All change lists together are one chain (section 2.3). Its payload is a list of 
 ## 8. Running out of pages
 
 There is no pool of "leaf pages". Every page of the tree area has the
-same size, and leaves, interior pages, delta pages and directory pages (section 9),
-bitmap pages and change list pages all take their addresses from the one
-bitmap of section 7.
-A freed leaf's address may become a delta page, and the other way round.
+same size, and leaves, interior pages, delta pages and directory pages
+(section 9), bitmap pages and change list pages all take their addresses
+from the one bitmap of section 7. A freed leaf's address may become a
+delta page, and the other way round.
 
 When the free pages do not cover a batch, the batch is refused with
 `NoSpace` **before anything changes**. The store stays whole and works
