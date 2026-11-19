@@ -472,6 +472,7 @@ always fits after one split.
 | Insert | The entry goes to the heap, its slot is put in order. If the gap is too small but gap and `holes` together are not, the entries are moved together first |
 | Split | The upper half moves to a new page. Each half then gets the longest prefix of its own keys |
 | Remove | The slot goes; the entry's bytes stay in the heap as a hole, counted in `holes` |
+| Search in an interior page | The keys are whole, so they often start with the same bytes. The search finds what the second and the last key share, and leaves those bytes out of every compare |
 | Load from the device | `validate`: checksum, magic, version, own address, kind against level, no prefix in an interior or version 1 page, slots and heap not overlapping, `frag` inside the heap, every entry inside the heap, every key within the key limit, keys in strict order, an interior page not empty. Then the checksum must equal the one in the parent's entry, and the level the one the parent expects |
 
 ### 5.3 Leaf deltas: delta pages and their directory

@@ -2617,10 +2617,55 @@ the same. With the tree in the cache nothing changed (103 K and 227 K).
 `page.rs` was the one file whose shape followed the page of ceph-rust
 closely: the layout comment, the names of the header fields, the helper
 that places a slot. It is written again here from the format, and the
-magic of a tree page is now the bytes `BT`.
+magic of a tree page is now the bytes `BT`. One thing changed in
+behaviour on the way (37.1).
 
 | Change | Detail |
 |---|---|
 | Header fields have names | `page::field` holds every offset. No function reads `p[7]` or writes offset 12 by number |
 | Magic | `0x5442`, the bytes `BT`, like the start of every other magic. A page with the old magic is not read (`disk-format.md` 10.1) |
 | An entry is written in one call | `put_parts` writes the lengths, the key and the value or child one after the other |
+| Search of an interior page | Leaves out the bytes its keys share (37.1) |
+
+### 37.1 The search leaves out what the keys of an interior page share
+
+The compare of section 32.9 decides a step by the first eight bytes of
+the two keys. A leaf stores the shared start of its keys once, so those
+eight bytes differ. An interior page stores whole keys: with keys like
+`obj/0000...` the first eight bytes are the same in every entry, and
+each step falls back to a compare of bytes.
+
+```
+ keys of the page:   ""   obj/00000117   obj/00000291   ...   obj/00000964
+                          '--------- share "obj/00000" ---------'
+ search for obj/00000500:   it starts with "obj/00000" too
+                            -> compare from byte 9 on, in the entries 1 to n-1
+```
+
+| Point | Rule |
+|---|---|
+| What is shared | What the second and the last key share. The keys are sorted, so every key between them shares it |
+| The first key | Left out: it is often empty. If the search ends below the second key, one compare with the first key gives the answer |
+| The key does not start with the shared bytes | The search runs as before, over all entries |
+| Fewer than three entries | As before |
+| The format | Not touched |
+
+One search, in a loop over 4096 keys in random order, half of them in
+the page (8 KiB pages, best of 25 rounds):
+
+| Page | Before | After |
+|---|---|---|
+| Interior, 203 keys that share 15 bytes | 64 ns | 52 ns |
+| Interior, 203 keys that share nothing | 41 ns | 42 ns |
+| Leaf, 37 entries with values of 200 bytes | 26 ns | 26 ns |
+| Leaf, 354 entries with values of 8 bytes | 46 ns | 47 ns |
+
+Two other forms were measured and dropped. The binary search of the
+standard library does not stop at a hit and took 38 ns where the loop
+takes 30 ns on the first leaf. A search of the numbers alone, without a
+branch, followed by a compare of bytes, was no faster on leaves and
+slower on interior pages.
+
+Test: the search of interior pages of 1 to 50 entries, with an empty
+first key and with first keys that share some, all or none of the shared
+bytes, equals a search that goes through the keys one by one.

@@ -263,24 +263,49 @@ fn head(k: &[u8]) -> u64 {
     }
 }
 
+/// What the keys of an interior page start with in common, if `k` starts with it too: the index of the first key that
+/// has it, and its length. `(0, 0)`: nothing can be left out of the search.
+///
+/// The keys are sorted, so what the second and the last share, every key between them shares. The first key is not
+/// asked: it is often empty.
+fn shared_start(p: &[u8], k: &[u8]) -> (usize, usize) {
+    let n = nslots(p);
+    if n < 3 {
+        return (0, 0);
+    }
+    let second = suffix(p, 1);
+    let cut = shared(second, suffix(p, n - 1));
+    if cut == 0 || !k.starts_with(&second[..cut]) {
+        return (0, 0);
+    }
+    (1, cut)
+}
+
 /// Where `k` is (`Ok`) or where it would be inserted (`Err`).
 ///
 /// A binary search over the slots. Most steps are decided by one compare of two numbers ([`head`]); only keys that
-/// are the same in their first eight bytes are compared as bytes.
+/// are the same in those eight bytes are compared as bytes.
+///
+/// The numbers decide nothing where the keys start with the same bytes. A leaf stores such bytes once, as its
+/// prefix. An interior page stores whole keys, so what its keys share is found here and left out of every step: see
+/// [`shared_start`].
 pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
     let pre = prefix(p);
     let Some(k) = k.strip_prefix(pre) else {
         // every key starts with the prefix and `k` does not: it is below all of them or above all of them
         return Err(if k < pre { 0 } else { nslots(p) });
     };
-    let key_at = if is_leaf(p) { 4 } else { 2 };
+    let leaf = is_leaf(p);
+    let (first, cut) = if leaf { (0, 0) } else { shared_start(p, k) };
+    let key_at = cut + if leaf { 4 } else { 2 };
+    let (whole, k) = (k, &k[cut..]);
     let want = head(k);
     let slots = slots_at(p);
-    let (mut lo, mut hi) = (0, nslots(p));
+    let (mut lo, mut hi) = (first, nslots(p));
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let off = u16_at(p, slots + SLOT * mid);
-        let (at, len) = (off + key_at, u16_at(p, off));
+        let (at, len) = (off + key_at, u16_at(p, off) - cut);
         // eight bytes from where the key starts, with what lies after a short key set to zero
         let have = match p.get(at..at + 8) {
             Some(word) if len >= 8 => u64::from_be_bytes(bytes(word, 0)),
@@ -292,6 +317,14 @@ pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
         }
+    }
+    if first == 1 && lo == 1 {
+        // below the second key: the first key was left out of the search
+        return match whole.cmp(suffix(p, 0)) {
+            Ordering::Equal => Ok(0),
+            Ordering::Less => Err(0),
+            Ordering::Greater => Err(1),
+        };
     }
     Err(lo)
 }
@@ -604,6 +637,61 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use bt_io::sim::Rng;
+
+    /// `search` by going through the keys one by one.
+    fn search_slowly(p: &[u8], k: &[u8]) -> Result<usize, usize> {
+        for i in 0..nslots(p) {
+            match key(p, i).as_ref().cmp(k) {
+                Ordering::Less => {}
+                Ordering::Equal => return Ok(i),
+                Ordering::Greater => return Err(i),
+            }
+        }
+        Err(nslots(p))
+    }
+
+    #[test]
+    fn a_search_of_an_interior_page_leaves_out_what_its_keys_share() {
+        // the first key empty, as in the leftmost page of a level, or a key like the others
+        for first in [&b""[..], b"obj/0000", b"obj/00000000", b"a"] {
+            for n in [1, 2, 3, 4, 50] {
+                let mut p = vec![0u8; 8192];
+                init(&mut p, INTERIOR, 1);
+                assert!(insert_child(&mut p, 0, first, ChildRef::default()));
+                for i in 1..n {
+                    let k = format!("obj/0000{:04}", 7 * i);
+                    assert!(insert_child(&mut p, i, k.as_bytes(), ChildRef::default()));
+                }
+                seal(&mut p, 5, 1);
+                assert_eq!(validate(&p, 5), Ok(()));
+                let mut probes: Vec<Vec<u8>> = (0..n).map(|i| key(&p, i).into_owned()).collect();
+                probes.extend((0..8 * n).map(|i| format!("obj/0000{i:04}").into_bytes()));
+                for k in [
+                    "",
+                    "a",
+                    "b",
+                    "obj",
+                    "obj/",
+                    "obj/0000",
+                    "obj/00000",
+                    "obj/0000000",
+                    "obj/00009",
+                    "obj/1",
+                    "z",
+                ] {
+                    probes.push(k.as_bytes().to_vec());
+                }
+                for k in &probes {
+                    assert_eq!(
+                        search(&p, k),
+                        search_slowly(&p, k),
+                        "{:?} in a page of {n}",
+                        String::from_utf8_lossy(k)
+                    );
+                }
+            }
+        }
+    }
 
     const PSZ: usize = 4096;
 
