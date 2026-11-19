@@ -85,7 +85,7 @@ the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
 ```
  0        4       6     7      8       10      12       14     16      24          32
  +--------+-------+-----+------+-------+-------+--------+------+-------+-----------+
- | crc    | magic | ver | kind | level | nslots| heap_lo| frag | lsn   | self_addr |
+ | crc    | magic | ver | kind | level | nslots| heap   | holes| lsn   | self_addr |
  +--------+-------+-----+------+-------+-------+--------+------+-------+-----------+
  32
  +---------------------+ ... free gap ... +------------------------------------+
@@ -102,7 +102,7 @@ the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
 | Interior entry `i` | Leads to the child that holds every key from its own key up to the key of entry `i + 1`. Entry 0 also takes every smaller key |
 | Child reference | The child's address and the checksum its image must have |
 | Limits | Key up to 1/8 of a page. Key plus value up to a quarter page minus 32 bytes, so an insert always fits after one split |
-| Free space | A removed entry leaves a hole (`frag`). An insert that needs the hole first moves the entries together |
+| Free space | A removed entry leaves a hole (`holes`). An insert that needs the hole first moves the entries together |
 | Split | The upper half, by bytes, moves to an empty page. Both sides keep at least one entry |
 | Seal | Before a page is written: stamp its address and LSN, then set the checksum over bytes 4 to the end |
 | Prefix | Since page version 2 a leaf stores the first bytes that all its keys share once, between the header and the slots. See section 24 |
@@ -2611,3 +2611,16 @@ each:
 
 The size of the device no longer shows in the rate. Bytes written are
 the same. With the tree in the cache nothing changed (103 K and 227 K).
+
+## 37. The page module, written again
+
+`page.rs` was the one file whose shape followed the page of ceph-rust
+closely: the layout comment, the names of the header fields, the helper
+that places a slot. It is written again here from the format, and the
+magic of a tree page is now the bytes `BT`.
+
+| Change | Detail |
+|---|---|
+| Header fields have names | `page::field` holds every offset. No function reads `p[7]` or writes offset 12 by number |
+| Magic | `0x5442`, the bytes `BT`, like the start of every other magic. A page with the old magic is not read (`disk-format.md` 10.1) |
+| An entry is written in one call | `put_parts` writes the lengths, the key and the value or child one after the other |

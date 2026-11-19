@@ -96,8 +96,8 @@ log units and lies outside the tree area.
 | 4.2 | Position | Where replay starts in the log | In the meta of the root slot | 20 bytes | none | `bt-wal/src/lib.rs` | With the root slot |
 | 4.3 | Batch | The operations of one commit | Inside a log record | Variable | none | `bt-tree/src/batch.rs` | With its unit |
 | 5.1 | Root slot | The entry point of a checkpoint. Two exist; the valid one with the greater number wins | Tree area, page 0 and 1 | 1 page | `BTRS` | `bt-tree/src/meta.rs` | Last write of a checkpoint |
-| 5.2 | Tree page: interior | Sorted keys, each with a reference to a child page. The root is one, unless the tree is a single leaf | Tree area, page 2 and up | 1 page | `0xb7ee` | `bt-tree/src/page.rs` | At a checkpoint |
-| 5.2 | Tree page: leaf | The keys and values, sorted, with the shared start of the keys stored once | Tree area, page 2 and up | 1 page | `0xb7ee` | `bt-tree/src/page.rs` | At a checkpoint |
+| 5.2 | Tree page: interior | Sorted keys, each with a reference to a child page. The root is one, unless the tree is a single leaf | Tree area, page 2 and up | 1 page | `0x5442`, the bytes `BT` | `bt-tree/src/page.rs` | At a checkpoint |
+| 5.2 | Tree page: leaf | The keys and values, sorted, with the shared start of the keys stored once | Tree area, page 2 and up | 1 page | `0x5442`, the bytes `BT` | `bt-tree/src/page.rs` | At a checkpoint |
 | 5.3 | Delta page | Small changes of many leaves, packed into one page in place of writing each leaf | Tree area, page 2 and up | 1 page | `BTDP` | `bt-tree/src/delta.rs` | At a checkpoint |
 | 5.3.2 | Delta entry | The changes of one leaf. It names the leaf version it applies to: its base | Inside a delta page | 24 bytes and its changes | none | `bt-tree/src/delta.rs` | With its delta page |
 | 5.3.4 | Delta directory page | A chain page. Each 20-byte entry names one delta page: the checkpoint that wrote it, its address, its checksum | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | When the set of delta pages changed |
@@ -408,12 +408,12 @@ in memory are the bytes on the device, so a page is read and written
 with no encoding step.
 
 ```
- 0                                32          32+plen
+ 0                                32          32+prefix_len
  +--------------------------------+-----------+----------------+ ... gap ... +------------------+
  | header                         | prefix    | slots, u16 each|             | heap of entries   |
  +--------------------------------+-----------+----------------+             +------------------+
                                                sorted by key ->               <- grows down from the page end
-                                                                              ^ heap_lo
+                                                                              ^ heap
 ```
 
 #### 5.2.1 Header (32 bytes)
@@ -421,14 +421,14 @@ with no encoding step.
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0 | 4 | `crc` | CRC-32C of bytes 4 to the end of the page |
-| 4 | 2 | `magic` | `0xb7ee` |
+| 4 | 2 | `magic` | `0x5442`, the bytes `BT` |
 | 6 | 1 | `version` | 2. Version 1 is the same page without a prefix |
 | 7 | 1 | `kind` | 1 leaf, 2 interior |
 | 8 | 1 | `level` | 0 for a leaf; an interior page is one above its children |
-| 9 | 1 | `plen` | Length of the prefix, 0 to 255. Always 0 in an interior page |
+| 9 | 1 | `prefix_len` | Length of the prefix, 0 to 255. Always 0 in an interior page |
 | 10 | 2 | `nslots` | Number of entries |
-| 12 | 2 | `heap_lo` | Offset of the lowest entry byte. The gap ends here |
-| 14 | 2 | `frag` | Bytes of holes inside the heap, left by removed entries |
+| 12 | 2 | `heap` | Where the heap starts: the offset of the lowest entry. The gap ends here |
+| 14 | 2 | `holes` | Bytes of the heap that no entry uses, left by removed entries |
 | 16 | 8 | `lsn` | The number of the checkpoint that wrote this page |
 | 24 | 8 | `self_addr` | The address this page was written to |
 
@@ -443,7 +443,7 @@ the write.
 
 | Part | Layout | Meaning |
 |---|---|---|
-| Prefix | `plen` bytes | The first bytes that **all** keys of this leaf share, stored once |
+| Prefix | `prefix_len` bytes | The first bytes that **all** keys of this leaf share, stored once |
 | Slot `i` | `u16` | Offset of entry `i`. Slots are in key order: a search is a binary search over them |
 | Leaf entry | `klen u16` · `vlen u16` · key suffix · value | The key is prefix + suffix |
 | Interior entry | `klen u16` · key · `child addr u64` · `child crc u32` | A whole key, and a `ChildRef` |
@@ -469,9 +469,9 @@ always fits after one split.
 |---|---|
 | `get("obj/00007")` in a leaf with prefix `obj/000` | Strip the prefix, binary search for `07`, hand out the value in place |
 | A key that does not start with the prefix | It is below all keys or above all keys of the leaf; one compare says which |
-| Insert | The entry goes to the heap, its slot is put in order. If the gap is too small but `frag` is not, the entries are moved together first |
+| Insert | The entry goes to the heap, its slot is put in order. If the gap is too small but gap and `holes` together are not, the entries are moved together first |
 | Split | The upper half moves to a new page. Each half then gets the longest prefix of its own keys |
-| Remove | The slot goes; the entry's bytes stay in the heap as a hole, counted in `frag` |
+| Remove | The slot goes; the entry's bytes stay in the heap as a hole, counted in `holes` |
 | Load from the device | `validate`: checksum, magic, version, own address, kind against level, no prefix in an interior or version 1 page, slots and heap not overlapping, `frag` inside the heap, every entry inside the heap, every key within the key limit, keys in strict order, an interior page not empty. Then the checksum must equal the one in the parent's entry, and the level the one the parent expects |
 
 ### 5.3 Leaf deltas: delta pages and their directory
@@ -786,7 +786,7 @@ A is lost. Nothing of the current checkpoint names them.
 | 2 | `obj/00078` | page 7 |
 | ... | | |
 
-**A leaf**, page 4: `kind` 1, `level` 0, `plen` 7, prefix `obj/000`,
+**A leaf**, page 4: `kind` 1, `level` 0, `prefix_len` 7, prefix `obj/000`,
 `nslots` 39, `lsn` 3. Its first entry: `klen` 2, `vlen` 200, suffix
 `00`. Seven bytes of each key are stored once for 39 keys.
 
@@ -920,6 +920,10 @@ of a wrong read:
 | Something only `bt-kv` knows: the layout of the device, the log | A feature word of the superblock |
 | Something of the tree: pages, references, chains | `incompat` of the root slot |
 | A longer superblock | `header_len`; the checksum covers that length |
+
+The magic of a tree page was `0xb7ee` in the first stores of format 2.
+It is `BT` now, like the start of every other magic. Those first stores
+are not read: a tree page with the old magic is `Corrupt`.
 
 A new store id at every format keeps a log of an earlier store on the
 same device from being replayed.
