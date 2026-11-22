@@ -56,6 +56,8 @@ fn store(keys: u64) -> Store<Rc<SimDevice>> {
         log_blocks: 4096,
         id: 1,
         checkpoint_interval: Duration::from_secs(5),
+        checkpoint_log_percent: Config::LOG_SHARE,
+        checkpoint_dirty_percent: Config::DIRTY_SHARE,
     };
     let s = block_on(Store::create(Rc::new(SimDevice::new(4096, 1 << 15, 0)), cfg)).unwrap();
     for n in 0..keys {

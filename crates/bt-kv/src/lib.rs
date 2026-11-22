@@ -101,12 +101,34 @@ pub struct Config {
     pub id: u64,
     /// [`Store::run`] makes a checkpoint when this much time passed since the last one and something changed.
     pub checkpoint_interval: Duration,
+    /// [`Store::run`] makes a checkpoint when this share of the log ring is in use, in percent: 1 to 100. A greater
+    /// share lets more changes of one page go into one checkpoint; recovery then replays more. [`Config::LOG_SHARE`]
+    /// is the usual value.
+    pub checkpoint_log_percent: u8,
+    /// ... or when this share of the cache is dirty pages, in percent: 1 to 50. At half, a commit waits for a
+    /// checkpoint in any case. A greater share lets more changes go into one checkpoint; more memory is then held by
+    /// pages that cannot leave the cache. [`Config::DIRTY_SHARE`] is the usual value.
+    pub checkpoint_dirty_percent: u8,
 }
 
-/// [`Store::run`] makes a checkpoint when this share of the log ring is in use.
-const LOG_TRIGGER_PERCENT: u64 = 50;
-/// ... or when this share of the cache is dirty pages.
-const DIRTY_TRIGGER: usize = 8;
+impl Config {
+    /// The usual [`Config::checkpoint_log_percent`].
+    pub const LOG_SHARE: u8 = 50;
+    /// The usual [`Config::checkpoint_dirty_percent`].
+    pub const DIRTY_SHARE: u8 = 25;
+
+    /// What can be told to be wrong without a device.
+    fn check(&self) -> Result<()> {
+        if !(1..=100).contains(&self.checkpoint_log_percent) {
+            return Err(Error::BadConfig("checkpoint_log_percent must be 1 to 100"));
+        }
+        if !(1..=100 / DIRTY_LIMIT as u8).contains(&self.checkpoint_dirty_percent) {
+            return Err(Error::BadConfig("checkpoint_dirty_percent must be 1 to 50"));
+        }
+        Ok(())
+    }
+}
+
 /// A commit waits for a checkpoint when this share of the cache is dirty pages.
 const DIRTY_LIMIT: usize = 2;
 /// How often [`Store::run`] looks.
@@ -135,6 +157,7 @@ struct Layout {
 impl Layout {
     /// The layout of a new store.
     fn of<D: Device>(dev: &D, cfg: Config) -> Result<Layout> {
+        cfg.check()?;
         let geo = dev.geometry();
         let bs = geo.block_size as usize;
         if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
@@ -318,6 +341,7 @@ impl<D: Device + Clone> Store<D> {
     ///
     /// `replay` is called for each record that is applied again, in LSN order, with the payload its batch carried.
     pub async fn open(dev: D, cfg: Config, mut replay: impl FnMut(Lsn, &[u8])) -> Result<Self> {
+        cfg.check()?;
         let bs = dev.geometry().block_size as usize;
         if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
             return Err(Error::BadConfig("a page must be a whole number of device blocks"));
@@ -540,19 +564,22 @@ impl<D: Device + Clone> Store<D> {
         Ok(())
     }
 
-    /// True when a checkpoint is worth making now: the log is half full, or an eighth of the cache is dirty.
+    /// True when a checkpoint is worth making now: the share of the log in use, or the share of the cache that is
+    /// dirty, reached what [`Config`] says.
     fn wants_checkpoint(&self) -> bool {
         let log_used = self.cfg.log_blocks - self.wal.free_blocks();
-        self.wal.last_lsn() > self.checkpointed.get()
-            && (log_used * 100 >= self.cfg.log_blocks * LOG_TRIGGER_PERCENT
-                || self.tree.dirty_pages() >= self.cfg.cache_pages / DIRTY_TRIGGER)
+        let log_due = log_used * 100 >= self.cfg.log_blocks * u64::from(self.cfg.checkpoint_log_percent);
+        let dirty_due =
+            self.tree.dirty_pages() * 100 >= self.cfg.cache_pages * usize::from(self.cfg.checkpoint_dirty_percent);
+        self.wal.last_lsn() > self.checkpointed.get() && (log_due || dirty_due)
     }
 
     /// The background work of the store: checkpoints when they are due. The caller spawns this on its executor; the
     /// store itself never spawns anything. It returns after [`Store::stop`], or when the store fails.
     ///
-    /// A checkpoint is due when the log ring is half full, when an eighth of the cache is dirty pages, or when
-    /// `checkpoint_interval` passed since the last one and something changed. The first bounds recovery time.
+    /// A checkpoint is due when `checkpoint_log_percent` of the log ring is in use, when `checkpoint_dirty_percent`
+    /// of the cache is dirty pages, or when `checkpoint_interval` passed since the last one and something changed.
+    /// The first bounds recovery time.
     pub async fn run<C: Clock>(&self, clock: &C) {
         let mut last = clock.now();
         while !self.stopped.get() {

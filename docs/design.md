@@ -135,6 +135,9 @@ This file describes what is built. It grows with each commit.
   - [37.1 The search leaves out what the keys of an interior page share](#371-the-search-leaves-out-what-the-keys-of-an-interior-page-share)
   - [37.2 Remove gives the bytes of the lowest entry back](#372-remove-gives-the-bytes-of-the-lowest-entry-back)
   - [37.3 Numbers](#373-numbers)
+- [38. The shares that start a checkpoint are settings](#38-the-shares-that-start-a-checkpoint-are-settings)
+  - [38.1 What the two shares do](#381-what-the-two-shares-do)
+  - [38.2 The usual values](#382-the-usual-values)
 
 ## 1. `bt-io`: the device and the clock
 
@@ -967,15 +970,15 @@ return.
 
 ```
  run:  every 10 ms:
-         log ring half full?                              -> checkpoint
-         an eighth of the cache is dirty pages?           -> checkpoint
+         checkpoint_log_percent of the log ring in use?   -> checkpoint
+         checkpoint_dirty_percent of the cache dirty?     -> checkpoint
          checkpoint_interval passed and something changed -> checkpoint
 ```
 
 | Trigger | Default | What it bounds |
 |---|---|---|
-| Log ring in use | 50 % | Recovery time: replay never reads more than the ring |
-| Dirty pages | 1/8 of the cache | Memory that cannot be evicted |
+| Log ring in use | `checkpoint_log_percent`: 50 % | Recovery time: replay never reads more than the ring |
+| Dirty pages | `checkpoint_dirty_percent`: 25 % of the cache (an eighth until section 38) | Memory that cannot be evicted |
 | Time since the last checkpoint | `checkpoint_interval` (the caller sets it; 5 s in the tests) | How long an idle store keeps records in the log |
 
 ### 15.2 Back-pressure: a commit waits, it does not fail
@@ -2880,3 +2883,66 @@ the same. The tree of the benchmark has two levels and values of one
 length, so neither change has much to do in it. The gain of 37.1 is for
 deeper trees with long shared keys; that of 37.2 for values that change
 their length.
+
+## 38. The shares that start a checkpoint are settings
+
+`Store::run` started a checkpoint when half of the log ring was in use,
+or when an eighth of the cache was dirty pages. Both numbers were fixed.
+They are now two fields of `Config`:
+
+| Field | Range | Usual value | Was |
+|---|---|---|---|
+| `checkpoint_log_percent` | 1 to 100 | `Config::LOG_SHARE`, 50 | 50 |
+| `checkpoint_dirty_percent` | 1 to 50 | `Config::DIRTY_SHARE`, 25 | 12.5 |
+
+A value outside its range is `BadConfig` at create and at open. Neither
+is stored on the device. At half the cache dirty a commit waits for a
+checkpoint in any case (15.2), which is why the second ends at 50.
+
+### 38.1 What the two shares do
+
+`bench_uring` on the raw drive of section 31 (`write-through`, 64 tasks,
+arena, 1 M updates of three puts). The tree is in the cache: 19 705
+pages in a cache of 65 536.
+
+| Log | Dirty share | Uniform txn/s | Uniform tree B/txn | Skewed txn/s | Skewed tree B/txn | Longest freeze |
+|---|---|---|---|---|---|---|
+| 64 MiB | 1/8 | 105 K, 106 K | 5 900 | 227 K, 231 K | 1 065 | 21 ms |
+| 64 MiB | 1/4 | 110 K, 110 K | 5 670 | 228 K, 228 K | 1 080 | 21 to 24 ms |
+| 64 MiB | 1/3 | 155 K | 2 545 | 228 K | 1 080 | 28 ms |
+| 256 MiB | 1/8 | 104 K | 5 920 | 258 K | 393 | 48 ms |
+| 1 GiB | 1/8 | 105 K | 5 990 | 270 K | 158 | 83 ms |
+| 1 GiB | 1/3 | 205 K | 322 | 283 K | 158 | 76 ms |
+
+With a cache of a quarter of the tree no row moved: 32 K to 33 K and
+75 K to 76 K transactions a second, about 5 250 and 2 440 tree bytes,
+whatever the log and the share.
+
+| What the numbers say | Detail |
+|---|---|
+| Uniform overwrites meet the dirty share first | Keys spread over all leaves make pages dirty fast: an eighth of the cache after about 3 600 transactions, long before the log is half full |
+| A dirty leaf costs 2.6 to 5.7 KiB in its checkpoint, not the 230 bytes of its change | The chains of 19 705 leaves do not fit the delta cap of 16 MiB, so most leaves are written whole |
+| So the bytes for each transaction are dirty pages × that cost ÷ transactions in the checkpoint | Twice the share is twice the pages and about three times the transactions: 5 900 B to 5 670 B, and 5% more transactions |
+| The step at a third is not the share | A third of this cache is 21 845 pages, more than the tree has. The share is then never reached and the log starts the checkpoints, about 44 000 transactions apart. All leaves are dirty by then, and more transactions add no page |
+| Skewed overwrites meet the log first | Few pages are dirty. A larger log lets more changes of one leaf go into one checkpoint |
+| A larger log costs | Recovery replays up to the share of the log in use; the freeze grows from 21 ms to about 80 ms |
+
+### 38.2 The usual values
+
+`DIRTY_SHARE` is a quarter now: 5% more uniform overwrites with the tree
+in the cache, the same freeze, and nothing changed with a small cache.
+`LOG_SHARE` and the log of the benchmark stay as they were: what a
+larger log buys, it buys with recovery time, and that is for the caller
+to choose.
+
+What would cut the bytes of uniform overwrites most is not a share. It
+is the cost of a dirty leaf: a larger delta cap (section 22), or fewer
+leaves written whole.
+
+Test: a load that uses a part of the log and makes a part of the cache
+dirty starts a checkpoint with a low share of either, and not with high
+shares of both; shares outside their range are refused at create and at
+open.
+
+The benchmark takes `BT_LOG_MB`, `BT_CKPT_SECS`, `BT_CKPT_LOG_PCT` and
+`BT_CKPT_DIRTY_PCT`.

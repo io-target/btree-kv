@@ -219,7 +219,7 @@ here on, in place of a new version for each change:
 | `Store::open` | Block 0 is read. If its magic or checksum is wrong, or it cannot be read, block 1 is taken instead. Then: version 2, no unknown bit in `ro_compat` or `incompat`, `checksum_type` 1; `id`, `block_size`, `page_size` and `log_blocks` equal to the caller's `Config` and device; the log and the tree inside the device, after block 1, not over each other. Else `NotAStore` |
 | Block 0 is damaged | The store opens from block 1. Block 0 is not written again |
 | Block 0 is whole but of another version or feature | Refused. The copy is for damage, not for a second opinion |
-| A change of `page_size`, `log_blocks` or `id` | Open fails. `cache_pages`, `delta_cap` and `checkpoint_interval` are not stored and may change |
+| A change of `page_size`, `log_blocks` or `id` | Open fails. `cache_pages`, `delta_cap`, `checkpoint_interval` and the two checkpoint shares are not stored and may change |
 | Where the log and the tree are | Read from the superblock, not worked out from the `Config`. A later tool can move or grow the log without a new format |
 
 ## 4. The log ring: units and records

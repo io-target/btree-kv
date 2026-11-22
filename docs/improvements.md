@@ -79,7 +79,8 @@ reads for each update did not change.
 | `page_size` | Yes | CPU against bytes written | 16 KiB: +9% creates, +9% skewed overwrites in the cache. 4 KiB: the fewest bytes with a small cache, 10% to 20% slower in the cache |
 | `delta_cap` | No | Bytes written against CPU and memory | 64 MiB writes 2.1 KiB for a uniform overwrite, 16 MiB writes 5.9 KiB; and is 10% slower |
 | `cache_pages` | No | Memory against page reads | A quarter of the tree: 2.3 page reads for each update, a third of the rate |
-| `log_blocks` | Yes | Space against checkpoints and recovery time | Not swept |
+| `log_blocks` | Yes | Space and recovery time against bytes written | Skewed overwrites in the cache: 1 GiB writes 158 tree bytes for an update and runs at 270 K, 64 MiB writes 1 065 and runs at 227 K; the freeze grows from 21 ms to 83 ms (`design.md` 38.1) |
+| `checkpoint_log_percent`, `checkpoint_dirty_percent` | No | Changes for each checkpoint against recovery time and memory held by dirty pages | A quarter of the cache dirty instead of an eighth: 5% more uniform overwrites in the cache (`design.md` 38.1) |
 | `checkpoint_interval` | No | How long an idle store keeps its log | Not swept |
 
 Advice from the numbers:
@@ -102,8 +103,6 @@ change; the report gives what other engines use.
 
 | Constant | Now | In | What other engines do |
 |---|---|---|---|
-| Checkpoint when the log is this full | 50% | `bt-kv` | LeanStore paces checkpoints by log bytes |
-| Checkpoint when this share of the cache is dirty | 1/8 | `bt-kv` | |
 | A commit waits when this share is dirty | 1/2 | `bt-kv` | |
 | A leaf is thin below | 1/3 of a page | `bt-tree` | InnoDB merges below 50%; PostgreSQL never merges |
 | Two leaves merge if they fit in | 65% of a page | `bt-tree` | |

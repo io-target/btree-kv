@@ -1052,6 +1052,8 @@ mod tests {
             log_blocks: 1024,
             id: 9,
             checkpoint_interval: Duration::from_secs(5),
+            checkpoint_log_percent: Config::LOG_SHARE,
+            checkpoint_dirty_percent: Config::DIRTY_SHARE,
         };
         let mut model = BTreeMap::new();
         {

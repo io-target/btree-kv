@@ -15,6 +15,8 @@ const CFG: Config = Config {
     log_blocks: 2048,
     id: 1,
     checkpoint_interval: Duration::from_secs(5),
+    checkpoint_log_percent: Config::LOG_SHARE,
+    checkpoint_dirty_percent: Config::DIRTY_SHARE,
 };
 
 fn dev(seed: u64) -> Dev {
@@ -327,6 +329,50 @@ fn run_makes_checkpoints_when_they_are_due() {
         let again = block_on(Store::open(Rc::new(d.restart()), CFG, |_, _| replayed += 1)).unwrap();
         assert_eq!(replayed, 0);
         assert_same(&again, &model.borrow());
+    }
+}
+
+#[test]
+fn the_shares_that_start_a_checkpoint_are_settings() {
+    // the same load on three stores: some of the log in use and some pages dirty, far from all
+    let load = |log: u8, dirty: u8| {
+        let cfg = Config {
+            cache_pages: 256,
+            checkpoint_log_percent: log,
+            checkpoint_dirty_percent: dirty,
+            ..CFG
+        };
+        let s = block_on(Store::create(dev(1), cfg)).unwrap();
+        let (mut rng, mut model) = (Rng::new(1), Model::new());
+        for _ in 0..300 {
+            let b = batch(&s, &mut rng, &mut model, 300);
+            block_on(s.commit(b)).unwrap();
+        }
+        let log_used = (CFG.log_blocks - s.log_free_blocks()) * 100 / CFG.log_blocks;
+        let dirty = s.dirty_pages() * 100 / cfg.cache_pages;
+        assert!(
+            (2..50).contains(&log_used) && (2..50).contains(&dirty),
+            "log {log_used} %, dirty {dirty} %"
+        );
+        s.wants_checkpoint()
+    };
+    assert!(!load(100, 50), "neither share is reached");
+    assert!(load(2, 50), "the share of the log");
+    assert!(load(100, 2), "the share of dirty pages");
+
+    for (log, dirty) in [(0, 25), (101, 25), (50, 0), (50, 51)] {
+        let cfg = Config {
+            checkpoint_log_percent: log,
+            checkpoint_dirty_percent: dirty,
+            ..CFG
+        };
+        assert!(matches!(block_on(Store::create(dev(1), cfg)), Err(Error::BadConfig(_))));
+        let d = dev(1);
+        create(&d);
+        assert!(matches!(
+            block_on(Store::open(d, cfg, |_, _| {})),
+            Err(Error::BadConfig(_))
+        ));
     }
 }
 

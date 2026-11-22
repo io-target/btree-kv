@@ -25,6 +25,11 @@ pub fn blocks() -> u64 {
         .map_or(BLOCKS, |gb| gb << 30 >> BLOCK.trailing_zeros())
 }
 
+/// A number from the environment, or `default`.
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 pub type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
 /// What runs the tasks of the benchmark: the test executor on the simulated device, one that waits for the kernel on a
@@ -229,9 +234,13 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
             page_size,
             cache_pages: large_cache,
             delta_cap: cap_mb << 20,
-            log_blocks: 1 << 14,
+            // `BT_LOG_MB`: the log ring in MiB
+            log_blocks: env_or("BT_LOG_MB", 64u64) << 20 >> BLOCK.trailing_zeros(),
             id: 1,
-            checkpoint_interval: Duration::from_secs(5),
+            checkpoint_interval: Duration::from_secs(env_or("BT_CKPT_SECS", 5u64)),
+            // `BT_CKPT_LOG_PCT`, `BT_CKPT_DIRTY_PCT`: the shares of the log and of the cache that start a checkpoint
+            checkpoint_log_percent: env_or("BT_CKPT_LOG_PCT", Config::LOG_SHARE),
+            checkpoint_dirty_percent: env_or("BT_CKPT_DIRTY_PCT", Config::DIRTY_SHARE),
         };
         let next = Cell::new(0);
         let create = |_: &mut Rng| {

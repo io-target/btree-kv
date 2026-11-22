@@ -240,9 +240,9 @@ that address has the wrong checksum.
 | Pressure | Answer |
 |---|---|
 | The cache is full | CLOCK evicts a clean page. Pages a scan brought in go first |
-| 1/8 of the cache is dirty | `run` starts a checkpoint |
+| `checkpoint_dirty_percent` of the cache is dirty (a quarter, as a rule) | `run` starts a checkpoint |
 | Half the cache is dirty | A commit waits for a checkpoint |
-| The log ring is half full | `run` starts a checkpoint |
+| `checkpoint_log_percent` of the log ring is in use (half, as a rule) | `run` starts a checkpoint |
 | The log ring is full | A commit waits for a checkpoint |
 
 Details: [`design.md`](design.md) sections 12 and 15.

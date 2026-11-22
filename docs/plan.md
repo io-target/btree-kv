@@ -202,8 +202,8 @@ checkpoint (copy-before-write).
 
 | Trigger | Default |
 |---|---|
-| WAL ring in use | 50 % (this bounds recovery time) |
-| Dirty pages | 1/8 of the cache |
+| WAL ring in use | 50 % (this bounds recovery time). A setting since `design.md` 38 |
+| Dirty pages | A quarter of the cache; it was 1/8. A setting since `design.md` 38 |
 | Time with something dirty | 5 s |
 | Request | `checkpoint().await` |
 

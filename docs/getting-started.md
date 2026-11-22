@@ -68,6 +68,8 @@ fn main() -> Result<(), bt_kv::Error> {
         log_blocks: 1024,
         id: 1,
         checkpoint_interval: Duration::from_secs(5),
+        checkpoint_log_percent: Config::LOG_SHARE,
+        checkpoint_dirty_percent: Config::DIRTY_SHARE,
     };
 
     block_on(async {
@@ -190,13 +192,15 @@ Nothing read from the device can make the engine panic.
 | `log_blocks` | Device blocks of the log ring | Bounds recovery time |
 | `id` | A number that is new for every format of the device | So an old log is never replayed |
 | `checkpoint_interval` | `run` makes a checkpoint after this time if something changed | 5 s |
+| `checkpoint_log_percent` | `run` makes a checkpoint when this share of the log is in use, 1 to 100 | `Config::LOG_SHARE`, 50 |
+| `checkpoint_dirty_percent` | ... or when this share of the cache is dirty pages, 1 to 50 | `Config::DIRTY_SHARE`, 25 |
 
 When does a checkpoint happen?
 
 | Trigger | Threshold |
 |---|---|
-| Log ring in use (`run`) | 50 % |
-| Dirty pages (`run`) | 1/8 of the cache |
+| Log ring in use (`run`) | `checkpoint_log_percent` |
+| Dirty pages (`run`) | `checkpoint_dirty_percent` of the cache |
 | Time (`run`) | `checkpoint_interval` |
 | A commit finds the log full or half the cache dirty | It waits for a checkpoint |
 | You ask | `store.checkpoint().await` |
@@ -264,6 +268,8 @@ Environment variables of both benchmarks:
 | `BT_OBJECTS`, `BT_UPDATES` | Objects created, commits per run | 200,000 each |
 | `BT_CACHE_PAGES`, `BT_DELTA_CAP_MB` | Override cache and delta cap | |
 | `BT_PAGE_SIZE` | Bytes of a tree page; the cache keeps its size in bytes | 8192 |
+| `BT_LOG_MB`, `BT_CKPT_SECS` | The log ring in MiB; `checkpoint_interval` in seconds | 64, 5 |
+| `BT_CKPT_LOG_PCT`, `BT_CKPT_DIRTY_PCT` | The shares of the log and of the cache that start a checkpoint | 50, 25 |
 | `BT_STORE_GB` | Size of the device in GiB. The data does not grow with it; the bitmap does | 2 |
 | `BT_CREATE_ONLY` | Stop after the create run | |
 | `BT_ARENA_MB` (`bench_uring`) | Memory registered with the ring | 0 |
