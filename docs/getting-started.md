@@ -33,7 +33,15 @@ You need current stable Rust (2024 edition). `bt-uring` needs Linux.
 | Benchmark on a file or drive | `cargo run --release -p bt-uring --example bench_uring -- <path> [mode]` |
 
 `bench_uring` **overwrites** `<path>`: 2 GiB from its start, or
-`BT_STORE_GB` gibibytes.
+`BT_STORE_GB` gibibytes. A path that is missing is created. `mode` says
+how a write becomes durable; an unknown mode panics.
+
+| `mode` | Direct I/O | `Durability` | What `sync` does |
+|---|---|---|---|
+| `buffered` | No | `Sync` | `fdatasync` |
+| `sync` (default) | Yes | `Sync` | `fdatasync` |
+| `write-through` | Yes | `WriteThrough` | Nothing |
+| `fua` | Yes | `Fua` | Nothing; each write carries FUA |
 
 ## 2. Add it to your project
 
@@ -117,7 +125,7 @@ fn main() -> Result<(), bt_kv::Error> {
 
 ## 4. The API in one table
 
-All of it is on `bt_kv::Store<D>`. Every call takes `&self`, so many
+The main calls of `bt_kv::Store<D>`. Every call takes `&self`, so many
 calls can be in flight on one thread.
 
 | Call | Meaning |
@@ -138,6 +146,7 @@ calls can be in flight on one thread.
 | `store.set_checkpoint_hook(hook)` | Keep your own state in the tree, unlogged |
 | `store.check()` | Walk and verify the whole tree. Returns the number of keys |
 | `store.stats()` | Page reads, tree bytes, log bytes, longest freeze |
+| `store.last_lsn()`, `.checkpointed_lsn()`, `.dirty_pages()`, `.free_pages()`, `.log_free_blocks()`, `.delta_stats()` | Counters and state, for a monitor or a test |
 
 Closures passed to reads must not call the store.
 
@@ -172,50 +181,70 @@ before `commit` returns.
 |---|---|---|
 | `Tree(Corrupt(..))` | A page failed its checks | That call fails; other pages keep working |
 | `Poisoned` | A device write failed earlier | Open the store again |
-| `Tree(KeyTooLong)`, `Tree(EntryTooLarge)` | Over the limits above | Split the value |
+| `Tree(KeyTooLong { .. })`, `Tree(EntryTooLarge { .. })` | Over the limits above | Split the value |
 | `Tree(BatchTooLarge)`, `Tree(BadBatch(..))` | The batch was refused; nothing changed | Make it smaller or fix it |
 | `Tree(NoSpace)` | The device is full | |
-| `Log(Full)`, `Log(TooLarge)` | One batch is larger than the log, or one log unit, can ever hold | A smaller batch, or a larger `log_blocks` |
-| `NotAStore(..)`, `BadConfig(..)` | The device or the configuration does not match | |
+| `Log(Full)`, `Log(TooLarge { .. })` | One batch is larger than the log, or one log unit, can ever hold | A smaller batch, or a larger `log_blocks` |
+| `NotAStore(..)` | The device holds no store, or one of another `id`, page size or log size | Check the device and the `Config` |
+| `BadConfig(..)`, `Tree(BadConfig(..))`, `Log(BadDevice(..))` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small | Fix the `Config` |
+| `Io(..)` | The device failed a call | |
 
 Nothing read from the device can make the engine panic.
 
 ## 6. Configuration
 
-`bt_kv::Config` must be the same at every open.
+`page_size`, `log_blocks` and `id` are fixed when the device is
+formatted: an open with other values is refused. The other fields may
+change from one open to the next.
 
-| Field | Meaning | Hint |
-|---|---|---|
-| `page_size` | Bytes per tree page: a power of two, 4 to 32 KiB, whole device blocks | 8192 |
-| `cache_pages` | Most pages kept in memory, at least 64 | Size it to your memory |
-| `delta_cap` | Most bytes of leaf delta chains in memory; 0 turns leaf deltas off | 16 MiB and up |
-| `log_blocks` | Device blocks of the log ring | Bounds recovery time |
-| `id` | A number that is new for every format of the device | So an old log is never replayed |
-| `checkpoint_interval` | `run` makes a checkpoint after this time if something changed | 5 s |
-| `checkpoint_log_percent` | `run` makes a checkpoint when this share of the log is in use, 1 to 100 | `Config::LOG_SHARE`, 50 |
-| `checkpoint_dirty_percent` | ... or when this share of the cache is dirty pages, 1 to 50 | `Config::DIRTY_SHARE`, 25 |
+| Field | Fixed at format? | Meaning | Hint |
+|---|---|---|---|
+| `page_size` | Yes | Bytes per tree page: a power of two, 4 to 32 KiB, whole device blocks | 8192 |
+| `log_blocks` | Yes | Device blocks of the log ring | Bounds recovery time |
+| `id` | Yes | A number that is new for every format of the device | So an old log is never replayed |
+| `cache_pages` | No | Most pages kept in memory, at least 64 | Size it to your memory |
+| `delta_cap` | No | Most bytes of leaf delta chains in memory; 0 turns leaf deltas off | 16 MiB and up |
+| `checkpoint_interval` | No | `run` makes a checkpoint after this time if something changed | 5 s |
+| `checkpoint_log_percent` | No | `run` makes a checkpoint when this share of the log is in use, 1 to 100 | `Config::LOG_SHARE`, 50 |
+| `checkpoint_dirty_percent` | No | ... or when this share of the cache is dirty pages, 1 to 50 | `Config::DIRTY_SHARE`, 25 |
 
-When does a checkpoint happen?
+When does a checkpoint happen? There are three ways in, and one
+checkpoint runs at a time:
 
-| Trigger | Threshold |
-|---|---|
-| Log ring in use (`run`) | `checkpoint_log_percent` |
-| Dirty pages (`run`) | `checkpoint_dirty_percent` of the cache |
-| Time (`run`) | `checkpoint_interval` |
-| A commit finds the log full or half the cache dirty | It waits for a checkpoint |
-| You ask | `store.checkpoint().await` |
+```mermaid
+flowchart TD
+    run["run(): every 10 ms"] --> changed{"anything committed since<br/>the last checkpoint?"}
+    changed -- no --> idle([nothing to do])
+    changed -- yes --> any{"log in use >= checkpoint_log_percent<br/>or dirty pages >= checkpoint_dirty_percent<br/>or checkpoint_interval has passed"}
+    any -- no --> idle
+    any -- yes --> ckpt
 
-A store works without `run`: back-pressure alone makes the checkpoints,
-only later.
+    commit["commit(), before it applies"] --> half{"half the cache dirty,<br/>or no room in the log?"}
+    half -- no --> apply([apply and log the batch])
+    half -- yes --> ckpt
+    ckpt --> again([the commit tries again])
+
+    you["store.checkpoint()"] --> ckpt
+
+    ckpt["one checkpoint at a time:<br/>a second caller waits for the one that runs"]
+```
+
+A store works without `run`: a commit that must wait makes the
+checkpoint itself, only later than `run` would.
 
 ## 7. A real drive: `bt-uring`
 
 ```rust
+use bt_kv::{Error, Store};
 use bt_uring::{Durability, Options, UringDevice};
+use std::rc::Rc;
 
 let opts = Options { direct: true, durability: Durability::Sync, arena: 0 };
-let dev = Rc::new(UringDevice::open_with(path, 4096, blocks, opts)?);
-let store = Store::open(dev.clone(), cfg, |_, _| {}).await?;
+let dev = Rc::new(UringDevice::open_with(path, 4096, blocks, opts).map_err(Error::Io)?);
+// the first time: format the drive
+let store = Store::create(dev.clone(), cfg).await?;
+// every later start: recover
+// let store = Store::open(dev.clone(), cfg, |_, _| {}).await?;
 ```
 
 | `Durability` | For | `sync` does |
@@ -224,8 +253,12 @@ let store = Store::open(dev.clone(), cfg, |_, _| {}).await?;
 | `WriteThrough` | A drive with power-loss protection, direct I/O only | Nothing |
 | `Fua` | A drive with a volatile write cache, or a file; direct I/O only | Nothing; each write carries FUA |
 
-For a store in a file, make the file with `UringDevice::create` and take
-`Fua`. `create` writes the whole file once, which a file system needs
+Without direct I/O only `Sync` is accepted.
+
+For a store in a file, make the file with
+`UringDevice::create_with(path, 4096, blocks, opts)` and take `Fua` with
+direct I/O. (`UringDevice::create` takes the default options: no direct
+I/O, `Sync`.) Both write the whole file once, which a file system needs
 before it is fast (about a second for each gigabyte). A file you made
 yourself must be written once too; `fallocate` is not enough.
 
@@ -255,7 +288,7 @@ pub trait Clock {
 ```
 
 The plain file device in `crates/bt-io/src/file.rs` is about 100 lines
-and is the reference to start from.
+without its tests and is the reference to start from.
 
 ## 9. Benchmark knobs
 
@@ -266,14 +299,15 @@ Environment variables of both benchmarks:
 | `BT_TASKS` | Tasks that commit at the same time | 8 |
 | `BT_WORKLOAD=osd` | Transactions shaped like those of a Ceph OSD | three puts of 200 bytes |
 | `BT_OBJECTS`, `BT_UPDATES` | Objects created, commits per run | 200,000 each |
-| `BT_CACHE_PAGES`, `BT_DELTA_CAP_MB` | Override cache and delta cap | |
-| `BT_PAGE_SIZE` | Bytes of a tree page; the cache keeps its size in bytes | 8192 |
+| `BT_CACHE_PAGES` | Pages of the cache in the small-cache runs | A quarter of the tree |
+| `BT_DELTA_CAP_MB` | The delta cap in MiB; 0 turns leaf deltas off | 16 |
+| `BT_PAGE_SIZE` | Bytes of a tree page, 4096 to 32768; the cache keeps its size in bytes | 8192 |
 | `BT_LOG_MB`, `BT_CKPT_SECS` | The log ring in MiB; `checkpoint_interval` in seconds | 64, 5 |
 | `BT_CKPT_LOG_PCT`, `BT_CKPT_DIRTY_PCT` | The shares of the log and of the cache that start a checkpoint | 50, 25 |
 | `BT_STORE_GB` | Size of the device in GiB. The data does not grow with it; the bitmap does | 2 |
 | `BT_CREATE_ONLY` | Stop after the create run | |
 | `BT_ARENA_MB` (`bench_uring`) | Memory registered with the ring | 0 |
-| `BT_POLL=1` (`bench_uring`) | Never sleep; look for completions in a loop | off |
+| `BT_POLL` (`bench_uring`) | Set to anything, even `0`: never sleep; look for completions in a loop | Not set |
 
 What the numbers mean is explained in [`design.md`](design.md) sections
-18, 27 and 30 to 32.
+18, 27, 30 to 32 and 35 to 38. The newest numbers are in the last ones.
