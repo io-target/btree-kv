@@ -101,7 +101,7 @@ log units and lies outside the tree area.
 | 5.3 | Delta page | Small changes of many leaves, packed into one page in place of writing each leaf | Tree area, page 2 and up | 1 page | `BTDP` | `bt-tree/src/delta.rs` | At a checkpoint |
 | 5.3.2 | Delta entry | The changes of one leaf. It names the leaf version it applies to: its base | Inside a delta page | 24 bytes and its changes | none | `bt-tree/src/delta.rs` | With its delta page |
 | 5.3.4 | Delta directory page | A chain page. Each 20-byte entry names one delta page: the checkpoint that wrote it, its address, its checksum | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | When the set of delta pages changed |
-| 6.1 | Bitmap page | A chain page. One bit per page of the tree area: in use or free | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/meta.rs` | When the change lists are as long as the bitmap |
+| 6.1 | Bitmap page | A chain page. One bit per page of the tree area: in use or free | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/meta.rs` | At the first checkpoint, and when the lists with the new one would be longer than the bitmap |
 | 6.2 | Change list page | A chain page. The bits that changed in each checkpoint since the whole bitmap was written | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | At a checkpoint |
 
 The first column is the section of this file. A **chain page** names
@@ -118,7 +118,7 @@ the next page of its chain: it holds what does not fit in one page
 | Magic | Right after the checksum. A four-letter magic reads as text in a hex dump |
 | Own address | Tree, bitmap, change list, directory and delta pages store the address they were written to. One that landed elsewhere fails. Root slots, log units and the superblock do not: they are found by place or by chain |
 | Named by address **and** checksum | A reference holds the checksum the target must have. An old but valid image at that address fails |
-| Unused bytes | Zero, except inside a tree page: its gap and the holes of its heap may hold old entry bytes. They are covered by the checksum and never read |
+| Unused bytes | Zero, except inside a tree page: its gap and the holes of its heap may hold old bytes. They are covered by the checksum and never read |
 | Bad bytes | An error (`Corrupt`, `NotAStore`), never a panic |
 
 ### 2.1 Units of size
@@ -168,9 +168,9 @@ names the next, so the root slot needs to name only the first.
 
 | Rule | Detail |
 |---|---|
-| Named by the root slot | A `ChildRef` to the first page, and the number of pages. For change lists: the newest page of the newest list, and the pages of all lists |
+| Named by the root slot | A `ChildRef` to the first page, and the number of pages. For change lists: the first page of the newest list, and the pages of all lists |
 | Built last page first | Each page holds the checksum of the next |
-| Read at open | Each page must have the named address and checksum, an address from 2 to `pages - 1`, and `len` of at most `page_size - 32` |
+| Read at open | Each page must have the magic, the named address and checksum, an address from 2 to `pages - 1`, and `len` of at most `page_size - 32`. The page count of the slot ends the walk; `next` of the last page read is not looked at |
 | The last page | `next addr` and `next crc` are 0. All change lists together are one chain: only the last page of the oldest list has 0 |
 
 ## 3. Superblock
@@ -179,6 +179,24 @@ names the next, so the root slot needs to name only the first.
 device that holds something else, a store of another configuration, or
 a store with a feature this code does not know must fail before anything
 else is read.
+
+```
+ offset  0            4            8            12
+        +------------+------------+------------+------------+
+     0  | crc        | "BTKV"     | version 2  | header_len |
+        +------------+------------+------------+------------+
+    16  | id                      | compat                  |
+        +-------------------------+-------------------------+
+    32  | ro_compat               | incompat                |
+        +------------+------------+-------------------------+
+    48  | block_size | page_size  | log_start               |
+        +------------+------------+-------------------------+
+    64  | log_blocks              | tree_start              |
+        +--+----------------------+-------------------------+
+    80  |ct| zero, to byte 127                              |      ct = checksum_type
+        +--+------------------------------------------------+
+        crc covers bytes 4 to 127; the rest of the block is zero
+```
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
@@ -216,10 +234,10 @@ here on, in place of a new version for each change:
 | Use | What happens |
 |---|---|
 | `Store::create` | Written **last**: block 1 and `sync`, then block 0 and `sync`. A device is a store only once everything else is in place. By then two checkpoints exist: the tree's own first one (slot B, `seq` 1, no meta) and the store's (slot A, `seq` 2, meta "nothing to replay") |
-| `Store::open` | Block 0 is read. If its magic or checksum is wrong, or it cannot be read, block 1 is taken instead. Then: version 2, no unknown bit in `ro_compat` or `incompat`, `checksum_type` 1; `id`, `block_size`, `page_size` and `log_blocks` equal to the caller's `Config` and device; the log and the tree inside the device, after block 1, not over each other. Else `NotAStore` |
+| `Store::open` | Block 0 is read. If its magic or checksum is wrong, or it cannot be read, block 1 is taken instead. Then: version 2, no unknown bit in `ro_compat` or `incompat`, `checksum_type` 1; `id`, `block_size`, `page_size` and `log_blocks` equal to the caller's `Config` and device; the log and the tree inside the device, after block 1, not over each other. Else `NotAStore`. (`BadConfig` if a page is not a whole number of blocks; `Io` if block 0 cannot be read and block 1 is not a superblock) |
 | Block 0 is damaged | The store opens from block 1. Block 0 is not written again |
 | Block 0 is whole but of another version or feature | Refused. The copy is for damage, not for a second opinion |
-| A change of `page_size`, `log_blocks` or `id` | Open fails. `cache_pages`, `delta_cap`, `checkpoint_interval` and the two checkpoint shares are not stored and may change |
+| A change of `page_size`, `log_blocks` or `id`, or a device with another block size | Open fails. `cache_pages`, `delta_cap`, `checkpoint_interval` and the two checkpoint shares are not stored and may change |
 | Where the log and the tree are | Read from the superblock, not worked out from the `Config`. A later tool can move or grow the log without a new format |
 
 ## 4. The log ring: units and records
@@ -240,7 +258,7 @@ about what a record means.
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
-| 0 | 4 | `crc` | CRC-32C of bytes 4 to `40 + bytes`: header and records, not the padding |
+| 0 | 4 | `crc` | CRC-32C of bytes 4 to `40 + bytes - 1`: header and records, not the padding |
 | 4 | 4 | `magic` | `0x55575442`, the bytes `BTWU` |
 | 8 | 8 | `log id` | The store id. A unit of an earlier store on this device is not ours |
 | 16 | 8 | `first lsn` | LSN of the first record in this unit |
@@ -295,6 +313,13 @@ live apply and replay read one format.
 | `payload` | Opaque bytes of the caller. At replay they go to the replay hook, in LSN order |
 | The ops | Applied in order, all or nothing |
 
+| A batch is refused (`BadBatch`, nothing changed) when | |
+|---|---|
+| Two range deletes of it overlap | |
+| A put lies inside an earlier range delete of it | |
+
+A range delete whose start is not below its end does nothing.
+
 There is no checksum and no magic: the unit's checksum covers it.
 `decode` still checks that every op parses, and gives `BadBatch` if not.
 
@@ -337,6 +362,33 @@ open, the valid slot with the greater `seq` wins.
 
 #### 5.1.1 Fields
 
+Three of the references have the same shape: an address, a checksum and
+a count of pages.
+
+```
+ offset  0            4            8            12
+        +------------+------------+------------+------------+
+     0  | crc        | "BTRS"     | version 3  | page_size  |
+        +------------+------------+------------+------------+
+    16  | seq                     | incompat                |
+        +-------------------------+------------+------------+
+    32  | root addr               | root crc   | height     |
+        +-------------------------+------------+------------+
+    48  | pages                   |
+        +-------------------------+------------+------------+
+    56  | bitmap addr             | crc        | pages      |
+        +-------------------------+------------+------------+
+    72  | change list addr        | crc        | pages      |
+        +-------------------------+------------+------------+
+    88  | delta directory addr    | crc        | pages      |
+        +------------+------------+------------+------------+
+   104  | meta_len   | zero, to byte 127                    |
+        +------------+--------------------------------------+
+   128  | meta: meta_len bytes, at most 256                 |
+        +---------------------------------------------------+
+        crc covers bytes 4 to the end of the page
+```
+
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0 | 4 | `crc` | CRC-32C of bytes 4 to the end of the page |
@@ -352,7 +404,7 @@ open, the valid slot with the greater `seq` wins.
 | 56 | 8 | `bitmap addr` | First page of the bitmap chain |
 | 64 | 4 | `bitmap crc` | Its checksum |
 | 68 | 4 | `bitmap pages` | Length of the bitmap chain |
-| 72 | 8 | `change list addr` | Newest page of the change lists; 0 if there is none |
+| 72 | 8 | `change list addr` | First page of the newest change list; 0 if there is none |
 | 80 | 4 | `change list crc` | Its checksum |
 | 84 | 4 | `change list pages` | Pages of all change lists since that bitmap; 0 if there is none |
 | 88 | 8 | `delta directory addr` | First page of the delta directory; 0 if there is none |
@@ -398,7 +450,7 @@ records with a greater LSN.
 | Checkpoint with nothing changed | Only the slot is written. It names the same root, bitmap, change lists and directory as the other slot, with a new `seq` and meta |
 | Crash before the slot write | The other slot is the newest valid one: the previous checkpoint, whole |
 | Crash during the slot write | A torn slot fails its checksum; the other slot wins |
-| Open | Read pages 0 and 1, take the valid one with the greater `seq`, then follow its four references. The slot does not say which page it belongs to, and `seq & 1` is not checked |
+| Open | Read pages 0 and 1, take the valid one with the greater `seq`, then follow its three chains (bitmap, change lists, delta directory) and read every delta page. The root page is read when it is first needed. The slot does not say which page it belongs to, and `seq & 1` is not checked |
 | The newest valid slot names a damaged bitmap, change list or directory | Open fails with `Corrupt`. It does not fall back to the other slot |
 
 ### 5.2 Tree page
@@ -408,12 +460,19 @@ in memory are the bytes on the device, so a page is read and written
 with no encoding step.
 
 ```
- 0                                32          32+prefix_len
- +--------------------------------+-----------+----------------+ ... gap ... +------------------+
- | header                         | prefix    | slots, u16 each|             | heap of entries   |
- +--------------------------------+-----------+----------------+             +------------------+
-                                               sorted by key ->               <- grows down from the page end
-                                                                              ^ heap
+ 0          32         32 + prefix_len                       `heap`                  page end
+ +----------+----------+---------------------+---------------+------------------------+
+ | header   | prefix   | slots               |  gap (free)   | heap: the entries      |
+ | 32 bytes | leaf only| u16 each, by key    |               | in any order           |
+ +----------+----------+---------------------+---------------+------------------------+
+                        grows up  ->                           <-  grows down
+
+ a slot holds the offset of its entry in the heap:
+
+   slot 0 ---------------------------------------------------------+
+   slot 1 ------------------------------------------+              |
+                                                    v              v
+                                               | entry of key 1 | entry of key 0 |
 ```
 
 #### 5.2.1 Header (32 bytes)
@@ -527,7 +586,7 @@ entry each key appears once.
 | A restart entry holds everything since the base | It voids every earlier entry of its chain. Cleaning writes such entries when it empties old delta pages |
 | Applying removes every changed key first, then inserts the puts | The page never holds more on the way than at the end. (A put of a value of the same length is written in place in the first pass) |
 | The entries end exactly at `bytes` | A page with bytes left over, or an entry that runs past, is refused |
-| An entry is at most a quarter page; a chain at most half a page | Larger changes make the checkpoint write the leaf whole |
+| A new entry is at most a quarter page; a chain, and so a restart entry, at most half a page | Larger changes make the checkpoint write the leaf whole |
 | An entry whose base address is free in the bitmap is skipped at open | Dead entries stay on the device until their delta page is freed |
 | Every change must parse when the page is read | Applying an entry later never meets damaged bytes |
 
@@ -553,7 +612,7 @@ The directory is a chain (section 2.3). Its payload is a sorted list of
 | Overwrite one value, then checkpoint | No leaf is written. One entry goes into a delta page; the parent still names the old leaf |
 | Read that key after a restart | The leaf is loaded and checked against its parent. Then the chain of exactly that version is applied, in memory |
 | The leaf splits later | It is written whole to a new address. The old address is freed and its chain dies |
-| Many entries of a delta page died | Cleaning merges the live chains into restart entries in new delta pages; the old page is freed |
+| At most a quarter of the entries of a delta page are live | Cleaning (up to 16 pages in a checkpoint) merges the live chains into restart entries in new delta pages; the old page is freed |
 | `delta_cap = 0` | No delta pages are written: every changed leaf is written whole |
 | A checkpoint adds or retires a delta page | The whole directory is written anew, after the delta pages, since it holds their checksums |
 | No delta page changed | The old directory stays; the new root slot names it again |
@@ -578,7 +637,8 @@ on; it is not poisoned.
    need    = operations * (2 * height + 1)      worst case: one page dirtied per level,
                                                  one split per level, and a new root
    reserve = 2 * bitmap pages + 2 * directory pages + 1 delta page
-             ("bitmap pages": of the whole bitmap, also when a list is written)
+             ("bitmap pages": of the whole bitmap, also when a list is written;
+              "directory pages": of a directory with 64 more delta pages than now, at least 1)
 
    free pages < need + reserve ?   ->  NoSpace, nothing changed, nothing logged
    else                            ->  apply; from here an allocation cannot fail
@@ -606,7 +666,7 @@ Three things to know:
 |---|---|
 | The estimate is pessimistic | A batch can be refused while pages are still free: the check assumes a split at every level for every operation |
 | Space comes back late | A replaced page is free only when the next checkpoint's root slot is durable (section 6.3). Near the limit a `checkpoint()` may be needed before a retry succeeds |
-| Delta pages give way to leaves | With fewer free pages than the reserve plus 64, a checkpoint writes no new delta entry. Delta pages are also held to a sixteenth of the device, and to four times `delta_cap` |
+| Delta pages give way to leaves | With no more free pages than the reserve plus 64, a checkpoint writes no new delta entry. Delta pages are also held to a sixteenth of the device, and to four times `delta_cap` |
 
 The size of a store is fixed at format: `pages` in the root slot never
 changes. The way out of a full store is to delete keys, or to make a
@@ -658,7 +718,7 @@ list of 8-byte **runs**:
 |---|---|
 | What a run says | "These bits are the other way round now": a free page was taken, or a page in use was freed. Because of that the lists can be applied in any order |
 | A list | The runs where this checkpoint's bitmap differs from the one before. Its own pages are in it |
-| The chain | A new list is put in front: its last page names the newest page of the lists before. The root slot names the newest page and counts the pages of all lists |
+| The chain | A new list is put in front: its last page names the first page of the list before. The root slot names the first page of the newest list and counts the pages of all lists |
 | Per page | `(page_size - 32) / 8` runs: 1020 with 8 KiB pages. One of them is kept free for the list's own pages |
 
 ### 6.3 Use cases
@@ -667,7 +727,7 @@ list of 8-byte **runs**:
 |---|---|
 | Checkpoint | If all lists together, with the new one, take no more pages than the whole bitmap: write the new list. Else write the whole bitmap (6.1) and start again with no list |
 | The whole bitmap is written | It goes to free addresses: a copy as of the freeze, without the pages the old checkpoint alone used, plus its own pages. The old bitmap and all change lists are free once the root slot is durable |
-| Checkpoint with nothing changed | Nothing is written but the slot |
+| Checkpoint with nothing changed | Nothing is written but the slot (5.1.3) |
 | Open | Follow the bitmap chain for `bitmap pages` pages; the total must be exactly the bitmap's length. Then follow the list chain for `change list pages` pages and turn the bits of every run over. After that the bits of page 0, page 1 and the root page must be set, and every page of the bitmap, the lists and the delta directory must be in use and in one chain only. `Corrupt`: more list pages than bitmap pages (no checkpoint writes that), or a run that reaches past the last page |
 | A page is replaced | Its bit stays set until the next root slot is durable. So a page the durable tree uses is never overwritten |
 | A page is freed | Nothing is written to it. A free page may still hold an old image with a good checksum; only a name from the root slot makes a page live |
@@ -675,7 +735,7 @@ list of 8-byte **runs**:
 
 ## 7. What names what
 
-![The root slot names the root page, the bitmap chain, the delta directory and the log position; pages name their children; a delta entry names its base leaf](diagrams/disk-pointers.png)
+![The root slot names the root page, the bitmap chain, the change lists, the delta directory and the log position; pages name their children; a delta entry names its base leaf](diagrams/disk-pointers.png)
 
 | From | To | Held as | Checked when read |
 |---|---|---|---|
@@ -709,7 +769,7 @@ blocks, store id `0x1122334455667788`. It got 40 commits of ten puts
 each, a checkpoint, one commit that overwrites a value and deletes a
 key, a second checkpoint, and one last commit that no checkpoint holds.
 
-Creating a store makes checkpoints 1 and 2 (section 3). So the two
+Creating a store makes checkpoints 1 and 2 (section 3.2). So the two
 checkpoints of this run are numbers 3 and 4.
 
 All numbers below were read back from that file with the offsets of this
@@ -717,7 +777,7 @@ document, and every checksum matched.
 
 ### 8.1 The superblock
 
-The first 84 bytes of block 0. Block 1 holds the same:
+The first 81 bytes of block 0. Block 1 holds the same:
 
 ```
  d923fae7  42544b56  02000000  80000000  88776655 44332211

@@ -7,48 +7,79 @@ says why each decision was made.
 ## Contents
 
 - [1. The crates](#1-the-crates)
+  - [1.1 Who depends on whom](#11-who-depends-on-whom)
+  - [1.2 What each crate does](#12-what-each-crate-does)
+  - [1.3 What the split forbids](#13-what-the-split-forbids)
 - [2. On the device](#2-on-the-device)
+  - [2.1 The layout](#21-the-layout)
+  - [2.2 What each part holds](#22-what-each-part-holds)
+  - [2.3 The format version](#23-the-format-version)
 - [3. The one rule: no change spans an `.await`](#3-the-one-rule-no-change-spans-an-await)
+  - [3.1 Two layers keep the rule](#31-two-layers-keep-the-rule)
+  - [3.2 A read that needs a page](#32-a-read-that-needs-a-page)
 - [4. The write path: a commit](#4-the-write-path-a-commit)
+  - [4.1 The steps of a commit](#41-the-steps-of-a-commit)
+  - [4.2 The rules a commit keeps](#42-the-rules-a-commit-keeps)
 - [5. The checkpoint](#5-the-checkpoint)
+  - [5.1 The steps of a checkpoint](#51-the-steps-of-a-checkpoint)
+  - [5.2 A crash during a checkpoint](#52-a-crash-during-a-checkpoint)
+  - [5.3 What keeps it cheap](#53-what-keeps-it-cheap)
 - [6. Recovery](#6-recovery)
 - [7. The read path](#7-the-read-path)
 - [8. Memory](#8-memory)
+  - [8.1 The page cache](#81-the-page-cache)
+  - [8.2 The life of a page](#82-the-life-of-a-page)
+  - [8.3 Pressure, and who answers](#83-pressure-and-who-answers)
 - [9. Failure model](#9-failure-model)
 - [10. Rules that hold in every commit](#10-rules-that-hold-in-every-commit)
 
 ## 1. The crates
+
+### 1.1 Who depends on whom
 
 ```mermaid
 graph TD
     caller["your code + your executor"] --> kv
     kv["bt-kv<br/>Store: commit, checkpoint, recovery"] --> tree
     kv --> wal
+    kv --> io
     tree["bt-tree<br/>pages, cache, B+tree, checkpoint images"] --> io
     wal["bt-wal<br/>ring of opaque records"] --> io
-    io["bt-io<br/>Device, Clock, Slice, Event, crc32c"]
-    sim["SimDevice (tests)"] -.implements.-> io
-    file["FileDevice"] -.implements.-> io
+    subgraph io_crate["bt-io"]
+        io["Device, Clock, Slice, Event, crc32c"]
+        sim["sim::SimDevice (tests)"] -.implements.-> io
+        file["file::FileDevice"] -.implements.-> io
+    end
     uring["bt-uring<br/>UringDevice"] -.implements.-> io
+    alloc["bt-alloc-test<br/>counting allocator"] -.tests.-> kv
 ```
+
+A solid arrow is a dependency in `Cargo.toml`. There is none between
+`bt-tree` and `bt-wal`.
+
+### 1.2 What each crate does
 
 | Crate | Job | Lines | `unsafe` |
 |---|---|---|---|
 | `bt-io` | The `Device` and `Clock` traits, `Slice`, `Event`, CRC-32C, simulated and file devices | 1,200 | forbidden |
 | `bt-wal` | A ring of checksummed units of opaque records, group commit, replay | 750 | forbidden |
-| `bt-tree` | Slotted pages, page cache, tree operations, leaf deltas, checkpoint images | 6,800 | forbidden |
-| `bt-kv` | The store: joins tree and log | 1,200 | forbidden |
+| `bt-tree` | Slotted pages, page cache, tree operations, leaf deltas, checkpoint images | 7,700 | forbidden |
+| `bt-kv` | The store: joins tree and log | 1,450 | forbidden |
 | `bt-uring` | A device on io_uring | 1,100 | needed |
 | `bt-alloc-test` | A counting global allocator for the zero-copy tests | 140 | needed |
+
+### 1.3 What the split forbids
 
 **The split is the main design constraint.**
 
 - `bt-tree` does not know that `bt-wal` exists, and the other way round.
 - Only `bt-kv` knows the order in which the tree and the log are written.
 - Nothing knows a runtime. The engine is generic over `Device` and
-  `Clock`, with no `dyn`.
+  `Clock`, with no `dyn Device` and no `dyn Clock`.
 
 ## 2. On the device
+
+### 2.1 The layout
 
 ```
  one device, in blocks:
@@ -62,6 +93,8 @@ graph TD
    page 0   page 1
 ```
 
+### 2.2 What each part holds
+
 | Part | Holds | Written |
 |---|---|---|
 | Superblock | Magic, version, feature bits, block and page size, store id, where the log and the tree start, checksum. Block 1 is a copy | Once, at `create` |
@@ -69,14 +102,20 @@ graph TD
 | Root slot A / B | Checkpoint number, root page, height, bitmap head, change list head, delta directory, caller meta | Last step of a checkpoint; number `n` goes to slot `n & 1` |
 | Tree page | Slotted leaf or interior page; 8 KiB by default | At a checkpoint, to a new address |
 | Delta page | Small changes of many leaves, packed | At a checkpoint |
-| Bitmap pages | One bit per page: in use or free | Whole, when the change lists are as long as the bitmap |
+| Bitmap pages | One bit per page: in use or free | Whole at the first checkpoint, and when the change lists would grow longer than the bitmap |
 | Change list pages | The bits of the bitmap that a checkpoint changed, as runs of pages | At a checkpoint |
 
 A `Slice` makes a block range look like a device of its own. So the log
 and the tree could also live on two drives.
 
-Formats: [`design.md`](design.md) sections 2 (page), 8.1 (slots, bitmap),
-9 (log unit), 19 (delta page).
+### 2.3 The format version
+
+This is format 2: superblock version 2, root slot version 3, tree page
+version 2 with a header of 32 bytes.
+
+Formats, byte by byte: [`disk-format.md`](disk-format.md). How they came
+to be: [`design.md`](design.md) sections 2 (page), 8.1 (slots, bitmap),
+9 (log unit), 19 (delta page) and 36 (format 2).
 
 ## 3. The one rule: no change spans an `.await`
 
@@ -95,6 +134,8 @@ thread. What keeps the tree correct is one rule.
                                            add R to P
 ```
 
+### 3.1 Two layers keep the rule
+
 The code is built around it. `bt-tree` has two layers:
 
 | Layer | File | May it await? | Its job |
@@ -102,13 +143,15 @@ The code is built around it. `bt-tree` has two layers:
 | `Core` | `core.rs` | No | Every step on the pages in memory. A step finishes, or returns a `Want` (a page it needs) having changed nothing |
 | `Tree` | `tree.rs` | Yes | Run a step; on a `Want`, read the page, `install` it, run the step again |
 
+### 3.2 A read that needs a page
+
 ```mermaid
 sequenceDiagram
     participant C as caller
     participant T as Tree (async)
     participant K as Core (RefCell, no await)
     participant D as Device
-    C->>T: get(key).await
+    C->>T: get_with(key, f).await
     T->>K: step: find(key)
     K-->>T: Want(page 9), nothing changed
     T->>D: read_at(page 9).await
@@ -128,6 +171,8 @@ Details: [`design.md`](design.md) sections 6 and 7.
 
 ## 4. The write path: a commit
 
+### 4.1 The steps of a commit
+
 ```mermaid
 sequenceDiagram
     participant C as caller
@@ -136,13 +181,18 @@ sequenceDiagram
     participant W as Wal
     participant D as Device
     C->>S: commit(batch).await
-    Note over S: wait here if the log is full<br/>or half the cache is dirty
-    S->>T: prepare: load every page the batch needs
+    loop until the batch is applied
+    Note over S: half the cache dirty?<br/>checkpoint().await, then again
+    S->>T: apply_if(ops, gate)
+    T->>D: read the pages the batch needs (await)
     rect rgb(230, 240, 255)
     Note over S,W: one step, no await
-    S->>W: room for the record?
-    S->>T: apply: change pages in memory
+    S->>W: the gate: room for the record?
+    Note over S,W: no room: nothing changed.<br/>checkpoint().await, then again
+    T->>T: apply: change pages in memory
     S->>W: append(batch bytes) -> LSN
+    Note over S: at_apply(lsn)
+    end
     end
     Note over T: the batch is VISIBLE to every task
     S->>W: durable(lsn).await
@@ -151,11 +201,20 @@ sequenceDiagram
     S-->>C: Ok(lsn)
 ```
 
+`commit` is `Store::commit_with` in `crates/bt-kv/src/lib.rs`. The gate
+is asked at the start of every try, so the first time before any page
+is loaded, and the last time in the very step that applies. A
+batch that the log can never hold fails with `Log(Full)` or
+`Log(TooLarge)`.
+
+### 4.2 The rules a commit keeps
+
 | Rule | How it is kept |
 |---|---|
 | Apply order = LSN order = log order = replay order | The batch is appended in the same step that applied it |
 | A refused batch changes nothing | Sizes, pages and log room are checked before the first byte changes |
 | A commit that returned is durable | It returns only after `wal.durable(lsn)` |
+| A caller can act in the same step | `commit_with(batch, at_apply)`: `at_apply(lsn)` runs right after the append |
 | Group commit | Records appended while a unit is being written go out together in the next unit |
 | Copies of a written key or value | Three: into the batch, into its page, into the log unit buffer |
 
@@ -165,30 +224,54 @@ Details: [`design.md`](design.md) sections 5, 9.3 and 10.
 
 A checkpoint makes the tree in memory the durable one and lets the log
 forget. It runs beside commits; only the **freeze** is a step that
-others wait for (8 to 9 ms in the benchmark, 20 ms at most).
+others wait for. A usual freeze took 8 to 9 ms in the benchmark and the
+longest 20 ms ([`design.md`](design.md) 34.3). On the NVMe drive the
+longest was 21 to 28 ms with the 64 MiB log and up to 83 ms with a 1 GiB
+log (38.1): it grows with the number of dirty leaves.
 
+### 5.1 The steps of a checkpoint
+
+```mermaid
+sequenceDiagram
+    participant S as Store (bt-kv)
+    participant T as Tree
+    participant W as Wal
+    participant D as Device
+    Note over S: one checkpoint at a time:<br/>a second caller waits for this one
+    S->>T: checkpoint_begin_with(hook, at_freeze)
+    Note over T: draft: build delta entries ahead,<br/>256 leaves a step, commits run between
+    rect rgb(230, 240, 255)
+    Note over S,T: the FREEZE: one step, no await
+    Note over T: give up dead subtrees, fold old chains<br/>ask the hook, apply its batch<br/>settle each dirty leaf: a delta entry, or whole<br/>clean nearly empty delta pages, plan the new ones<br/>take the changed words of the bitmap
+    T->>S: at_freeze(): L = wal.last_lsn()
+    end
+    Note over S,T: commits go on. A page the checkpoint still needs<br/>is copied aside before it is changed (copy-before-write)
+    T->>D: tree pages to new addresses, up to 32 writes in flight
+    T->>D: delta pages, then their directory
+    T->>D: the change list of the bitmap, or the whole bitmap
+    T->>D: sync
+    S->>W: durable(L).await
+    Note over S,W: the checkpoint must never be ahead of the log
+    S->>T: checkpoint_end(meta = L and where replay starts)
+    T->>D: root slot A or B, then sync
+    Note over D: the COMMIT POINT of the checkpoint
+    Note over T: free the pages the old checkpoint used
+    S->>W: release(start): the log forgets up to L
 ```
- freeze (one step, no await)
-   give up dead subtrees, fold old delta chains
-   ask the caller's checkpoint hook, apply its batch
-   settle each dirty leaf: small change -> a delta entry; else write it whole
-   note the generation and the last LSN "L"
-        |
-        v     commits go on from here: a page the checkpoint still needs
-        |     is copied aside before it is changed (copy-before-write)
- write   tree pages, children before parents, to addresses the old checkpoint does not use
- write   delta pages and their directory, then the change list of the bitmap (or the whole bitmap)
- sync
- wait    wal.durable(L)              the checkpoint must never be ahead of the log
- write   the root slot (A or B)      <- the commit point; then sync
- free    the pages the old checkpoint used; release the log up to L
-```
+
+A child is sealed before its parent, because the parent holds the
+child's checksum. The writes themselves end in any order: nothing names
+the new pages until the root slot is written.
+
+### 5.2 A crash during a checkpoint
 
 | If a crash happens | After restart |
 |---|---|
 | Before the root slot is written | The previous checkpoint is whole; the log replays the rest |
 | While the root slot is written (torn) | Its checksum fails; the other slot wins |
 | After | This checkpoint |
+
+### 5.3 What keeps it cheap
 
 Two ideas keep it cheap:
 
@@ -197,15 +280,24 @@ Two ideas keep it cheap:
 | Shadow addresses | A page on the device is never written in place. A clean page gets a new address when it is first changed, and so do its parents up to the root |
 | Leaf deltas | A leaf with a small change is not written whole. Its change goes into a shared delta page, and is applied when the leaf is loaded |
 
-Details: [`design.md`](design.md) sections 6.3, 8, 11 and 19 to 22.
+Details: [`design.md`](design.md) sections 6.3, 8, 11, 19 to 22, 29 and
+34.
 
 ## 6. Recovery
 
-```
- open:   superblock (or its copy) whole, no unknown feature, matches the configuration?
-         tree = the valid root slot with the greater number     (its meta: L, and where replay starts)
-         log  = replay from that start, following the chain of unit checksums
-         for each record with LSN > L:   decode -> replay hook(lsn, payload) -> tree.apply
+```mermaid
+flowchart TD
+    open["Store::open(dev, cfg, replay)"] --> sb{"superblock in block 0,<br/>or its copy in block 1:<br/>whole, version 2,<br/>no unknown feature bit?"}
+    sb -- no --> nas([NotAStore])
+    sb -- yes --> same{"id, page size and log_blocks as in cfg,<br/>block size as the device has it?"}
+    same -- no --> nas
+    same -- yes --> slot["Tree::open: the valid root slot<br/>with the greater number"]
+    slot --> meta["its meta: L, and the position<br/>where replay starts"]
+    meta --> log["Wal::open: read units from that position,<br/>following the chain of unit checksums,<br/>until a block is not the next unit"]
+    log --> rec{"a record<br/>with LSN > L?"}
+    rec -- yes --> redo["decode -> replay(lsn, payload)<br/>-> tree.apply"]
+    redo --> rec
+    rec -- no more --> ready([the store, as it was at the last durable commit])
 ```
 
 Replay uses the same `apply` as a live commit. There is one way to change
@@ -228,6 +320,8 @@ that address has the wrong checksum.
 
 ## 8. Memory
 
+### 8.1 The page cache
+
 ```
  page cache (cache_pages frames)
 
@@ -237,15 +331,41 @@ that address has the wrong checksum.
    delta chains             up to delta_cap bytes, applied to a leaf when it is loaded
 ```
 
-| Pressure | Answer |
-|---|---|
-| The cache is full | CLOCK evicts a clean page. Pages a scan brought in go first |
-| `checkpoint_dirty_percent` of the cache is dirty (a quarter, as a rule) | `run` starts a checkpoint |
-| Half the cache is dirty | A commit waits for a checkpoint |
-| `checkpoint_log_percent` of the log ring is in use (half, as a rule) | `run` starts a checkpoint |
-| The log ring is full | A commit waits for a checkpoint |
+### 8.2 The life of a page
 
-Details: [`design.md`](design.md) sections 12 and 15.
+The life of one page in the cache:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Clean: install - read, checked against its parent, delta chain applied
+    Clean --> Dirty: touch - first change, new address, old one retired
+    Dirty --> Clean: freeze, small change of a leaf - a delta entry, back to its old address
+    Dirty --> Frozen: freeze - to be written whole
+    Frozen --> Writing: the checkpoint takes the buffer
+    Writing --> Clean: written
+    Frozen --> Dirty: changed again - a copy is set aside for the checkpoint
+    Clean --> [*]: evicted by CLOCK
+```
+
+Only a clean page can be evicted. A page that was just read is kept for
+a while, so a batch cannot lose a page it loaded a moment ago.
+
+### 8.3 Pressure, and who answers
+
+| Pressure | Who acts | Answer |
+|---|---|---|
+| The cache is full | A read | CLOCK evicts a clean page. Pages a scan brought in go first |
+| `checkpoint_dirty_percent` of the cache is dirty (25, as a rule) | `run`, every 10 ms | Starts a checkpoint |
+| `checkpoint_log_percent` of the log ring is in use (50, as a rule) | `run` | Starts a checkpoint |
+| `checkpoint_interval` has passed | `run` | Starts a checkpoint |
+| Half the cache is dirty | `commit` | Makes a checkpoint, or waits for the one that runs |
+| The log ring has no room for the record | `commit` | The same; it fails with `Log(Full)` only when a checkpoint could release nothing |
+| A batch misses more than half of `cache_pages` pages | `commit` | `BatchTooLarge`; nothing changed |
+
+`run` starts a checkpoint only when something was committed since the
+last one.
+
+Details: [`design.md`](design.md) sections 12, 15 and 38.
 
 ## 9. Failure model
 
@@ -265,8 +385,8 @@ Details: [`design.md`](design.md) sections 12 and 15.
 | Visible before durable | Apply, then log; `commit` returns when durable |
 | The device owns its buffers | `Device::Buf` goes in by value and comes back |
 | Zero-copy budget | Reads and device traffic copy nothing |
-| No runtime dependency | No spawn, no `dyn`, no runtime types in public APIs |
+| No runtime dependency | No spawn, no `dyn Device` or `dyn Clock`, no runtime types in public APIs |
 | Nothing read from the device may panic | Bad bytes give `Corrupt` |
-| Keep sharing possible later | No `Rc` or other thread-bound types in public signatures |
+| Keep sharing possible later | No public function takes or returns an `Rc` or another thread-bound type |
 
 How to keep them when you change code: [`contributing.md`](contributing.md).

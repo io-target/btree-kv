@@ -23,9 +23,9 @@
     <p class="eyebrow">Sequence · btree</p>
     <h1>One commit, from batch to durable</h1>
     <div class="diagram-container">
-    <svg viewBox="0 0 1000 768" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="write-path-title write-path-desc">
+    <svg viewBox="0 0 1000 808" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="write-path-title write-path-desc">
       <title id="write-path-title">One commit, from batch to durable</title>
-      <desc id="write-path-desc">A batch is prepared by loading missing pages, applied to pages in memory in one step so it is visible, appended to the log and written, then reported durable; a later checkpoint writes pages, flips the root slot and releases log space.</desc>
+      <desc id="write-path-desc">A batch is prepared by loading missing pages, applied to pages in memory in one step so it is visible, appended to the log and written, then reported durable; a later checkpoint freezes the tree, writes pages, waits for the log, writes the root slot and releases log space.</desc>
       <defs>
         <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/></pattern>
         <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
@@ -33,12 +33,12 @@
       </defs>
       <rect width="100%" height="100%" fill="#f5f5f5"/>
       <rect width="100%" height="100%" fill="url(#dots)" opacity="0.55"/>
-<line x1="112" y1="112" x2="112" y2="704" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
-<line x1="304" y1="112" x2="304" y2="704" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
-<line x1="496" y1="112" x2="496" y2="704" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
-<line x1="688" y1="112" x2="688" y2="704" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
-<line x1="880" y1="112" x2="880" y2="704" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
-<rect x="276" y="536" width="632" height="152" rx="4" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+<line x1="112" y1="112" x2="112" y2="744" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
+<line x1="304" y1="112" x2="304" y2="744" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
+<line x1="496" y1="112" x2="496" y2="744" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
+<line x1="688" y1="112" x2="688" y2="744" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
+<line x1="880" y1="112" x2="880" y2="744" stroke="rgba(45,49,66,0.22)" stroke-width="1" stroke-dasharray="3,3"/>
+<rect x="276" y="536" width="632" height="192" rx="4" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
 <rect x="276" y="536" width="40" height="16" rx="2" fill="#f5f5f5" stroke="rgba(45,49,66,0.22)" stroke-width="1"/><text x="296" y="548" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.12em">OPT</text>
 <text x="328" y="548" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.04em">[later: checkpoint]</text>
 <rect x="300" y="160" width="8" height="348" fill="rgba(45,49,66,0.06)" stroke="#4f5d75" stroke-width="0.8"/>
@@ -51,21 +51,25 @@
 <line x1="688" y1="416" x2="880" y2="416" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
 <line x1="880" y1="456" x2="688" y2="456" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
 <line x1="300" y1="504" x2="112" y2="504" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
-<line x1="496" y1="592" x2="880" y2="592" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<line x1="308" y1="632" x2="880" y2="632" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<line x1="308" y1="672" x2="688" y2="672" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
 <rect x="158" y="140" width="96" height="12" rx="2" fill="#f5f5f5"/><text x="206" y="150" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">COMMIT(BATCH)</text>
 <rect x="372" y="180" width="60" height="12" rx="2" fill="#f5f5f5"/><text x="402" y="190" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PREPARE</text>
 <rect x="554" y="220" width="76" height="12" rx="2" fill="#f5f5f5"/><text x="592" y="230" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">READ PAGES</text>
 <rect x="568" y="260" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="592" y="270" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PAGES</text>
 <rect x="352" y="308" width="100" height="12" rx="2" fill="#f5f5f5"/><text x="402" y="318" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">APPLY: VISIBLE</text>
 <rect x="544" y="356" width="96" height="12" rx="2" fill="#f5f5f5"/><text x="592" y="366" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">APPEND RECORD</text>
-<rect x="746" y="396" width="76" height="12" rx="2" fill="#f5f5f5"/><text x="784" y="406" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WRITE UNIT</text>
+<rect x="724" y="396" width="120" height="12" rx="2" fill="#f5f5f5"/><text x="784" y="406" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WRITE UNIT, SYNC</text>
 <rect x="754" y="436" width="60" height="12" rx="2" fill="#f5f5f5"/><text x="784" y="446" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WRITTEN</text>
 <rect x="164" y="484" width="84" height="12" rx="2" fill="#f5f5f5"/><text x="206" y="494" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">OK: DURABLE</text>
-<rect x="550" y="572" width="84" height="12" rx="2" fill="#f5f5f5"/><text x="592" y="582" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WRITE PAGES</text>
-<rect x="354" y="612" width="96" height="12" rx="2" fill="#f5f5f5"/><text x="402" y="622" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ROOT SLOT A/B</text>
-<rect x="360" y="652" width="84" height="12" rx="2" fill="#f5f5f5"/><text x="402" y="662" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RELEASE LOG</text>
+<line x1="308" y1="584" x2="496" y2="584" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="377" y="564" width="50" height="12" rx="2" fill="#f5f5f5"/><text x="402" y="574" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">FREEZE</text>
+<line x1="496" y1="616" x2="880" y2="616" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="633" y="596" width="111" height="12" rx="2" fill="#f5f5f5"/><text x="688" y="606" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WRITE PAGES, SYNC</text>
+<line x1="308" y1="648" x2="688" y2="648" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="462" y="628" width="72" height="12" rx="2" fill="#f5f5f5"/><text x="498" y="638" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DURABLE(L)</text>
+<line x1="496" y1="680" x2="880" y2="680" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="627" y="660" width="122" height="12" rx="2" fill="#f5f5f5"/><text x="688" y="670" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ROOT SLOT A/B, SYNC</text>
+<line x1="308" y1="712" x2="688" y2="712" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="459" y="692" width="78" height="12" rx="2" fill="#f5f5f5"/><text x="498" y="702" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RELEASE LOG</text>
 <text x="124" y="236" fill="#4f5d75" font-size="13" font-style="italic" font-family="'Instrument Serif', serif">Waits are allowed here:</text><text x="124" y="252" fill="#4f5d75" font-size="13" font-style="italic" font-family="'Instrument Serif', serif">nothing has changed yet.</text>
 <text x="124" y="352" fill="#4f5d75" font-size="13" font-style="italic" font-family="'Instrument Serif', serif">One step, no await:</text><text x="124" y="368" fill="#4f5d75" font-size="13" font-style="italic" font-family="'Instrument Serif', serif">the batch is now visible.</text>
 <rect x="40" y="56" width="144" height="56" rx="6" fill="#f5f5f5"/><rect x="40" y="56" width="144" height="56" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
@@ -78,11 +82,11 @@
 <text x="688" y="82" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">bt-wal</text><text x="688" y="98" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">log ring</text>
 <rect x="808" y="56" width="144" height="56" rx="6" fill="#f5f5f5"/><rect x="808" y="56" width="144" height="56" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
 <text x="880" y="82" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Device</text><text x="880" y="98" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">via bt-io</text>
-<line x1="40" y1="724" x2="960" y2="724" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/><text x="40" y="744" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
-<line x1="120" y1="741" x2="148" y2="741" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/><text x="156" y="744" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Call</text>
-<line x1="216" y1="741" x2="244" y2="741" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow)"/><text x="252" y="744" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Device completion</text>
-<line x1="376" y1="741" x2="404" y2="741" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/><text x="412" y="744" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">The two commit points: visible, then durable</text>
-<rect x="660" y="732" width="4" height="18" fill="rgba(45,49,66,0.06)" stroke="#4f5d75" stroke-width="0.8"/><text x="672" y="744" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">commit().await in progress</text>
+<line x1="40" y1="764" x2="960" y2="764" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/><text x="40" y="784" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+<line x1="120" y1="781" x2="148" y2="781" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/><text x="156" y="784" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Call</text>
+<line x1="216" y1="781" x2="244" y2="781" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow)"/><text x="252" y="784" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Device completion</text>
+<line x1="376" y1="781" x2="404" y2="781" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/><text x="412" y="784" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">The two commit points: visible, then durable</text>
+<rect x="660" y="772" width="4" height="18" fill="rgba(45,49,66,0.06)" stroke="#4f5d75" stroke-width="0.8"/><text x="672" y="784" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">commit().await in progress</text>
     </svg>
     </div>
   </div>

@@ -11,6 +11,10 @@ code? Read [`architecture.md`](architecture.md) and
 - [3. The rules of the code](#3-the-rules-of-the-code)
   - [A common mistake](#a-common-mistake)
 - [4. Tests](#4-tests)
+  - [4.1 The tools](#41-the-tools)
+  - [4.2 What a change should bring](#42-what-a-change-should-bring)
+  - [4.3 The usual crash test](#43-the-usual-crash-test)
+  - [4.4 Names](#44-names)
 - [5. Writing docs](#5-writing-docs)
 - [6. Good first steps](#6-good-first-steps)
 
@@ -33,7 +37,7 @@ cargo test --workspace --all-features
 | One thing per commit, with its test | The first commit of a feature is its simplest shape |
 | Docs move with the code | A commit that changes the design updates [`design.md`](design.md) in the same commit |
 | The plan is kept true | If a decision in [`plan.md`](plan.md) changes, change the plan too |
-| Measure before and after | A performance change comes with its numbers, as in `design.md` sections 18 to 34 |
+| Measure before and after | A performance change comes with its numbers, as in `design.md` from section 18 on |
 | No AI attribution in commit messages | No `Co-Authored-By` trailer or "generated with" line |
 
 Open work and its order: [`plan-next.md`](plan-next.md).
@@ -50,7 +54,7 @@ should fail; if none does, add the test.
 | **The device owns its buffers** | Buffers go into `read_at` / `write_at` by value. The cache holds `D::Buf` directly | The type system |
 | **Zero-copy budget** | Reads and device traffic copy nothing. No new allocation on a cached read | `bt-alloc-test` |
 | **No runtime dependency** | No spawn, no thread, no `dyn` device, no tokio types in public APIs | Review |
-| **Nothing read from the device may panic** | Validate first; return `Corrupt` | Fuzz tests of pages, deltas, log units |
+| **Nothing read from the device may panic** | Validate first; return `Corrupt` | Fuzz tests of pages, deltas, batches, root slots, log units |
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
 | **No `unsafe` in the base crates** | Only `bt-uring` and `bt-alloc-test` may use it | Workspace lints |
 | **The crate split** | `bt-tree` and `bt-wal` must not know each other | `Cargo.toml` of each crate |
@@ -79,6 +83,8 @@ loop {
 
 ## 4. Tests
 
+### 4.1 The tools
+
 | Tool | Where | What it checks |
 |---|---|---|
 | Simulated device | `bt_io::sim::SimDevice` | Every write can be a crash point: `crash_at_write(n)`, `lose_write(n)`, `flip_byte` |
@@ -87,7 +93,9 @@ loop {
 | Simulated clock | `bt_io::sim::SimClock` | Timers and triggers without real time |
 | Whole-tree checker | `Tree::check`, `Store::check` | Key order, every page reached once, the bitmap equals what is reachable |
 | Counting allocator | `crates/bt-alloc-test` | The allocation budget |
-| Fuzz-style tests | In `page.rs`, `delta.rs`, `bt-wal/src/tests.rs` | Damaged bytes never panic |
+| Fuzz-style tests | In `page.rs`, `delta.rs`, `batch.rs`, `meta.rs`, `bt-wal/src/tests.rs` | Damaged bytes never panic |
+
+### 4.2 What a change should bring
 
 What a new feature should bring:
 
@@ -99,6 +107,8 @@ What a new feature should bring:
 | Something on the read path | Check the allocation count in `bt-alloc-test` |
 | A performance change | The benchmark before and after, in `design.md` |
 
+### 4.3 The usual crash test
+
 The usual crash test, in words:
 
 ```
@@ -109,6 +119,8 @@ The usual crash test, in words:
      check() passes, and the store works on
 ```
 
+### 4.4 Names
+
 Test names are sentences: `a_committed_batch_survives_a_restart_without_a_checkpoint`.
 Run one by a part of its name: `cargo test -p bt-kv survives_a_restart`.
 
@@ -118,7 +130,7 @@ Run one by a part of its name: `cargo test -p bt-kv survives_a_restart`.
 |---|---|
 | Simple English, short paragraphs | "A page that was written is never written again in place." |
 | A table or a diagram before prose | Most sections of `design.md` |
-| Say why, not only what | The "Why" column of the rule tables |
+| Say why, not only what | The "Why" column of the rule tables in `design.md` |
 | Give numbers with their conditions | "One run, on one machine" |
 
 Diagrams: `docs/diagrams/*.html` are the sources. `.svg` and `.png` are
@@ -130,5 +142,5 @@ exported from them and committed next to the source.
 |---|---|
 | Learn the code | The reading tour in [`code-map.md`](code-map.md) section 4 |
 | See the engine run | `cargo run --release -p bt-kv --example bench` |
-| Add a backend | Implement `Device`; `bt-io/src/file.rs` is the model. The store's tests can then run on it, as they do in `bt-uring` |
+| Add a backend | Implement `Device`; `crates/bt-io/src/file.rs` is the model. The store's tests can then run on it, as they do in `bt-uring` |
 | Pick up open work | [`plan-next.md`](plan-next.md), and "partly" or "put off" rows in `plan.md` section 7a |

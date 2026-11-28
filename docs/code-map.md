@@ -1,7 +1,7 @@
 # Code map
 
 Which file does what, and an order to read them in. Made from a
-knowledge graph of the code base (378 nodes, 895 edges) and checked
+knowledge graph of the code base (439 nodes, 1,115 edges) and checked
 against the source.
 
 ## Contents
@@ -15,6 +15,8 @@ against the source.
   - [3.4 `bt-kv`](#34-bt-kv)
   - [3.5 Outside the split](#35-outside-the-split)
 - [4. A reading tour](#4-a-reading-tour)
+  - [4.1 The stops](#41-the-stops)
+  - [4.2 The path](#42-the-path)
 - [5. Where do I look for ...?](#5-where-do-i-look-for-)
 - [6. The knowledge graph](#6-the-knowledge-graph)
 
@@ -24,17 +26,19 @@ against the source.
  Cargo.toml                    the workspace: six crates, lints, edition 2024
  crates/
    bt-io/src/                  I/O foundation: depends on nothing
+     lib.rs                      re-exports
      device.rs                   Device, IoBuf, Geometry, Error
      clock.rs                    Clock
      slice.rs                    Slice: a block range as a device
      event.rs                    Event: "something changed, look again"
      crc.rs                      crc32c
-     file.rs                     FileDevice: a plain file, blocking
+     file.rs                     FileDevice: a plain file, blocking; fill
      sim.rs                      SimDevice, SimClock, Executor, Rng: the test harness
    bt-wal/src/
      lib.rs                      Wal: the log ring
      tests.rs
    bt-tree/src/
+     lib.rs                      re-exports
      page.rs                     the slotted page
      core.rs                     Core: every step that does not wait
      core/scan.rs                Cursor, one scan step, predecessor
@@ -51,6 +55,7 @@ against the source.
    bt-kv/examples/               the benchmark, on the simulated device
    bt-uring/src/lib.rs           UringDevice, AlignedBuf, Options, Durability
    bt-uring/examples/            the benchmark, on a file or drive
+   bt-alloc-test/src/lib.rs      empty: the crate is its tests
    bt-alloc-test/tests/budget.rs allocation counts
  bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the workspace)
  docs/                         plan, design, and these guides
@@ -59,19 +64,28 @@ against the source.
 
 ## 2. Layers
 
-| Layer | Files | Role |
-|---|---|---|
-| Key-value engine | `bt-kv/src/lib.rs` | The only place that knows both the tree and the log |
-| B+tree and page cache | `bt-tree/src/*` (11 files) | Pages, cache, operations, checkpoint images |
-| Write-ahead log | `bt-wal/src/lib.rs` | Opaque records in a ring |
-| I/O foundation | `bt-io/src/*` (8 files) | Traits and the simulator |
-| io_uring backend | `bt-uring/src/lib.rs` | The device for real drives |
-| Tests and benchmarks | `tests.rs` files, `bt-alloc-test`, examples, `bench/` | Proof and numbers |
-| Build and CI | manifests, `rustfmt.toml`, `ci.yml` | |
-| Documentation | `docs/`, `CLAUDE.md` | |
+A layer uses only the layers below it. What each crate is for and what
+it may depend on: [`architecture.md`](architecture.md) section 1.
+
+```
+ +---------------------------------------------------------------+
+ | Key-value engine        bt-kv/src/lib.rs                      |   knows the tree AND the log
+ +-------------------------------+-------------------------------+
+ | B+tree and page cache         | Write-ahead log               |   do not know each other
+ | bt-tree/src/*  (11 files)     | bt-wal/src/lib.rs             |
+ +-------------------------------+-------------------------------+
+ | I/O foundation          bt-io/src/*  (8 files)                |   traits, simulator, file device
+ +---------------------------------------------------------------+
+ | io_uring backend        bt-uring/src/lib.rs                   |   one more Device, for real drives
+ +---------------------------------------------------------------+
+
+ beside them:  tests.rs files, bt-alloc-test, examples, bench/      proof and numbers
+               manifests, rustfmt.toml, ci.yml                      build and CI
+               docs/, CLAUDE.md                                     documentation
+```
 
 Unit tests of `bt-io` and `bt-tree` sit in a `mod tests` at the end of
-each file.
+most files. The tests of `core.rs` are in `tree.rs`.
 
 ## 3. File by file
 
@@ -84,21 +98,21 @@ each file.
 | `slice.rs` | 60 | `Slice<D>` | Starts at block 0; refuses a transfer that leaves its range |
 | `event.rs` | 55 | `Event`, `Wait` | A waiter always checks its condition again, so a wake cannot be missed |
 | `crc.rs` | 30 | `crc32c` | Wraps the `crc32c` crate |
-| `file.rs` | 115 | `FileDevice` | The reference `Device`; `sync` is `fdatasync` |
+| `file.rs` | 155 | `FileDevice`, `fill` | The reference `Device`; `sync` is `fdatasync`. `fill` writes a new file once, in full |
 | `sim.rs` | 645 | `SimDevice`, `SimClock`, `Executor`, `Rng`, `block_on` | `crash_at_write`, `lose_write`, `flip_byte`, `restart`, `stats` |
 
 ### 3.2 `bt-tree`
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `page.rs` | 1,050 | `search`, `route`, `insert_leaf`, `insert_child`, `remove`, `split`, `seal`, `validate`, `ChildRef` | Plain functions over `&[u8]`. After `validate` returns `Ok`, no accessor can panic |
-| `core.rs` | 2,050 | `Core`, `Frame`, `Want`, `Base`, `Ckpt` | The heart. See the table below |
+| `page.rs` | 1,285 | `search`, `route`, `insert_leaf`, `insert_child`, `remove`, `split`, `seal`, `validate`, `ChildRef` | Plain functions over `&[u8]`. After `validate` returns `Ok`, no accessor can panic |
+| `core.rs` | 2,215 | `Core`, `Frame`, `Want`, `Stop`, `PageState`, `Base`, `Ckpt` | The heart. See the table below |
 | `core/scan.rs` | 135 | `Cursor`, `Core::scan_leaf`, predecessor | A cursor is a key |
-| `tree.rs` | 2,400 | `Tree`, `Config` | Half of the file is tests. `make_available` turns a `Want` into a read or a wait |
+| `tree.rs` | 2,595 | `Tree`, `Config` | Two thirds of the file are tests. `make_available` turns a `Want` into a read or a wait |
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
-| `delta.rs` | 445 | the changes of a delta entry, delta page: `apply`, `merge`, parse | Device content: errors, never panics |
+| `delta.rs` | 445 | The changes of a delta entry and the delta page: `apply`, `merge`, `entries` (parse a page), `append`, `seal` | Device content: errors, never panics |
 | `meta.rs` | 265 | root slot, chain pages (bitmap, its change lists, delta directory) | Versioned and checksummed, with feature bits |
-| `alloc.rs` | 250 | the bitmap | One bit per page, a search hint, a free count; the words that changed, and a bitmap given as those words (`Changes`) |
+| `alloc.rs` | 405 | the bitmap | One bit per page, a search hint, a free count; the words that changed, and a bitmap given as those words (`Changes`) |
 | `addr.rs` | 65 | `AddrMap`, `AddrSet` | A cheap hasher for page addresses |
 | `error.rs` | 45 | `Error` | |
 
@@ -132,23 +146,23 @@ And in `tree.rs`:
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `lib.rs` | 505 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room` |
+| `lib.rs` | 505 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
 | `tests.rs` | 240 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
 
 ### 3.4 `bt-kv`
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `lib.rs` | 560 | `Store`, `Config`, `Stats`, `Error` | `create`, `open`, `commit_with`, `checkpoint_now`, `run`, the reads |
-| `tests.rs` | 635 | | Model tests, a crash at every write, back-pressure, the checkpoint hook |
-| `examples/common/mod.rs` | 285 | `bench`, `Runner` | The benchmark, for any device and executor |
+| `lib.rs` | 675 | `Store`, `Config`, `Stats`, `Error` | `create`, `open`, `commit_with`, `checkpoint_now`, `run`, the reads |
+| `tests.rs` | 780 | | Model tests, a crash at every write, back-pressure, the checkpoint hook |
+| `examples/common/mod.rs` | 310 | `bench`, `Runner` | The benchmark, for any device and executor |
 | `examples/bench.rs` | 45 | | Runs it on the simulated device |
 
 ### 3.5 Outside the split
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `bt-uring/src/lib.rs` | 985 | `UringDevice`, `AlignedBuf`, `Options`, `Durability` | Buffered or direct I/O, FUA, a registered arena, `wait` and `poll` |
+| `bt-uring/src/lib.rs` | 1,090 | `UringDevice`, `AlignedBuf`, `Options`, `Durability` | Buffered or direct I/O, FUA, a registered arena, `wait` and `poll` |
 | `bt-uring/examples/bench_uring.rs` | 155 | `WallClock`, a small executor | The benchmark on a real file or drive |
 | `bt-alloc-test/tests/budget.rs` | 140 | a counting global allocator | Reads allocate nothing; a commit a small fixed number |
 
@@ -156,6 +170,8 @@ And in `tree.rs`:
 
 Fifteen stops, bottom-up after a first look at the top. Each builds on
 the ones before.
+
+### 4.1 The stops
 
 | # | Stop | Files | What to look for |
 |---|---|---|---|
@@ -168,14 +184,36 @@ the ones before.
 | 7 | The page | `bt-tree/src/page.rs` | One layout for memory and device; `validate` |
 | 8 | The core that never waits | `bt-tree/src/core.rs`, `core/scan.rs` | `Want`, `touch`, `apply`, `freeze`. No function awaits |
 | 9 | The async tree | `bt-tree/src/tree.rs` | The loop: step, load on `Want`, step again |
-| 10 | Formats | `bt-tree/src/batch.rs`, `delta.rs`, `meta.rs`, `alloc.rs` | What a batch, a delta page and a root slot look like in bytes |
+| 10 | Formats | `bt-tree/src/batch.rs`, `delta.rs`, `meta.rs`, `alloc.rs`, `docs/disk-format.md` | What a batch, a delta page and a root slot look like in bytes |
 | 11 | The log | `bt-wal/src/lib.rs` | Units, the chain of checksums, `durable` |
 | 12 | Commit, checkpoint, recovery | `bt-kv/src/lib.rs` again | `commit_with`, `checkpoint_now`, `open`: the order of writes |
 | 13 | Proof | `bt-kv/src/tests.rs`, `bt-alloc-test/tests/budget.rs` | Model tests, a crash at every write, allocation counts |
 | 14 | Real devices | `bt-io/src/file.rs`, `bt-uring/src/lib.rs` | The same engine on a file and on io_uring |
 | 15 | CI and what is next | `.github/workflows/ci.yml`, `docs/plan-next.md` | |
 
+### 4.2 The path
+
 A short path for someone in a hurry: stops 3, 8, 9 and 12.
+
+```
+  1 design -> 2 layers -> 3 Store (skim)
+                              |
+       +----------------------+
+       v
+  4 device, clock -> 5 small blocks -> 6 simulator          bt-io
+       |
+       v
+  7 page -> 8 core -> 9 async tree -> 10 formats            bt-tree
+       |
+       v
+  11 log                                                    bt-wal
+       |
+       v
+  12 Store again: commit, checkpoint, recovery              bt-kv
+       |
+       v
+  13 proof -> 14 real devices -> 15 CI, what is next
+```
 
 ## 5. Where do I look for ...?
 
@@ -194,7 +232,9 @@ A short path for someone in a hurry: stops 3, 8, 9 and 12.
 | How does group commit work? | `Wal::durable` |
 | How does replay find the end of the log? | `Wal::open`, `read_unit` |
 | How does eviction choose a page? | `Core::evict_one` |
-| Where are checkpoint triggers? | `Store::wants_checkpoint`, `Store::run` |
+| Where are checkpoint triggers? | `Store::wants_checkpoint`, `Store::run`, `Config::check` |
+| What makes a commit wait? | The loop in `Store::commit_with` |
+| Where is a new file written in full? | `bt_io::file::fill` |
 | How is a crash injected in a test? | `SimDevice::crash_at_write` |
 | How do I check a whole tree? | `Store::check`, `Core::check` |
 
@@ -202,5 +242,5 @@ A short path for someone in a hurry: stops 3, 8, 9 and 12.
 
 The graph behind this map is in `.understand-anything/knowledge-graph.json`
 (a local file, made by the `understand-anything` tool). With that tool
-installed, `/understand-dashboard` shows it as an interactive map with
-the tour above, and `/understand` brings it up to date after changes.
+installed, `/understand-dashboard` shows it as an interactive map with a
+tour close to the one above, and `/understand` brings it up to date after changes.

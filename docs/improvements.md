@@ -6,8 +6,8 @@ implementation, with measurements on a real NVMe drive.
 | Part | State |
 |---|---|
 | Research of the literature and of production engines | Done: [`research/btree-improvements-report.md`](research/btree-improvements-report.md) |
-| Five changes to the implementation, found by profiling | Done and measured: +8% to +30%. [`design.md`](design.md) section 35 |
-| The page size and the delta cap as settings | Measured: section 3 here, `design.md` 35.5 |
+| Five changes to the implementation, found by profiling | Done and measured: +7% to +30%. [`design.md`](design.md) section 35 |
+| The page size, the delta cap, the log size and the checkpoint shares as settings | Measured: section 3 here, `design.md` 35.5 and 38.1 |
 | A more generic on-disk format | **Built** as format 2: section 4 here, [`design.md`](design.md) section 36. Two parts of the proposal were left out, with the reason |
 | More candidates for the implementation | Ranked: section 5 here |
 
@@ -23,7 +23,15 @@ implementation, with measurements on a real NVMe drive.
   - [4.2 What was built: one break, then flags](#42-what-was-built-one-break-then-flags)
   - [4.3 What it gave](#43-what-it-gave)
 - [5. Candidates for the implementation](#5-candidates-for-the-implementation)
+  - [5.1 The list](#51-the-list)
+  - [5.2 The open ones](#52-the-open-ones)
+  - [5.3 Done or settled](#53-done-or-settled)
+  - [5.4 Left out](#54-left-out)
 - [6. Running the benchmark again](#6-running-the-benchmark-again)
+  - [6.1 The command](#61-the-command)
+  - [6.2 The variables](#62-the-variables)
+  - [6.3 A profile](#63-a-profile)
+  - [6.4 Cautions](#64-cautions)
 
 ## 1. How the work was done
 
@@ -99,7 +107,9 @@ and look up, so they are faster while the tree is in the cache.
 ### 3.2 Policy that is fixed in the code today
 
 None of these is on the device. Each could be a setting with no format
-change; the report gives what other engines use.
+change; the report gives what other engines use. The two shares that
+start a checkpoint were in this table; they are settings now (3.1,
+`design.md` 38).
 
 | Constant | Now | In | What other engines do |
 |---|---|---|---|
@@ -111,9 +121,6 @@ change; the report gives what other engines use.
 | Chains are folded above | 75% of the cap | `bt-tree` | |
 | A log unit is at most | 64 blocks | `bt-wal` | |
 | A commit waits for other commits | Never | `bt-wal` | PostgreSQL `commit_delay`; Bf-tree waits 1 ms |
-
-The first three matter most with a small cache: a cache of 4 925 pages
-makes a checkpoint for every 615 dirty pages, about a hundred a second.
 
 ## 4. A more generic on-disk format (format 2)
 
@@ -193,25 +200,50 @@ From the report's ranked list, put in order again by what the profile
 of this engine showed. "Source" is what papers measured on other
 engines; none of it is a promise here.
 
+### 5.1 The list
+
 | # | Candidate | Source | In this engine's profile | Format | Cost |
 |---|---|---|---|---|---|
 | 1 | A commit waits a little for others, as a setting | Log bytes fall as commits share a unit | The log writes 1.1 to 1.2 times the payload at 64 tasks, 2.2 to 2.8 at 8 | No | Low |
-| 2 | Policy as settings (3.2) | Guidance only | A hundred checkpoints a second with a small cache | No | Low |
-| 3 | Shortest separator at a leaf split; then a prefix in interior pages | +25% to +120% lookups, 1.2x to 3.5x fewer key bytes | Interior search was 15% of an in-cache run before section 35. What is left was not profiled again | Prefix: yes | Medium |
+| 2 | The rest of the policy as settings (3.2): thin and merge limits, delta limits, fold mark, log unit size, the share where a commit waits | Guidance only | Not measured | No | Low |
+| 3 | Shortest separator at a leaf split; then a prefix in interior pages | +25% to +120% lookups, 1.2x to 3.5x fewer key bytes | Interior search was 15% of an in-cache run before section 35. It was changed again with no format change (`design.md` 37.1) and not profiled since | Prefix: yes | Medium |
 | 4 | A 4-byte key head in each slot | +16% to +64% point operations in memory | `page::search` by itself was 19% of an in-cache run before section 35, about a third of it in leaves | Yes | Medium |
 | 5 | Keep the keys a leaf changed in one buffer, not one vector each | | `log_key` was 14% of the time in `malloc` | No | Low |
 | 6 | Interior pages reached by frame, not through the hash map | Hash table 10.7 ns against 1.8 ns for an access | `Core::resident` was 4% before section 35 | No | Low to medium |
 | 7 | More reads in flight for one batch | 16.5 K to 183 K transactions with 128 reads in flight | A batch loads its missing pages one after the other | No | Medium |
-| 8 | The checksum of a loaded page | | 9% with a small cache. It is the check that finds damage: keep it | | |
-| 9 | Free space saved by what changed (4.2) | ZFS: sync 37.6 s to 22.7 s | **Done** (`design.md` 36.1): half the tree bytes at 256 GiB with a small cache | Yes | |
-| 9a | The bitmap in memory: keep the changed words, not a copy and a comparison at every checkpoint | | **Done** (`design.md` 36.5): the rate at 256 GiB is the rate at 2 GiB | No | |
 | 10 | Changes of interior pages as deltas | Parents double to triple the bytes of a leaf that moves | Not measured apart | Yes | High |
+
+### 5.2 The open ones
+
+The open ones, by cost and by whether the format changes:
+
+| | No format change | Format change |
+|---|---|---|
+| Low cost | 1, 2, 5 | |
+| Low to medium | 6 | |
+| Medium | 7 | 3 (the prefix part), 4 |
+| High | | 10 |
+
+### 5.3 Done or settled
+
+Done or settled since the list was made:
+
+| # | Candidate | State |
+|---|---|---|
+| 2 | The two shares that start a checkpoint, as settings | **Done** (`design.md` 38): a quarter of the cache dirty gives 5% more uniform overwrites in the cache |
+| 8 | The checksum of a loaded page | Kept on purpose. It is 9% with a small cache, and it is the check that finds damage |
+| 9 | Free space saved by what changed (4.2) | **Done** (`design.md` 36.1): half the tree bytes at 256 GiB with a small cache |
+| 9a | The bitmap in memory: keep the changed words, not a copy and a comparison at every checkpoint | **Done** (`design.md` 36.5): the rate at 256 GiB is the rate at 2 GiB |
+
+### 5.4 Left out
 
 Left out by the evidence: block compression, per-key delta encoding,
 leaves with fingerprints, Bε-tree buffers, a buffer manager on `mmap`,
 a value log, another checksum.
 
 ## 6. Running the benchmark again
+
+### 6.1 The command
 
 ```sh
 # on the test machine; <drive> is overwritten: 2 GiB from its start
@@ -221,16 +253,26 @@ BT_TASKS=64 BT_ARENA_MB=256 BT_UPDATES=1000000 \
 echo "write back" > /sys/block/<nvme>/queue/write_cache
 ```
 
+### 6.2 The variables
+
 | Variable | For |
 |---|---|
-| `BT_PAGE_SIZE=4096 \| 8192 \| 16384` | The page size (new) |
+| `BT_PAGE_SIZE=4096 \| 8192 \| 16384 \| 32768` | The page size |
 | `BT_DELTA_CAP_MB=64` | The delta cap |
 | `BT_WORKLOAD=osd` | The OSD-shaped transaction |
-| `BT_STORE_GB=256` | The size of the device, and so of the bitmap (new) |
+| `BT_STORE_GB=256` | The size of the device, and so of the bitmap |
+| `BT_LOG_MB=1024` | The log ring |
+| `BT_CKPT_LOG_PCT`, `BT_CKPT_DIRTY_PCT`, `BT_CKPT_SECS` | What starts a checkpoint |
+
+All variables with their defaults: [`getting-started.md`](getting-started.md) section 9.
+
+### 6.3 A profile
 
 A profile of one run alone: start the benchmark, then
 `perf record -g -p <pid> -- sleep 8` while that run is going. Build with
 `RUSTFLAGS="-C force-frame-pointers=yes"` for the call stacks.
+
+### 6.4 Cautions
 
 Two cautions for anyone comparing numbers:
 
