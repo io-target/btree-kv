@@ -25,7 +25,7 @@ cargo run --release -p bt-kv --example bench
 cargo run --release -p bt-uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
-CI (`.github/workflows/ci.yml`) runs the first three. All must pass
+CI (`.github/workflows/ci.yml`) runs the first five. All must pass
 before a commit.
 
 ## Architecture
@@ -65,9 +65,9 @@ These come from `docs/plan.md` and must hold in every commit:
   buffers go into `read_at`/`write_at` by value and come back with the
   result. The page cache holds `D::Buf` directly.
 - **Zero-copy budget.** Reads and device traffic copy nothing. A written key
-  or value is copied exactly twice: into its page and into the WAL buffer. A
-  batch is encoded once, in WAL record format. Counting-allocator tests guard
-  this.
+  or value is copied three times: once into its batch, which is encoded once,
+  in WAL record format, and from there into its page and into the WAL buffer.
+  Counting-allocator tests guard this.
 - **No runtime dependency.** The engine is generic over `Device` and `Clock`
   (no `dyn`), never spawns a task or thread, and exposes `run()` for the
   caller to spawn. No tokio, glommio or monoio types in public APIs.
