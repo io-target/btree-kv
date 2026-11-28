@@ -36,7 +36,7 @@ store.get_with(b"fruit/apple", |v| v.len()).await?;   // zero copy
 | Zero-copy reads | A read hands you a slice that lies in the cached page |
 | Crash safety you can check | Every write point is a tested crash point, on a simulated device |
 | Low write cost | Logical log, group commit, leaf deltas, key prefix compression |
-| Code you can read | About 14,000 lines of Rust, `unsafe` forbidden in the engine crates |
+| Code you can read | About 13,000 lines of Rust, `unsafe` forbidden in the engine crates |
 
 ## Features
 
@@ -83,18 +83,22 @@ Open work is listed in [`plan-next.md`](plan-next.md).
 
 ## Speed
 
-Transactions per second on one NVMe drive, eight tasks committing, three
-puts of 200-byte values per transaction, next to the tree of ceph-rust
-that this engine was modelled on. From [`design.md`](design.md) section
-32.10; one machine, so read it as a shape, not a promise.
+Transactions per second on one NVMe drive, 64 tasks committing on one
+core, three puts of 200-byte values per transaction, next to the tree of
+ceph-rust that this engine was modelled on. One machine, so read it as a
+shape, not a promise.
 
 | Run | Cache | btree | ceph-rust |
 |---|---|---|---|
-| Create | larger than the tree | 440 K | 399 K to 532 K |
-| Overwrite, uniform | larger than the tree | 79 K | 74 K |
-| Overwrite, skewed | larger than the tree | 195 K | 188 K |
-| Overwrite, uniform | a quarter of the tree | 26 K | 16 K |
-| Overwrite, skewed | a quarter of the tree | 59 K | 43 K |
+| Create | larger than the tree | 502 K | 399 K to 532 K |
+| Overwrite, uniform | larger than the tree | 104 K | 74 K |
+| Overwrite, skewed | larger than the tree | 229 K | 188 K |
+| Overwrite, uniform | a quarter of the tree | 33 K | 16 K |
+| Overwrite, skewed | a quarter of the tree | 76 K | 43 K |
+
+The `btree` column is from [`design.md`](design.md) section 35.4, the
+ceph-rust column from section 32.10. Later sections (36 to 38) measure
+single changes on top of these.
 
 ## Documentation map
 
