@@ -148,8 +148,8 @@ The engine never opens a file or a drive. It is given a `Device` and a
  engine code                bt-io                       behind the trait
  -----------                -----                       ----------------
  read_at / write_at  --->   trait Device   <--- impl    SimDevice (tests)
- sync                                                   plain file      (later)
-                                                        io_uring        (later)
+ sync                                                   FileDevice      (section 6.4)
+                                                        UringDevice     (section 17)
  now / sleep         --->   trait Clock    <--- impl    SimClock (tests)
 ```
 
@@ -157,12 +157,13 @@ The engine never opens a file or a drive. It is given a `Device` and a
 
 | Item | Meaning |
 |---|---|
-| `Device::Buf` | The device's own buffer type. A backend that must use its own memory can |
+| `Device::Buf` | The device's own buffer type. A backend that must use its own memory can: registered or DMA memory |
 | `geometry()` | Block size, number of blocks, largest transfer in blocks |
 | `alloc(len)` | A zeroed buffer of `len` bytes |
 | `alloc_for_read(len)` | A buffer whose content is not defined: a read fills all of it (section 35) |
 | `read_at(block, buf)`, `write_at(block, buf)` | The buffer goes in by value and comes back with the result |
 | `sync()` | Returns when every completed write is on stable media |
+| `Device::view`, `IoBuf::into_shared` | Only with the feature `bytes`: section 26 |
 | `Clock::now()` | Time since a fixed origin, as a `Duration`. It never goes back |
 | `Clock::sleep(d)` | Returns once `d` has passed |
 
@@ -194,7 +195,8 @@ do.
 
 | Feature | What it does | Used to test |
 |---|---|---|
-| Every call is pending once | Other tasks get a turn before a call completes | Operations in flight |
+| Every read and write is pending once | Other tasks get a turn before the call completes. `sync` completes at once | Operations in flight |
+| `delay_up_to(n)` | A read or write stays pending for 1 to n polls, by the seed | Calls that complete out of order |
 | `crash_at_write(n)` | The n-th write is torn and fails; the device is dead from then on | Crash safety |
 | `lose_write(n)` | The n-th write reports success and stores nothing | Lost-write detection |
 | `flip_byte(block, offset)` | Changes one byte on the media | Checksum checks |
@@ -210,8 +212,8 @@ the device's seed. The same seed tears the same way.
 on, a sleep jumps time to its own end.
 
 `sim::block_on` runs one future on the calling thread and panics if it
-never completes. A real multi-task executor for tests comes with the
-commit that puts many operations in flight.
+never completes. `sim::Executor` runs several tasks in a seeded order
+(section 7).
 
 ## 2. `bt-tree`: the page
 
@@ -219,14 +221,16 @@ A page is one block-aligned image. The bytes in memory are the bytes on
 the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
 
 ```
- 0        4       6     7      8       10      12       14     16      24          32
- +--------+-------+-----+------+-------+-------+--------+------+-------+-----------+
- | crc    | magic | ver | kind | level | nslots| heap   | holes| lsn   | self_addr |
- +--------+-------+-----+------+-------+-------+--------+------+-------+-----------+
- 32
- +---------------------+ ... free gap ... +------------------------------------+
- | slots[nslots] u16 ->|                  |<- heap: entries, grows down         |
- +---------------------+                  +------------------------------------+
+ 0     4       6     7      8       9            10       12     14      16    24     32
+ +-----+-------+-----+------+-------+------------+--------+------+-------+-----+------+
+ | crc | magic | ver | kind | level | prefix_len | nslots | heap | holes | lsn | addr |
+ +-----+-------+-----+------+-------+------------+--------+------+-------+-----+------+
+   u32   u16     u8    u8     u8      u8           u16      u16    u16     u64   u64
+
+ 32          32 + prefix_len                               `heap`              page end
+ +-----------+----------------------+ ... free gap ... +------------------------------+
+ | prefix    | slots[nslots] u16 -> |                  | <- heap: entries, grows down |
+ +-----------+----------------------+                  +------------------------------+
 
  leaf entry:      klen u16 | vlen u16 | key | value
  interior entry:  klen u16 | key | child addr u64 | child crc u32
@@ -239,7 +243,7 @@ the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
 | Child reference | The child's address and the checksum its image must have |
 | Limits | Key up to 1/8 of a page. Key plus value up to a quarter page minus 32 bytes, so an insert always fits after one split |
 | Free space | A removed entry leaves a hole (`holes`), unless it was the lowest of the heap: then its bytes go back to the gap. An insert that needs the holes first moves the entries together |
-| Split | The upper half, by bytes, moves to an empty page. Both sides keep at least one entry |
+| Split | As a rule the upper half, by bytes, moves to an empty page. A key that continues a run of rising keys splits at its own place, so one side may be empty (section 32.1) |
 | Seal | Before a page is written: stamp its address and LSN, then set the checksum over bytes 4 to the end |
 | Prefix | Since page version 2 a leaf stores the first bytes that all its keys share once, between the header and the slots. See section 24 |
 
@@ -254,9 +258,8 @@ returns `Ok`, no accessor can panic on that page. A fuzz test damages
 pages at random, fixes the checksum, and reads every page that still
 passes.
 
-The checksum is CRC-32C, implemented in `bt-io` with a table (no
-dependency). It is the simple byte-at-a-time form; a faster one can
-replace it without a format change.
+The checksum is CRC-32C. `bt-io` takes it from the `crc32c` crate, which
+uses the CRC instructions of the CPU (section 31.1).
 
 ## 3. `bt-tree`: the tree in memory
 
@@ -279,7 +282,6 @@ replace it without a format change.
 - **Pages are linked by address.** A parent holds the address of a child,
   never a pointer. A descent looks each address up in `map`. A page that
   is not in memory is reported as a `Want`, and the call changes nothing.
-  (Until pages can be loaded from a device, every page is in memory.)
 - **No sibling links.** A page can move without touching its neighbours.
 
 | Operation | How |
@@ -287,7 +289,7 @@ replace it without a format change.
 | `get_with(key, f)` | Descend to the leaf, binary search, call `f` with the value in place. `get` returns a copy |
 | `put` | Descend and remember the path. Replace or insert in the leaf. If it does not fit: split the leaf, insert, and add the new page to the parent, which may split too. A split root gets a new root above it |
 | `del` | Remove the entry. If the leaf is now empty it is unlinked afterwards, in `finish` |
-| `finish` | Unlink empty leaves from their parents, and parents that become empty. A root with one child is dropped. A tree with no keys is one empty leaf |
+| `finish` | Unlink empty leaves from their parents, and parents that become empty. A root with one child is dropped. A tree with no keys is one empty leaf. It also tries to merge thin leaves (section 14) |
 
 Why unlinking waits for `finish`: removing a page changes where keys are
 routed. Doing it after the change, not inside it, means the way to a key
@@ -340,14 +342,16 @@ walking down its right edge.
 
 ## 5. Batches: all or nothing
 
-A `Batch` is a list of puts and deletes. It is encoded once, while the
-caller adds operations, in the form a log will store:
+A `Batch` is a list of puts, deletes and range deletes (section 13). It
+is encoded once, while the caller adds operations, in the form a log
+will store:
 
 ```
  payload_len u32 | payload | op | op | ...
 
- put:  1 | klen u32 | vlen u32 | key | value
- del:  2 | klen u32 | key
+ put:    1 | klen u32 | vlen u32 | key | value
+ del:    2 | klen u32 | key
+ range:  3 | start len u32 | end len u32 | start | end        (end is excluded)
 ```
 
 The payload is opaque bytes of the caller. `decode` reads the same bytes
@@ -391,9 +395,6 @@ phase never meets a missing page.
 Running a step again is safe because a step that wants a page has changed
 nothing. For a batch this is the prepare phase of section 5.
 
-So far `Tree` takes `&mut self`: one call at a time. The next step lets
-many calls be in flight.
-
 ### 6.2 Loading a page
 
 `Core::install` checks a page against what its parent says about it,
@@ -418,25 +419,23 @@ A page that was written is never written again in place.
    before:   root@3 -> P@7 -> L@12
    touch:    root moves to @40, P to @41, L to @42      (root first)
              root@40 names P@41, P@41 names L@42        all three dirty
-   flush:    write L@42, then P@41 with L's checksum, then root@40 with P's
+   checkpoint: seal L@42, then P@41 with L's checksum, then root@40 with P's; write all three
 ```
 
 | Rule | Why |
 |---|---|
 | A clean page gets a new address when it is first changed | The image at the old address stays valid |
 | Its parent is changed to name the new address | So the parent is dirty too, and so on up to the root |
-| The way from the root to any dirty page is dirty | A flush finds all dirty pages by walking down from the root |
-| A flush writes a child before its parent | The parent's entry needs the child's checksum |
+| The way from the root to any dirty page is dirty | A checkpoint finds all dirty pages by walking down from the root |
+| A checkpoint seals a child before its parent | The parent's entry needs the child's checksum. The writes themselves run many at once and end in any order (section 29) |
 
-Because addresses are fixed when a page becomes dirty, a flush moves no
-page: it only seals each page, puts its checksum into its parent, and
-writes it.
+Because addresses are fixed when a page becomes dirty, a checkpoint
+moves no page: it only seals each page, puts its checksum into its
+parent, and writes it.
 
-`Tree::flush` returns a `Root` (root page, height, first unused address).
-Until the caller stores that root somewhere durable, the tree of the
-previous flush is still whole on the device: a test opens it and checks
-it after a later flush. Addresses come from a simple counter for now, and
-old pages are not reused; the page allocator comes with the checkpoint.
+New addresses come from the bitmap (section 8.3). Until the root slot of
+a checkpoint is written, the tree of the previous checkpoint is still
+whole on the device (section 8).
 
 ### 6.4 A plain file as a device
 
@@ -472,7 +471,7 @@ write-through, `sync` mode, 64 tasks, arena), transactions a second:
 | A block device | Not touched: `create` is for files |
 | Not a method of `Device` | It is a step of making a file, done once before there is a device. A drive, SPDK or the simulator has nothing to do for it |
 
-On such a file the three modes of `bt-uring` (section 25) give, two runs
+On such a file the three direct-I/O modes of `bt-uring` (section 25) give, two runs
 each: create 435 K with `sync`, 488 K with `fua`, 477 K with
 `write-through`; uniform overwrites 80 K, 93 K and 93 K. So for a file,
 `Fua` is the mode to take: it is correct on any drive, since each write
@@ -509,9 +508,8 @@ look again". A waiter always re-checks its condition, so a spurious wake
 is harmless and a wake cannot be missed (the wait starts in the same step
 that found the condition false).
 
-**Flush and changes.** A flush must write the tree of one moment. For now
-a flush makes `apply` wait until it is done; reads go on. Checkpoints
-beside transactions (copy-before-write) will remove that wait.
+**Checkpoints and changes.** A checkpoint writes the tree of one moment
+while changes go on: section 11.
 
 **Testing interleavings.** `bt_io::sim::Executor` polls several tasks one
 at a time, in an order a seed decides; the simulated device makes every
@@ -534,7 +532,9 @@ A checkpoint makes the tree as it is now the durable one.
 
  root slot:    checkpoint number, root page (address, checksum), height,
                first bitmap page (address, checksum),
-               newest change list page (address, checksum), caller meta
+               first page of the newest change list (address, checksum),
+               delta directory (address, checksum), caller meta
+               (all fields: section 36.2 and disk-format.md 5.1)
 
  bitmap page:  own address, next bitmap page (address, checksum), bits
 ```
@@ -555,14 +555,16 @@ A checkpoint makes the tree as it is now the durable one.
 
 | Step | What is written | If a crash happens here |
 |---|---|---|
-| 1 | Dirty tree pages, children first, to addresses the previous checkpoint does not use | The previous checkpoint is whole |
+| 1 | Dirty tree pages, to addresses the previous checkpoint does not use. A child is sealed before its parent; the writes run many at once (section 29) | The previous checkpoint is whole |
+| 1a | Delta pages and their directory (section 19) | The same |
 | 2 | The change list of the bitmap, or the whole bitmap, also to free addresses | The same |
 | 3 | `sync` | The same |
 | 4 | The root slot | Torn: the previous slot wins. Whole: this checkpoint |
 | 5 | `sync`, then free the retired pages in memory | This checkpoint |
 
 `checkpoint_begin` does steps 1 to 3 and `checkpoint_end` does 4 and 5,
-so that a caller with a log can make the log durable in between.
+so that a caller with a log can make the log durable in between. The
+whole of it, with the store's part, is drawn in section 10.3.
 
 ### 8.3 When a page may be used again
 
@@ -580,8 +582,9 @@ So a page the durable tree uses is never overwritten, and after a crash
 the bitmap on the device is exactly the pages its tree uses.
 
 `Tree::check` verifies that too: every page marked in use is a root slot,
-a reachable tree page, a bitmap page, or a retired page, each exactly
-once.
+a reachable tree page, a page of the bitmap, of a change list or of the
+delta directory, a delta page, a retired page, or a page a running
+checkpoint waits to free, each exactly once.
 
 ### 8.4 Failure
 
@@ -625,6 +628,8 @@ record means.
 | `position_after(lsn)` | No | Where replay must start to deliver every record after `lsn` |
 | `release(position)` | No | Give the units before that position back to the ring |
 | `open(dev, id, start, f).await` | Yes | Replay from `start`: `f(lsn, bytes)` for each record, in order |
+| `create(dev, id)` | No | An empty log on a device region. Nothing is written |
+| `check_room(len)` | No | Would a record of `len` bytes fit? `Full` or `TooLarge` if not. A commit asks this before it changes the tree |
 
 An LSN is the number of a record: 1, 2, 3, ...
 
@@ -635,7 +640,7 @@ An LSN is the number of a record: 1, 2, 3, ...
 | A unit is one device write, and its checksum covers header and records | A torn unit is simply not a unit |
 | Each unit holds the first LSN it carries and the checksum of the unit before it | Replay follows this chain and stops at the first block that is not the next unit. Old bytes left in the ring can never be taken for it |
 | Every unit holds the log id | A log made by an earlier format of the same device is not replayed |
-| A unit never wraps around the ring's end | If it does not fit there, a pad unit fills the rest and the unit goes to block 0. Reading needs no second I/O |
+| A unit never wraps around the ring's end | If it does not fit there, a pad unit fills the rest and the unit goes to block 0. So a unit is always one run of blocks |
 | `append` fails with `Full` when the ring has no room | The caller makes a checkpoint and releases old units |
 | After a failed write the log takes nothing more | The caller must reopen |
 
@@ -674,8 +679,12 @@ once, into the device buffer of its unit, when the unit is written.
 `bt-kv` joins the tree and the log. Neither knows the other.
 
 ```
- one device:   | superblock | its copy | log ring ............ | tree: slot A | slot B | pages ... |
-                 block 0      a Slice                 a Slice
+ block:   0            1          2 ... 2+log_blocks-1      2+log_blocks ... the end
+        +------------+----------+-------------------------+------------------------------+
+        | superblock | its copy | log ring                | tree area                    |
+        +------------+----------+-------------------------+------------------------------+
+                                  a Slice: the log sees     a Slice: the tree sees pages
+                                  blocks 0..log_blocks      0 (slot A), 1 (slot B), 2 ...
 ```
 
 ### 10.1 Commit
@@ -685,6 +694,26 @@ once, into the device buffer of its unit, when the unit is written.
    step 1 (no await inside):   log has room?  -> apply the batch to the tree -> append it to the log
    step 2:                     wait until the log record is durable
    return its LSN
+```
+
+Before step 1 a commit may have to wait for a checkpoint (section 15.2).
+With those waits, the whole loop of `Store::commit_with` is:
+
+```mermaid
+flowchart TD
+    start(["commit(batch)"]) --> usable{"store usable?"}
+    usable -- no --> poisoned([Poisoned])
+    usable -- yes --> dirty{"half the cache<br/>is dirty pages?"}
+    dirty -- yes --> ckpt["checkpoint().await"]
+    ckpt --> usable
+    dirty -- no --> gate{"room in the log for the record?<br/>(asked again in every try)"}
+    gate -- yes --> load{"one step, no await:<br/>every page of the batch in memory?"}
+    load -- "no: read it (await)" --> gate
+    load -- yes --> apply["apply to the tree: VISIBLE<br/>append to the log -> LSN<br/>at_apply(lsn)"]
+    apply --> durable["wal.durable(lsn).await: DURABLE"]
+    durable --> ok(["Ok(lsn)"])
+    gate -- "no, and a checkpoint<br/>can release log" --> ckpt
+    gate -- "no, and it cannot:<br/>the batch is too large" --> full(["Log(Full) or Log(TooLarge)"])
 ```
 
 | Rule | How it is kept |
@@ -717,10 +746,32 @@ in flight, a crash at that moment loses it, and `durable` waits.
 
 | Step | What | Why in this order |
 |---|---|---|
-| 1 | `tree.checkpoint_begin()`: pages and bitmap; commits wait from here | The tree it writes is the tree after exactly the batches up to LSN `L` |
+| 1 | `tree.checkpoint_begin_with(hook, at_freeze)`: the freeze, then pages, delta pages and bitmap (steps 1 to 3 of section 8.2). `at_freeze` notes `L`, the last LSN, inside the freeze. Commits go on (section 11) | The tree it writes is the tree after exactly the batches up to LSN `L` |
 | 2 | `wal.durable(L)` | The checkpoint must never be ahead of the log |
-| 3 | `tree.checkpoint_end(meta)`: the root slot, with `L` and where replay starts | This is the commit point of the checkpoint |
+| 3 | `tree.checkpoint_end(meta)`: the root slot, with `L` and where replay starts (steps 4 and 5 of section 8.2) | This is the commit point of the checkpoint |
 | 4 | `wal.release(...)` | Only now may the log forget records up to `L` |
+
+```mermaid
+sequenceDiagram
+    participant S as Store
+    participant T as Tree
+    participant W as Wal
+    participant D as Device
+    S->>T: checkpoint_begin_with(hook, at_freeze)
+    rect rgb(230, 240, 255)
+    Note over S,T: the freeze: one step, no await
+    T->>S: at_freeze(): L = wal.last_lsn()
+    end
+    T->>D: tree pages, delta pages and directory,<br/>change list or bitmap, then sync
+    S->>W: durable(L).await
+    S->>T: checkpoint_end(meta: L, replay start)
+    T->>D: the root slot, then sync
+    Note over D: a crash before this write: the old checkpoint.<br/>After it: this one
+    S->>W: release(replay start)
+```
+
+If the log cannot be made durable, the store calls
+`tree.checkpoint_abort()` and is poisoned.
 
 ### 10.4 Recovery
 
@@ -752,8 +803,9 @@ replayed.
 - Five tasks commit while another makes checkpoints, for several seeds:
   the store, and the store after a restart, equal a model that applied
   the batches in LSN order.
-- A full log refuses a commit and changes nothing; after a checkpoint the
-  commit fits.
+- A commit that finds the log full waits for a checkpoint and does not
+  fail (section 15.2). Only a batch larger than the log can ever hold is
+  refused, and it changes nothing.
 
 ## 11. Checkpoints beside changes
 
@@ -798,9 +850,10 @@ the checksum too.
 | Given up after the freeze (they belong to this checkpoint's tree) | The next checkpoint is durable |
 | Got an address after the freeze and dropped before being written | At once |
 
-The bitmap of a checkpoint is a copy of the bitmap at its freeze,
-without the first row and with the pages it writes for the bitmap
-itself. So after a crash the bitmap on the device is exactly the pages
+The bitmap of a checkpoint shows the pages in use at its freeze, without
+the pages given up before the freeze (the first row of the table), and
+with the pages it writes for the bitmap itself. How it is kept without
+a copy: section 36.5. So after a crash the bitmap on the device is exactly the pages
 of that checkpoint's tree. (What is written of it: section 36.1.)
 
 ### 11.3 What still waits
@@ -856,9 +909,8 @@ commits follow while it is written.
   in is safe for `cache_pages / 2` installs, so a batch that finds more
   *different* pages missing than half the cache may lose the first before
   it has the last. It is refused with `BatchTooLarge` as soon as it has
-  missed that many, having changed nothing. (Before, it went round
-  `4 * cache_pages` times first.) A count of rounds stays as a second
-  guard, for a batch that other tasks keep pushing out.
+  missed that many, having changed nothing. A count of rounds
+  (`4 * cache_pages`) stays as a second guard, for a batch that other tasks keep pushing out.
 - `Tree::check` needs the whole tree in memory, so the limit does not
   apply while it runs.
 
@@ -957,7 +1009,7 @@ is dropped.
 
 It is best effort by design: a thin leaf whose neighbours are not in
 memory stays thin. In a test, deleting four of every five keys, spread
-evenly so that no leaf empties by itself, gives back over two thirds of
+evenly so that no leaf empties by itself, gives back more than half of
 the pages.
 
 ## 15. Background work, triggers and back-pressure
@@ -970,9 +1022,10 @@ return.
 
 ```
  run:  every 10 ms:
+         nothing committed since the last checkpoint?     -> nothing to do
          checkpoint_log_percent of the log ring in use?   -> checkpoint
          checkpoint_dirty_percent of the cache dirty?     -> checkpoint
-         checkpoint_interval passed and something changed -> checkpoint
+         checkpoint_interval passed?                      -> checkpoint
 ```
 
 | Trigger | Default | What it bounds |
@@ -1003,8 +1056,7 @@ again. So many commits waiting for room share one checkpoint.
 
 ### 15.4 Group commit
 
-Group commit is a property of the log (section 9.3): commits that arrive
-while a unit is being written go out together in the next unit.
+Group commit is a property of the log: section 9.3.
 
 ### 15.5 Tests
 
@@ -1031,9 +1083,9 @@ the store. It is a crate of its own because a global allocator needs
 | A scan of 20,000 entries | at most 8 (its cursor) |
 | A commit of one put | at most 12, the same for a store of 2,000 and of 40,000 keys |
 
-A written key or value is copied three times: into the batch, from the
-batch into its page, and from the batch into the device buffer of its log
-unit. Reads copy nothing: the closure gets slices that lie in the page.
+A written key or value is encoded once into the batch, and then copied
+twice: from the batch into its page, and from the batch into the device
+buffer of its log unit. Reads copy nothing: the closure gets slices that lie in the page.
 
 ## 17. `bt-uring`: a device on io_uring
 
@@ -1052,12 +1104,14 @@ io_uring. It is the backend for real use on Linux.
 | Calls in flight | Each is one request in the ring; the kernel completes them in any order |
 | Who owns the buffer | The device, while the request is in flight. A call that is dropped half-way leaves the buffer in its slot until the kernel is done with it |
 | A full ring | The call tries again at its next poll, after completions were taken |
-| Driving the ring | Every poll takes completions, so an executor that polls in a loop needs nothing more. An executor that sleeps until a waker fires calls `UringDevice::wait` when it has nothing to run |
+| Driving the ring | Every poll of a call after its first submits and takes completions, so an executor that polls in a loop needs nothing more. An executor that sleeps until a waker fires calls `UringDevice::wait` when it has nothing to run; one that never sleeps may call `UringDevice::poll` |
 | Durability | By default the file is opened without `O_DIRECT` and `sync` is an `fdatasync` through the ring. The engine calls it at its durability points. Direct I/O and the other modes: section 25 |
 
 This is the one engine crate with `unsafe`: where the request that points
-into the buffer is put in the ring, and in the aligned buffer of section
-25. It does not use the workspace lints.
+into the buffer is put in the ring, in the aligned buffer of section 25,
+in the arena of section 28 and where it is registered, and in the
+`posix_fadvise` call of `create_with`. It does not use the workspace
+lints.
 
 Tests: read back and reopen; 600 tasks in flight on a ring of 256
 entries; a dropped call; and the store itself, run and recovered on a
@@ -1083,6 +1137,9 @@ reads per update do not depend on the device. One run, on one machine:
 | Overwrite, uniform | a quarter of the tree | 658 | 1872 | 24609 | 37.4 | 2.08 |
 | Overwrite, skewed | a quarter of the tree | 658 | 1622 | 9498 | 14.4 | 0.61 |
 
+These are the numbers before leaf deltas. The ones of today are in
+sections 22.1, 32.4 and 35.4.
+
 What the numbers say:
 
 - **Creates are cheap.** New ids append, many commits share a page write:
@@ -1102,6 +1159,9 @@ What the numbers say:
 
 ## 19. Leaf deltas: the formats (17a)
 
+A number in brackets after a heading, here and below, is the item of
+[`plan-next.md`](plan-next.md) that the section builds.
+
 The first step of leaf deltas ([`plan-next.md`](plan-next.md) item 17).
 The tree does not use them yet.
 
@@ -1119,12 +1179,11 @@ The tree does not use them yet.
 | `apply` does the deletes first, then the puts | A full page can swap entries without overflowing on the way |
 | Changes that do not parse or do not fit are an error, never a panic | A delta page is device content |
 | A delta page is written once | An entry is never added to a page that is on the device |
-| Root slot version 2 names a delta directory (address, checksum, page count) | The directory will be a chain of pages in the format of the bitmap chain. A version 1 slot is read as "no delta pages"; a later version is refused |
+| Root slot version 2 names a delta directory (address, checksum, page count) | The directory will be a chain of pages in the format of the bitmap chain. At that time a version 1 slot was read as "no delta pages". Since section 36.2 the slot is version 3 and every other version is refused |
 
 Tests: applying random net changes to a leaf equals a model; a full page
 swaps an entry; fuzzed changes and fuzzed delta pages never panic; a
-delta page is accepted only as the page that was named; a version 1 slot
-opens.
+delta page is accepted only as the page that was named.
 
 ## 20. Leaf deltas: settling at the freeze (17b)
 
@@ -1136,7 +1195,7 @@ writes only the change, as a delta entry.
 | New state | Meaning |
 |---|---|
 | `base` of a frame | The version of the page on the device that the page in memory builds on: address, checksum, checkpoint number. Set when a page is installed and when a checkpoint writes it from memory. Lost when the page is copied aside for a running checkpoint |
-| `whole` | The page must be written whole. Set by a split, a merge, an unlink, a range delete, or a new child |
+| `whole` | The page must be written whole. Set by a split, a merge, an unlink, a range delete, a new child, or a fold (section 21.2) |
 | `log` | For a dirty leaf with a base: the keys that puts and deletes changed |
 | Chains | For each leaf version, its delta entries in order. All in memory, under `Config::delta_cap` (16 MiB by default; 0 turns deltas off) |
 
@@ -1153,23 +1212,44 @@ writes only the change, as a delta entry.
  otherwise: the checkpoint writes the page, as before
 ```
 
-"Fit" means: the entry is at most a quarter page, the chain at most half a
-page, all chains under the cap, the delta pages under their bound (four
-times the cap, and a sixteenth of the device), and the device not nearly
-full. Going back restores the parent's entry to exactly the base address
-and checksum, and takes the base address out of the retired set. All of
-this happens before the freeze copies the bitmap, so the checkpoint's
-bitmap is right.
+"Fit" means all of these (`Core::delta_room`):
 
-The entries are packed into delta pages. If the set of delta pages
+| What | Limit |
+|---|---|
+| The entry | At most a quarter page |
+| The chain with the entry | At most half a page |
+| All chains, with the entries of this freeze | At most `delta_cap` |
+| Delta pages | Fewer than four times the cap in pages, and than a sixteenth of the device |
+| Free pages | More than the reserve of a checkpoint plus 64 |
+
+Going back restores the parent's entry to exactly the base address and
+checksum, and takes the base address out of the retired set. All of this
+happens before the freeze takes the bitmap of the checkpoint (its
+changed words, section 36.5), so that bitmap is right.
+
+The entries are packed into delta pages: planned in the freeze, filled
+while the checkpoint writes (section 34.2). If the set of delta pages
 changed, a new directory is written too (a chain of pages in the format
 of the bitmap chain, named by the root slot).
+
+The life of one leaf, from this section and the next two:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Clean: installed, has a base
+    Clean --> Dirty: put or delete - new address, the key goes into the log of the leaf
+    Dirty --> Dirty: split, merge, range delete or fold - marked whole
+    Dirty --> Clean: freeze, it fits - a delta entry, back to the base address
+    Dirty --> Written: freeze, whole or no fit - the leaf is written
+    Written --> Clean: the write ended - this version is the new base. Its old chain dies when the root slot is durable
+    Clean --> [*]: evicted. A load applies the chain of its base again
+```
 
 ### 20.3 The rest of the life
 
 | Event | What happens |
 |---|---|
-| A checkpoint writes | Tree pages, then delta pages and directory, then the bitmap, then the root slot |
+| A checkpoint writes | Tree pages, then delta pages and directory, then the bitmap or its change list (section 36.1), then the root slot |
 | A leaf is loaded | Its base is checked against its parent; then the chain written for exactly that version is applied. A settled leaf is clean, so it can be evicted and loaded again |
 | A leaf version's address is freed | Its chain dies. A delta page with no live entry is retired |
 | Open | The directory and every delta page are read; entries of free addresses are skipped |
@@ -1238,8 +1318,9 @@ marked to be written whole, which ends its chain. There are two reasons
 |---|---|---|
 | The chains hold more than 75% of the cap | The longest first | Until the rest is under 75% again, at most 4096 per checkpoint |
 | The delta pages pass half their bound | The oldest first | At most 64 per checkpoint |
- The queue of chains to fold is built anew before each
-freeze, because chains die when a checkpoint ends.
+
+The queue of chains to fold is built anew before each freeze, because
+chains die when a checkpoint ends.
 
 ### 21.3 A bug this work found: a page that arrives too late
 
@@ -1270,8 +1351,8 @@ The benchmark now reports "chains not folded": 0 in every run.
 ## 22. Leaf deltas: the cap as a setting, and what it buys (17d)
 
 `delta_cap` is now a field of `bt_kv::Config` too, and the store hands it
-to its tree. 0 turns leaf deltas off. The default stays 16 MiB, the value
-ceph-rust uses per tree.
+to its tree. 0 turns leaf deltas off. `bt_tree::Config::DEFAULT` and the
+benchmark keep 16 MiB, the value ceph-rust uses per tree.
 
 ### 22.1 The benchmark with three caps
 
@@ -1371,7 +1452,8 @@ on the machine:
 **Still open.** 57 ms is better, not good. What is left is packing (the
 delta pages could be built in slices while the checkpoint writes) and the
 bookkeeping per leaf. The aim of under 10 ms is not met; it stays in
-[`plan-next.md`](plan-next.md) as 17f.
+[`plan-next.md`](plan-next.md) as 17f. (Section 34 took this up: the
+usual freeze is under 10 ms now, the longest is not.)
 
 ### 22.4 Tests
 
@@ -1390,7 +1472,7 @@ of the batches, so after a crash it can be built again: the state of the
 latest checkpoint plus the batches the log replays.
 
 For that to work, **the state in a checkpoint must be the state of
-exactly the batches in that checkpoint.** Two calls make it so:
+exactly the batches in that checkpoint.** Three calls make it so:
 
 | Call | What it gives |
 |---|---|
@@ -1470,10 +1552,12 @@ part that differs. A leaf now stores what all its keys share **once**.
  entry: klen | vlen | key | value            entry: klen | vlen | rest of the key | value
 ```
 
-A version 1 page is a version 2 page with a prefix of length 0, so old
-pages are read as they are. A page is stamped version 2 when it is
-written. Interior pages have no prefix; they get their own dense form in
-19b.
+A version 1 page is a version 2 page with a prefix of length 0, so
+`validate` reads both. A page is stamped version 2 when it is written.
+(Stores from before format 2 are not read at all: section 36.) Interior
+pages have no prefix. A dense form for them (19b) was put off after
+measuring; their search skips the shared start of the keys instead
+(section 37.1).
 
 ### 24.1 The rules
 
@@ -1596,7 +1680,8 @@ a change in the engine, not here.
 Buffers registered with the ring: section 28.
 
 Tests: every test of the crate runs in four modes (buffered; direct with
-`Sync`, `WriteThrough`, `Fua`), the store included; the buffer is
+`Sync`, `WriteThrough`, `Fua`; eight with the arena of section 28), the
+store included; the buffer is
 aligned and zeroed; modes that would lose writes, and blocks that are not
 whole sectors, are refused.
 
@@ -1639,7 +1724,7 @@ any executor (`crates/bt-kv/examples/common`), with two front ends:
 | Example | Device | Executor | Updates per second mean |
 |---|---|---|---|
 | `cargo run --release -p bt-kv --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
-| `cargo run --release -p bt-uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
+| `cargo run --release -p bt-uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB, or `BT_STORE_GB`) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
 
 Two things the real front end needed:
 
@@ -1661,7 +1746,8 @@ share log units. Numbers from a disk: section 30.
 **Found on the way.** `Tree::check` on a tree that is not in memory took
 500 seconds here: it starts its walk again after every page it loads, so
 its cost grows with the square of the tree. It is a tool for tests, and
-the benchmark no longer calls it, but it should load pages as it goes.
+the benchmark no longer calls it. (Section 33 made it load pages as it
+goes.)
 
 ## 28. A registered arena in `bt-uring` (20b)
 
@@ -1707,7 +1793,7 @@ runs in eight modes: the four of section 25, each without and with an
 arena. In the store's run the engine's requests are fixed ones whenever
 there is an arena.
 
-What it saves has not been measured yet.
+What it saves: measured in sections 31.1 and 32.6.
 
 ## 29. A checkpoint writes many pages at once
 
@@ -1792,7 +1878,7 @@ What they say:
 | Found | Sign | Fix |
 |---|---|---|
 | A checkpoint wrote one page at a time | 6 % CPU, two requests in flight, the disk 96 % busy | 32 writes in flight (section 29) |
-| The device made a system call at every poll of every waiting task | Seen in the code | `io_uring_enter` only when a new request is queued; completions are read from the memory the ring shares with the kernel. **No effect that this disk can show**: see below |
+| The device made a system call at every poll of every waiting task | Seen in the code | `io_uring_enter` only when a new request is queued (and once for a whole round since section 35.2); completions are read from the memory the ring shares with the kernel. **No effect that this disk can show**: see below |
 | Eight committing tasks cannot use a disk | With 10 ms for a log write and a flush, eight tasks make at most 800 commits a second | The benchmark takes `BT_TASKS` |
 
 ### 30.2 System time, and the registered arena
@@ -1907,7 +1993,7 @@ the checkpoints) costs 16.7 µs of CPU. The profile is flat:
 |---|---|---|
 | 6.1 | 37% | The kernel: `io_uring_enter`, the block layer, pinning the pages of direct I/O |
 | 4.1 | 25% | The tree: search and insert in pages 2.1, descent, apply, freeze and settle 2.0 |
-| 1.4 | 9% | CRC-32C, now with the CPU's instructions |
+| 1.4 | 8% | CRC-32C, now with the CPU's instructions |
 | 1.2 | 7% | `memcpy`, `memset`, `memcmp` |
 | 1.1 | 7% | `malloc` and `free` |
 | 0.5 | 3% | The log |
@@ -1919,6 +2005,10 @@ The single functions on top: the CRC 8%, `page::search` 6%,
 `Wal::check_room` 2.9%, `Core::freeze` 2.9%, `page::suffix` 2.9%.
 
 ### 31.3 ceph-rust on the same drive
+
+**Read 31.4 first.** The table here compares two different operations;
+31.4 measures the same ones on both engines. This section stays for the
+tool and the counts of tree calls.
 
 ceph-rust has no benchmark of its tree alone. The nearest thing is the
 store benchmark of `croit-flashstore-tool`, which runs the store in the
@@ -2043,7 +2133,7 @@ What this says:
   compare.
 - **The two wait in different ways.** ceph-rust's benchmark polls the
   device in a loop and never sleeps. Ours sleeps in `io_uring_enter` when
-  nothing is ready, which is 36% of our CPU as kernel time. The profile
+  nothing is ready, which is 37% of our CPU as kernel time. The profile
   of ceph-rust in this mode is therefore not comparable line by line.
 - The create run of ceph-rust differed between the two rounds of one
   process (399 K and 532 K), so its numbers move by that much.
@@ -2075,7 +2165,7 @@ key before it than with the key after it. This is ceph-rust's rule
 split in the middle.
 
 After a split at the key's place the key lies between the two pages and
-may go to either. `Core::put` sends it to the page with more room; if
+may go to either. `Core::put_in` sends it to the page with more room; if
 that is the right page, the separator is the key itself.
 
 Tests: one run, and three runs side by side, give leaves that are over
@@ -2143,7 +2233,8 @@ tree together.
 
 - **Bytes written are now at ceph-rust's level or under it** in every run
   but uniform overwrites of plain puts (6.2 KiB against 5.2 KiB).
-- **With the tree in memory we are 20% to 30% faster than before**, and
+- **With the tree in memory, plain puts are 20% to 30% faster than
+  before** (the OSD shape gains 5% to 27%), and
   ahead of ceph-rust in one run (uniform, OSD shape). ceph-rust still
   leads the others, by 1.2 to 2 times.
 - **The OSD shape with a small cache got slower** (28 K to 20 K, 52 K to
@@ -2353,7 +2444,7 @@ device, a usual freeze took 10 to 14 ms and the longest 25 ms:
 | Settle | 5 to 7 ms | For each dirty leaf: back to its base address, or stay to be written whole |
 | Clean delta pages | 2 to 3 ms | Take the live chains out of the emptiest delta pages |
 | Pack | 2 to 6 ms | Copy the entries into delta pages, sum them, write the directory |
-| The rest | 1 ms | The order of the pages to write, the copy of the bitmap |
+| The rest | 1 ms | The order of the pages to write, the copy of the bitmap (no copy since section 36.5) |
 
 ### 34.1 Cleaning looks only at the chains it needs
 
@@ -2387,7 +2478,7 @@ bytes.
 
 | Rule | Why it is safe |
 |---|---|
-| The addresses are given in the freeze | The bitmap copy of the checkpoint has them, as before |
+| The addresses are given in the freeze | The bitmap of the checkpoint has them, as before |
 | The bytes of an entry are taken from its chain when the page is filled | A chain keeps the changes of each entry in memory, and loses entries only when a checkpoint ends or in the next freeze. One checkpoint runs at a time |
 | The directory is built after the last delta page | It holds their checksums. Its addresses are known in the freeze, because their number follows from the number of delta pages |
 | The root slot is written after all of them | It names the head of the directory, which is known by then |
@@ -2424,7 +2515,7 @@ set, the chain, the parent). A freeze with 18 000 dirty leaves takes over
 A profile of each run of the benchmark, taken on its own with call
 stacks, on a Samsung 9100 PRO set to write-through (the machine and
 the settings of 32.10: `write-through`, arena, 64 tasks, one core; here
-with a million commits in each measured run). Each row of the table is
+with a million commits in each measured run, `BT_UPDATES=1000000`). Each row of the table is
 one thing the profile showed and what was done about it. No format
 changed.
 
@@ -2586,8 +2677,19 @@ A checkpoint that changed ten pages wrote all of them.
 | A run | 8 bytes: the first page in the low 48 bits, the count less one in the high 16 |
 | What a run means | "These bits are the other way round now". Not "taken" or "freed": so the lists can be applied in any order, and a list is the plain difference of two bitmaps |
 | A list | The runs where the bitmap of this checkpoint differs from the bitmap of the one before. Its pages are in use, so they are in it too |
-| Pages | The page format of the bitmap chain. A new list names the newest page of the lists before it |
+| Pages | The page format of the bitmap chain. The last page of a new list names the first page of the list before it |
 | A list or the whole bitmap? | A list, if all lists together then take no more pages than the bitmap. Else the whole bitmap, and the old bitmap and every list are given up |
+
+```mermaid
+flowchart TD
+    c["a checkpoint is ready to save its free space"] --> changed{"any bit changed?"}
+    changed -- no --> none([nothing is written])
+    changed -- yes --> first{"is there a whole bitmap<br/>on the device yet?"}
+    first -- no --> whole
+    first -- yes --> fits{"pages of all lists so far<br/>+ pages of the new list<br/><= pages of the bitmap?"}
+    fits -- yes --> list["write the new list;<br/>its last page names the list before it"]
+    fits -- no --> whole["write the whole bitmap;<br/>the old bitmap and every list are given up"]
+```
 
 | Bound | Value |
 |---|---|
@@ -2913,6 +3015,9 @@ pages in a cache of 65 536.
 | 256 MiB | 1/8 | 104 K | 5 920 | 258 K | 393 | 48 ms |
 | 1 GiB | 1/8 | 105 K | 5 990 | 270 K | 158 | 83 ms |
 | 1 GiB | 1/3 | 205 K | 322 | 283 K | 158 | 76 ms |
+
+The share is a whole percent in the code. In this table 1/8 is the
+fixed share from before this section, 1/4 is 25 and 1/3 is 33.
 
 With a cache of a quarter of the tree no row moved: 32 K to 33 K and
 75 K to 76 K transactions a second, about 5 250 and 2 440 tree bytes,
