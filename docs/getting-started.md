@@ -14,7 +14,13 @@ For the big picture see [`architecture.md`](architecture.md).
   - [5.2 Limits](#52-limits)
   - [5.3 Errors](#53-errors)
 - [6. Configuration](#6-configuration)
+  - [6.1 The fields](#61-the-fields)
+  - [6.2 When a checkpoint happens](#62-when-a-checkpoint-happens)
 - [7. A real drive: `bt-uring`](#7-a-real-drive-bt-uring)
+  - [7.1 Open a drive](#71-open-a-drive)
+  - [7.2 How a write becomes durable](#72-how-a-write-becomes-durable)
+  - [7.3 A store in a file](#73-a-store-in-a-file)
+  - [7.4 The executor](#74-the-executor)
 - [8. Your own device](#8-your-own-device)
 - [9. Benchmark knobs](#9-benchmark-knobs)
 
@@ -193,6 +199,8 @@ Nothing read from the device can make the engine panic.
 
 ## 6. Configuration
 
+### 6.1 The fields
+
 `page_size`, `log_blocks` and `id` are fixed when the device is
 formatted: an open with other values is refused. The other fields may
 change from one open to the next.
@@ -207,6 +215,8 @@ change from one open to the next.
 | `checkpoint_interval` | No | `run` makes a checkpoint after this time if something changed | 5 s |
 | `checkpoint_log_percent` | No | `run` makes a checkpoint when this share of the log is in use, 1 to 100 | `Config::LOG_SHARE`, 50 |
 | `checkpoint_dirty_percent` | No | ... or when this share of the cache is dirty pages, 1 to 50 | `Config::DIRTY_SHARE`, 25 |
+
+### 6.2 When a checkpoint happens
 
 When does a checkpoint happen? There are three ways in, and one
 checkpoint runs at a time:
@@ -234,6 +244,8 @@ checkpoint itself, only later than `run` would.
 
 ## 7. A real drive: `bt-uring`
 
+### 7.1 Open a drive
+
 ```rust
 use bt_kv::{Error, Store};
 use bt_uring::{Durability, Options, UringDevice};
@@ -247,6 +259,8 @@ let store = Store::create(dev.clone(), cfg).await?;
 // let store = Store::open(dev.clone(), cfg, |_, _| {}).await?;
 ```
 
+### 7.2 How a write becomes durable
+
 | `Durability` | For | `sync` does |
 |---|---|---|
 | `Sync` (default) | Any file, any drive | `fdatasync` |
@@ -255,12 +269,16 @@ let store = Store::create(dev.clone(), cfg).await?;
 
 Without direct I/O only `Sync` is accepted.
 
+### 7.3 A store in a file
+
 For a store in a file, make the file with
 `UringDevice::create_with(path, 4096, blocks, opts)` and take `Fua` with
 direct I/O. (`UringDevice::create` takes the default options: no direct
 I/O, `Sync`.) Both write the whole file once, which a file system needs
 before it is fast (about a second for each gigabyte). A file you made
 yourself must be written once too; `fallocate` is not enough.
+
+### 7.4 The executor
 
 You bring the executor. One that sleeps calls `UringDevice::wait` when it
 has nothing to run; one that never sleeps calls `UringDevice::poll`.

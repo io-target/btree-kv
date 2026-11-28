@@ -15,6 +15,8 @@ against the source.
   - [3.4 `bt-kv`](#34-bt-kv)
   - [3.5 Outside the split](#35-outside-the-split)
 - [4. A reading tour](#4-a-reading-tour)
+  - [4.1 The stops](#41-the-stops)
+  - [4.2 The path](#42-the-path)
 - [5. Where do I look for ...?](#5-where-do-i-look-for-)
 - [6. The knowledge graph](#6-the-knowledge-graph)
 
@@ -169,6 +171,8 @@ And in `tree.rs`:
 Fifteen stops, bottom-up after a first look at the top. Each builds on
 the ones before.
 
+### 4.1 The stops
+
 | # | Stop | Files | What to look for |
 |---|---|---|---|
 | 1 | The agreed design | `CLAUDE.md`, `docs/plan.md` | The crate split and the rules. Every later stop is one of them in code |
@@ -186,6 +190,8 @@ the ones before.
 | 13 | Proof | `bt-kv/src/tests.rs`, `bt-alloc-test/tests/budget.rs` | Model tests, a crash at every write, allocation counts |
 | 14 | Real devices | `bt-io/src/file.rs`, `bt-uring/src/lib.rs` | The same engine on a file and on io_uring |
 | 15 | CI and what is next | `.github/workflows/ci.yml`, `docs/plan-next.md` | |
+
+### 4.2 The path
 
 A short path for someone in a hurry: stops 3, 8, 9 and 12.
 

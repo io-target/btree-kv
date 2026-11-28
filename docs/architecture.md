@@ -7,17 +7,35 @@ says why each decision was made.
 ## Contents
 
 - [1. The crates](#1-the-crates)
+  - [1.1 Who depends on whom](#11-who-depends-on-whom)
+  - [1.2 What each crate does](#12-what-each-crate-does)
+  - [1.3 What the split forbids](#13-what-the-split-forbids)
 - [2. On the device](#2-on-the-device)
+  - [2.1 The layout](#21-the-layout)
+  - [2.2 What each part holds](#22-what-each-part-holds)
+  - [2.3 The format version](#23-the-format-version)
 - [3. The one rule: no change spans an `.await`](#3-the-one-rule-no-change-spans-an-await)
+  - [3.1 Two layers keep the rule](#31-two-layers-keep-the-rule)
+  - [3.2 A read that needs a page](#32-a-read-that-needs-a-page)
 - [4. The write path: a commit](#4-the-write-path-a-commit)
+  - [4.1 The steps of a commit](#41-the-steps-of-a-commit)
+  - [4.2 The rules a commit keeps](#42-the-rules-a-commit-keeps)
 - [5. The checkpoint](#5-the-checkpoint)
+  - [5.1 The steps of a checkpoint](#51-the-steps-of-a-checkpoint)
+  - [5.2 A crash during a checkpoint](#52-a-crash-during-a-checkpoint)
+  - [5.3 What keeps it cheap](#53-what-keeps-it-cheap)
 - [6. Recovery](#6-recovery)
 - [7. The read path](#7-the-read-path)
 - [8. Memory](#8-memory)
+  - [8.1 The page cache](#81-the-page-cache)
+  - [8.2 The life of a page](#82-the-life-of-a-page)
+  - [8.3 Pressure, and who answers](#83-pressure-and-who-answers)
 - [9. Failure model](#9-failure-model)
 - [10. Rules that hold in every commit](#10-rules-that-hold-in-every-commit)
 
 ## 1. The crates
+
+### 1.1 Who depends on whom
 
 ```mermaid
 graph TD
@@ -39,6 +57,8 @@ graph TD
 A solid arrow is a dependency in `Cargo.toml`. There is none between
 `bt-tree` and `bt-wal`.
 
+### 1.2 What each crate does
+
 | Crate | Job | Lines | `unsafe` |
 |---|---|---|---|
 | `bt-io` | The `Device` and `Clock` traits, `Slice`, `Event`, CRC-32C, simulated and file devices | 1,200 | forbidden |
@@ -48,6 +68,8 @@ A solid arrow is a dependency in `Cargo.toml`. There is none between
 | `bt-uring` | A device on io_uring | 1,100 | needed |
 | `bt-alloc-test` | A counting global allocator for the zero-copy tests | 140 | needed |
 
+### 1.3 What the split forbids
+
 **The split is the main design constraint.**
 
 - `bt-tree` does not know that `bt-wal` exists, and the other way round.
@@ -56,6 +78,8 @@ A solid arrow is a dependency in `Cargo.toml`. There is none between
   `Clock`, with no `dyn Device` and no `dyn Clock`.
 
 ## 2. On the device
+
+### 2.1 The layout
 
 ```
  one device, in blocks:
@@ -69,6 +93,8 @@ A solid arrow is a dependency in `Cargo.toml`. There is none between
    page 0   page 1
 ```
 
+### 2.2 What each part holds
+
 | Part | Holds | Written |
 |---|---|---|
 | Superblock | Magic, version, feature bits, block and page size, store id, where the log and the tree start, checksum. Block 1 is a copy | Once, at `create` |
@@ -81,6 +107,8 @@ A solid arrow is a dependency in `Cargo.toml`. There is none between
 
 A `Slice` makes a block range look like a device of its own. So the log
 and the tree could also live on two drives.
+
+### 2.3 The format version
 
 This is format 2: superblock version 2, root slot version 3, tree page
 version 2 with a header of 32 bytes.
@@ -106,12 +134,16 @@ thread. What keeps the tree correct is one rule.
                                            add R to P
 ```
 
+### 3.1 Two layers keep the rule
+
 The code is built around it. `bt-tree` has two layers:
 
 | Layer | File | May it await? | Its job |
 |---|---|---|---|
 | `Core` | `core.rs` | No | Every step on the pages in memory. A step finishes, or returns a `Want` (a page it needs) having changed nothing |
 | `Tree` | `tree.rs` | Yes | Run a step; on a `Want`, read the page, `install` it, run the step again |
+
+### 3.2 A read that needs a page
 
 ```mermaid
 sequenceDiagram
@@ -138,6 +170,8 @@ replace the `RefCell` in one place later.
 Details: [`design.md`](design.md) sections 6 and 7.
 
 ## 4. The write path: a commit
+
+### 4.1 The steps of a commit
 
 ```mermaid
 sequenceDiagram
@@ -173,6 +207,8 @@ is loaded, and the last time in the very step that applies. A
 batch that the log can never hold fails with `Log(Full)` or
 `Log(TooLarge)`.
 
+### 4.2 The rules a commit keeps
+
 | Rule | How it is kept |
 |---|---|
 | Apply order = LSN order = log order = replay order | The batch is appended in the same step that applied it |
@@ -192,6 +228,8 @@ others wait for. A usual freeze took 8 to 9 ms in the benchmark and the
 longest 20 ms ([`design.md`](design.md) 34.3). On the NVMe drive the
 longest was 21 to 28 ms with the 64 MiB log and up to 83 ms with a 1 GiB
 log (38.1): it grows with the number of dirty leaves.
+
+### 5.1 The steps of a checkpoint
 
 ```mermaid
 sequenceDiagram
@@ -225,11 +263,15 @@ A child is sealed before its parent, because the parent holds the
 child's checksum. The writes themselves end in any order: nothing names
 the new pages until the root slot is written.
 
+### 5.2 A crash during a checkpoint
+
 | If a crash happens | After restart |
 |---|---|
 | Before the root slot is written | The previous checkpoint is whole; the log replays the rest |
 | While the root slot is written (torn) | Its checksum fails; the other slot wins |
 | After | This checkpoint |
+
+### 5.3 What keeps it cheap
 
 Two ideas keep it cheap:
 
@@ -278,6 +320,8 @@ that address has the wrong checksum.
 
 ## 8. Memory
 
+### 8.1 The page cache
+
 ```
  page cache (cache_pages frames)
 
@@ -286,6 +330,8 @@ that address has the wrong checksum.
    dirty pages              cannot leave: their only copy is in memory
    delta chains             up to delta_cap bytes, applied to a leaf when it is loaded
 ```
+
+### 8.2 The life of a page
 
 The life of one page in the cache:
 
@@ -303,6 +349,8 @@ stateDiagram-v2
 
 Only a clean page can be evicted. A page that was just read is kept for
 a while, so a batch cannot lose a page it loaded a moment ago.
+
+### 8.3 Pressure, and who answers
 
 | Pressure | Who acts | Answer |
 |---|---|---|

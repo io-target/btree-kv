@@ -23,7 +23,15 @@ implementation, with measurements on a real NVMe drive.
   - [4.2 What was built: one break, then flags](#42-what-was-built-one-break-then-flags)
   - [4.3 What it gave](#43-what-it-gave)
 - [5. Candidates for the implementation](#5-candidates-for-the-implementation)
+  - [5.1 The list](#51-the-list)
+  - [5.2 The open ones](#52-the-open-ones)
+  - [5.3 Done or settled](#53-done-or-settled)
+  - [5.4 Left out](#54-left-out)
 - [6. Running the benchmark again](#6-running-the-benchmark-again)
+  - [6.1 The command](#61-the-command)
+  - [6.2 The variables](#62-the-variables)
+  - [6.3 A profile](#63-a-profile)
+  - [6.4 Cautions](#64-cautions)
 
 ## 1. How the work was done
 
@@ -192,6 +200,8 @@ From the report's ranked list, put in order again by what the profile
 of this engine showed. "Source" is what papers measured on other
 engines; none of it is a promise here.
 
+### 5.1 The list
+
 | # | Candidate | Source | In this engine's profile | Format | Cost |
 |---|---|---|---|---|---|
 | 1 | A commit waits a little for others, as a setting | Log bytes fall as commits share a unit | The log writes 1.1 to 1.2 times the payload at 64 tasks, 2.2 to 2.8 at 8 | No | Low |
@@ -203,6 +213,8 @@ engines; none of it is a promise here.
 | 7 | More reads in flight for one batch | 16.5 K to 183 K transactions with 128 reads in flight | A batch loads its missing pages one after the other | No | Medium |
 | 10 | Changes of interior pages as deltas | Parents double to triple the bytes of a leaf that moves | Not measured apart | Yes | High |
 
+### 5.2 The open ones
+
 The open ones, by cost and by whether the format changes:
 
 | | No format change | Format change |
@@ -211,6 +223,8 @@ The open ones, by cost and by whether the format changes:
 | Low to medium | 6 | |
 | Medium | 7 | 3 (the prefix part), 4 |
 | High | | 10 |
+
+### 5.3 Done or settled
 
 Done or settled since the list was made:
 
@@ -221,11 +235,15 @@ Done or settled since the list was made:
 | 9 | Free space saved by what changed (4.2) | **Done** (`design.md` 36.1): half the tree bytes at 256 GiB with a small cache |
 | 9a | The bitmap in memory: keep the changed words, not a copy and a comparison at every checkpoint | **Done** (`design.md` 36.5): the rate at 256 GiB is the rate at 2 GiB |
 
+### 5.4 Left out
+
 Left out by the evidence: block compression, per-key delta encoding,
 leaves with fingerprints, Bε-tree buffers, a buffer manager on `mmap`,
 a value log, another checksum.
 
 ## 6. Running the benchmark again
+
+### 6.1 The command
 
 ```sh
 # on the test machine; <drive> is overwritten: 2 GiB from its start
@@ -234,6 +252,8 @@ BT_TASKS=64 BT_ARENA_MB=256 BT_UPDATES=1000000 \
     taskset -c 4 target/release/examples/bench_uring /dev/disk/by-id/<drive> write-through
 echo "write back" > /sys/block/<nvme>/queue/write_cache
 ```
+
+### 6.2 The variables
 
 | Variable | For |
 |---|---|
@@ -246,9 +266,13 @@ echo "write back" > /sys/block/<nvme>/queue/write_cache
 
 All variables with their defaults: [`getting-started.md`](getting-started.md) section 9.
 
+### 6.3 A profile
+
 A profile of one run alone: start the benchmark, then
 `perf record -g -p <pid> -- sleep 8` while that run is going. Build with
 `RUSTFLAGS="-C force-frame-pointers=yes"` for the call stacks.
+
+### 6.4 Cautions
 
 Two cautions for anyone comparing numbers:
 
