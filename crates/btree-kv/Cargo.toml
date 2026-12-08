@@ -12,7 +12,17 @@ workspace = true
 [features]
 # Conversions between device buffers and `bytes::Bytes` without a copy, for callers that pass data to and from a network.
 bytes = ["dep:bytes"]
+# `uring::UringDevice`, a device on io_uring (Linux only). The one part of the crate with `unsafe` code.
+uring = ["dep:io-uring", "dep:libc"]
 
 [dependencies]
 crc32c = "0.6.8"
 bytes = { version = "1.9", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7", optional = true }
+libc = { version = "0.2", optional = true }
+
+[[example]]
+name = "bench_uring"
+required-features = ["uring"]

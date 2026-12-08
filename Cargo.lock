@@ -16,21 +16,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "bt-uring"
-version = "0.1.0"
-dependencies = [
- "btree-kv",
- "bytes",
- "io-uring",
- "libc",
-]
-
-[[package]]
 name = "btree-kv"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "io-uring",
+ "libc",
 ]
 
 [[package]]

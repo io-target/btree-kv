@@ -1,4 +1,4 @@
-//! The write-cost benchmark, for any device and any executor. See `bench.rs` here and in `bt-uring`.
+//! The write-cost benchmark, for any device and executor: `bench.rs` runs it in memory, `bench_uring.rs` on a drive.
 
 use btree_kv::io::sim::Rng;
 use btree_kv::io::{Clock, Device};

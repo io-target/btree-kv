@@ -1,18 +1,17 @@
 //! The write-cost benchmark of `btree-kv` on a real file or block device, through io_uring.
 //!
 //! ```text
-//! cargo run --release -p bt-uring --example bench_uring -- <path> [buffered|sync|write-through|fua]
+//! cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [buffered|sync|write-through|fua]
 //! ```
 //!
 //! `<path>` is created if it is not there, and **overwritten** if it is: 2 GiB from its start, or `BT_STORE_GB` gibibytes. The second argument
-//! says how writes become durable (see `bt_uring::Durability`); all but `buffered` use direct I/O. The default is
+//! says how writes become durable (see `btree_kv::uring::Durability`); all but `buffered` use direct I/O. The default is
 //! `sync`: direct I/O with an `fdatasync` at every durability point, which is right for any drive.
 
-#[path = "../../btree-kv/examples/common/mod.rs"]
 mod common;
 
-use bt_uring::{Durability, Options, UringDevice};
 use btree_kv::io::Clock;
+use btree_kv::uring::{Durability, Options, UringDevice};
 use common::{Runner, Task};
 use std::future::{Future, poll_fn};
 use std::path::PathBuf;

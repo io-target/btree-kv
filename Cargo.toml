@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/btree-kv", "crates/bt-alloc-test", "crates/bt-uring"]
+members = ["crates/btree-kv", "crates/bt-alloc-test"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/io-target/btree"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# `deny`, not `forbid`: the `uring` module of btree-kv allows it. Its lib.rs forbids it when that feature is off.
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]

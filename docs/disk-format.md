@@ -882,7 +882,7 @@ applies LSN 42 again.
 ## 9. The same run, traced
 
 What the block layer sees. The run of section 8 was repeated on a
-block device (a loop device over a file in memory) through `bt-uring`
+block device (a loop device over a file in memory) through `uring`
 with direct I/O. Two things differ: there is one more checkpoint, which
 had nothing to write, and the last commit is a single put.
 Every request to the device was traced with `bpftrace` on

@@ -2,8 +2,8 @@
 //! and skewed keys, with a cache larger than the tree and with a cache a quarter of it.
 //!
 //! It runs on the simulated device, which is memory: updates per second show CPU cost only. The bytes and the page
-//! reads per update do not depend on the device. The same benchmark on a real drive: the example `bench_uring` of
-//! `bt-uring`.
+//! reads per update do not depend on the device. The same benchmark on a real drive: the example `bench_uring`, with
+//! the feature `uring`.
 //!
 //! `cargo run --release -p btree-kv --example bench`
 

@@ -56,9 +56,9 @@ should fail; if none does, add the test.
 | **No runtime dependency** | No spawn, no thread, no `dyn` device, no tokio types in public APIs | Review |
 | **Nothing read from the device may panic** | Validate first; return `Corrupt` | Fuzz tests of pages, deltas, batches, root slots, log units |
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
-| **No `unsafe` in the engine** | Only `bt-uring` and `bt-alloc-test` may use it | Workspace lints |
+| **No `unsafe` in the engine** | Only the `uring` module and `bt-alloc-test` may use it | `lib.rs` forbids it without the feature `uring`; the workspace lints deny it everywhere else |
 | **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `crates/btree-kv/tests/layers.rs` |
-| **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` in `bt-uring`; `bytes` behind a feature | Review |
+| **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature | Review |
 
 ### A common mistake
 
@@ -142,5 +142,5 @@ exported from them and committed next to the source.
 |---|---|
 | Learn the code | The reading tour in [`code-map.md`](code-map.md) section 4 |
 | See the engine run | `cargo run --release -p btree-kv --example bench` |
-| Add a backend | Implement `Device`; `crates/btree-kv/src/io/file.rs` is the model. The store's tests can then run on it, as they do in `bt-uring` |
+| Add a backend | Implement `Device`; `crates/btree-kv/src/io/file.rs` is the model. The store's tests can then run on it, as `tests/uring.rs` does for io_uring |
 | Pick up open work | [`plan-next.md`](plan-next.md), and "partly" or "put off" rows in `plan.md` section 7a |

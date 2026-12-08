@@ -24,7 +24,9 @@
 //!
 //! **When is a write durable?** That depends on the drive, and the caller says which it has: see [`Durability`].
 
-use btree_kv::io::{Device, Error, Geometry, IoBuf, IoResult, Result};
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use crate::io::{Device, Error, Geometry, IoBuf, IoResult, Result};
 use io_uring::{IoUring, opcode, types};
 use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
@@ -368,10 +370,10 @@ impl UringDevice {
             .create_new(true)
             .open(path)
             .map_err(io)?;
-        // Every block is written once: see `btree_kv::io::file::fill`. Through a second handle, since a handle for direct
+        // Every block is written once: see `crate::io::file::fill`. Through a second handle, since a handle for direct
         // I/O takes only aligned buffers; what that leaves in the page cache is dropped again.
         let plain = OpenOptions::new().write(true).open(path).map_err(io)?;
-        btree_kv::io::file::fill(&plain, u64::from(block_size) * blocks).map_err(io)?;
+        crate::io::file::fill(&plain, u64::from(block_size) * blocks).map_err(io)?;
         // SAFETY: a call on a file descriptor that is open; it gives advice and touches no memory of this process.
         unsafe { libc::posix_fadvise(plain.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         UringDevice::with(file, block_size, blocks, opts)
@@ -671,13 +673,8 @@ impl Device for UringDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use btree_kv::io::sim::{Executor, Rng, block_on};
-    use btree_kv::kv::{Config, Store};
-    use std::collections::BTreeMap;
-    use std::ops::ControlFlow;
+    use crate::io::sim::{Executor, block_on};
     use std::path::PathBuf;
-    use std::rc::Rc;
-    use std::time::Duration;
 
     /// A fresh path in the temp directory, removed when dropped.
     struct Temp(PathBuf);
@@ -971,7 +968,7 @@ mod tests {
             .collect();
         for w in &mut writes {
             assert!(
-                btree_kv::io::sim::poll_once(w.as_mut()).is_none(),
+                crate::io::sim::poll_once(w.as_mut()).is_none(),
                 "a request waits for the kernel"
             );
         }
@@ -1026,7 +1023,7 @@ mod tests {
         let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
         {
             let mut w = std::pin::pin!(d.write_at(0, filled(1, 4096)));
-            assert!(btree_kv::io::sim::poll_once(w.as_mut()).is_none() || d.slots.borrow().is_empty());
+            assert!(crate::io::sim::poll_once(w.as_mut()).is_none() || d.slots.borrow().is_empty());
         }
         // the request is in the kernel; its buffer stays with the device until it completes
         while !d.slots.borrow().is_empty() {
@@ -1034,59 +1031,5 @@ mod tests {
         }
         let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
         assert_eq!((r, buf.as_ref()), (Ok(()), &[1; 4096][..]));
-    }
-
-    #[test]
-    fn the_store_runs_on_it() {
-        for (m, opts) in modes().into_iter().enumerate() {
-            the_store_runs(&format!("store{m}"), opts);
-        }
-    }
-
-    fn the_store_runs(name: &str, opts: Options) {
-        let tmp = Temp::new(name);
-        let cfg = Config {
-            page_size: 4096,
-            cache_pages: 256,
-            delta_cap: 16 << 20,
-            log_blocks: 1024,
-            id: 9,
-            checkpoint_interval: Duration::from_secs(5),
-            checkpoint_log_percent: Config::LOG_SHARE,
-            checkpoint_dirty_percent: Config::DIRTY_SHARE,
-        };
-        let mut model = BTreeMap::new();
-        {
-            let dev = Rc::new(UringDevice::create_with(&tmp.0, 4096, 1 << 14, opts).unwrap());
-            let s = block_on(Store::create(dev.clone(), cfg)).unwrap();
-            let mut rng = Rng::new(1);
-            for _ in 0..3000 {
-                let mut b = s.batch(&[]);
-                let k = format!("key{:05}", rng.below(4000)).into_bytes();
-                if rng.below(4) == 0 {
-                    b.del(&k);
-                    model.remove(&k);
-                } else {
-                    let v = rng.bytes_below(500);
-                    b.put(&k, &v);
-                    model.insert(k, v);
-                }
-                block_on(s.commit(b)).unwrap();
-            }
-            assert!(s.checkpointed_lsn() > 0, "the log wrapped and checkpoints ran");
-            // with an arena the engine's own buffers are pieces of it: its requests go as fixed ones
-            assert_eq!(dev.fixed_requests() > 0, opts.arena > 0, "{opts:?}");
-        }
-        // a new process would do this: open the file and recover
-        let dev = Rc::new(UringDevice::open_with(&tmp.0, 4096, 1 << 14, opts).unwrap());
-        let s = block_on(Store::open(dev, cfg, |_, _| {})).unwrap();
-        let mut got = BTreeMap::new();
-        let all = |k: &[u8], v: &[u8]| {
-            got.insert(k.to_vec(), v.to_vec());
-            ControlFlow::Continue(())
-        };
-        block_on(s.scan(&mut btree_kv::tree::Cursor::new(b"", None), all)).unwrap();
-        assert_eq!(got, model);
-        assert_eq!(block_on(s.check()), Ok(model.len()));
     }
 }

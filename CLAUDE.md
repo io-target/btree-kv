@@ -18,11 +18,11 @@ the rest, with open questions for the project owner.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings   # with the feature `bytes`; CI runs both
+cargo clippy --workspace --all-targets --all-features -- -D warnings   # with the features `bytes` and `uring`; CI runs both
 cargo test --workspace --all-features
 cargo test -p btree-kv a_crash_tears        # one test, by a part of its name
 cargo run --release -p btree-kv --example bench
-cargo run --release -p bt-uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
+cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
 CI (`.github/workflows/ci.yml`) runs the first five. All must pass
@@ -40,12 +40,17 @@ design constraint:
 | `wal` | A ring of opaque records on a device region | `io` |
 | `tree` | Pages, page cache, the seven operations, checkpoint images | `io` |
 | `kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
+| `uring` | A `Device` on io_uring; only with the feature `uring` (Linux) | `io`; no layer names it |
 
 `crates/btree-kv/tests/layers.rs` fails if a layer names one above it.
 
-Two more crates sit outside the engine and do not use the workspace lints,
-because each needs `unsafe`: `bt-uring` (the io_uring device) and
-`bt-alloc-test` (tests with a counting global allocator).
+`uring` is the one module with `unsafe`. Without the feature, `lib.rs`
+forbids `unsafe` in the whole crate; with it, `unsafe` is denied
+everywhere else. Its tests run only in the `--all-features` commands.
+
+One more crate sits outside the engine and does not use the workspace
+lints, because a counting global allocator needs `unsafe`:
+`bt-alloc-test`.
 
 Inside `tree`, `core.rs` holds every step that does not wait and
 `tree.rs` is the async layer that loads pages and runs a step again.
@@ -81,7 +86,8 @@ These come from `docs/plan.md` and must hold in every commit:
 - **Keep sharing possible later.** One tree per thread today. Pages are
   reached through a handle, and no thread-bound types (`Rc`, ...) appear in
   public signatures.
-- `#![forbid(unsafe_code)]` in the base crates; Rust 2024 on current stable;
+- `#![forbid(unsafe_code)]` in `btree-kv` without the feature `uring`, and
+  `unsafe` only in the `uring` module with it; Rust 2024 on current stable;
   few, small dependencies.
 
 ## How work is done here

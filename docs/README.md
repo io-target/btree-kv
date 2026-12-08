@@ -64,9 +64,10 @@ The engine is one crate, `btree-kv`, with one module per layer:
 | `wal` | A ring of opaque log records | `io` |
 | `tree` | Pages, page cache, tree operations, checkpoints | `io` |
 | `kv` | The store: commit, checkpoint, recovery, hooks | all three |
+| `uring` | A `Device` on io_uring; the feature `uring` (Linux) | `io` |
 
-Two more crates sit beside it: `bt-uring`, a `Device` on io_uring
-(Linux), and `bt-alloc-test`, tests that count heap allocations.
+One more crate sits beside it: `bt-alloc-test`, tests that count heap
+allocations.
 
 The tree does not know the log exists. Only `kv` knows the order in
 which the two are written. A test checks that no layer names one above it.

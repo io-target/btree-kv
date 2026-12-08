@@ -16,7 +16,7 @@ For the big picture see [`architecture.md`](architecture.md).
 - [6. Configuration](#6-configuration)
   - [6.1 The fields](#61-the-fields)
   - [6.2 When a checkpoint happens](#62-when-a-checkpoint-happens)
-- [7. A real drive: `bt-uring`](#7-a-real-drive-bt-uring)
+- [7. A real drive: the feature `uring`](#7-a-real-drive-the-feature-uring)
   - [7.1 Open a drive](#71-open-a-drive)
   - [7.2 How a write becomes durable](#72-how-a-write-becomes-durable)
   - [7.3 A store in a file](#73-a-store-in-a-file)
@@ -26,7 +26,7 @@ For the big picture see [`architecture.md`](architecture.md).
 
 ## 1. Build and test
 
-You need current stable Rust (2024 edition). `bt-uring` needs Linux.
+You need current stable Rust (2024 edition). The feature `uring` needs Linux.
 
 | Task | Command |
 |---|---|
@@ -36,7 +36,7 @@ You need current stable Rust (2024 edition). `bt-uring` needs Linux.
 | The same with the feature `bytes` | `cargo test --workspace --all-features` |
 | One test, by part of its name | `cargo test -p btree-kv a_crash_tears` |
 | Benchmark in memory | `cargo run --release -p btree-kv --example bench` |
-| Benchmark on a file or drive | `cargo run --release -p bt-uring --example bench_uring -- <path> [mode]` |
+| Benchmark on a file or drive | `cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [mode]` |
 
 `bench_uring` **overwrites** `<path>`: 2 GiB from its start, or
 `BT_STORE_GB` gibibytes. A path that is missing is created. `mode` says
@@ -57,7 +57,8 @@ or path dependency:
 ```toml
 [dependencies]
 btree-kv = { git = "https://github.com/io-target/btree" }
-bt-uring = { git = "https://github.com/io-target/btree" }   # Linux, for real drives
+# or, with the io_uring device for real drives (Linux):
+# btree-kv = { git = "https://github.com/io-target/btree", features = ["uring"] }
 ```
 
 ## 3. A first program
@@ -242,13 +243,13 @@ flowchart TD
 A store works without `run`: a commit that must wait makes the
 checkpoint itself, only later than `run` would.
 
-## 7. A real drive: `bt-uring`
+## 7. A real drive: the feature `uring`
 
 ### 7.1 Open a drive
 
 ```rust
 use btree_kv::kv::{Error, Store};
-use bt_uring::{Durability, Options, UringDevice};
+use btree_kv::uring::{Durability, Options, UringDevice};
 use std::rc::Rc;
 
 let opts = Options { direct: true, durability: Durability::Sync, arena: 0 };
@@ -282,7 +283,7 @@ yourself must be written once too; `fallocate` is not enough.
 
 You bring the executor. One that sleeps calls `UringDevice::wait` when it
 has nothing to run; one that never sleeps calls `UringDevice::poll`.
-`crates/bt-uring/examples/bench_uring.rs` holds a small one to copy from.
+`crates/btree-kv/examples/bench_uring.rs` holds a small one to copy from.
 
 ## 8. Your own device
 

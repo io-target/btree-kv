@@ -51,8 +51,8 @@ graph TD
             sim["sim::SimDevice (tests)"] -.implements.-> io
             file["file::FileDevice"] -.implements.-> io
         end
+        uring["uring (feature)<br/>UringDevice"] -.implements.-> io
     end
-    uring["bt-uring<br/>UringDevice"] -.implements.-> io
     alloc["bt-alloc-test<br/>counting allocator"] -.tests.-> kv
 ```
 
@@ -69,7 +69,7 @@ above it.
 | `wal` | A ring of checksummed units of opaque records, group commit, replay | 750 | forbidden |
 | `tree` | Slotted pages, page cache, tree operations, leaf deltas, checkpoint images | 7,700 | forbidden |
 | `kv` | The store: joins tree and log | 1,450 | forbidden |
-| `bt-uring` (crate) | A device on io_uring | 1,100 | needed |
+| `uring` (feature) | A device on io_uring | 1,100 | only here |
 | `bt-alloc-test` (crate) | A counting global allocator for the zero-copy tests | 140 | needed |
 
 ### 1.3 What the split forbids

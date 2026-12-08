@@ -61,7 +61,7 @@ This file describes what is built. It grows with each commit.
   - [15.4 Group commit](#154-group-commit)
   - [15.5 Tests](#155-tests)
 - [16. The allocation budget, counted](#16-the-allocation-budget-counted)
-- [17. `bt-uring`: a device on io_uring](#17-bt-uring-a-device-on-io_uring)
+- [17. `uring`: a device on io_uring](#17-uring-a-device-on-io_uring)
 - [18. Write cost, measured](#18-write-cost-measured)
 - [19. Leaf deltas: the formats (17a)](#19-leaf-deltas-the-formats-17a)
 - [20. Leaf deltas: settling at the freeze (17b)](#20-leaf-deltas-settling-at-the-freeze-17b)
@@ -89,10 +89,10 @@ This file describes what is built. It grows with each commit.
   - [24.2 A key outside the prefix](#242-a-key-outside-the-prefix)
   - [24.3 Reading keys](#243-reading-keys)
   - [24.4 Tests and numbers](#244-tests-and-numbers)
-- [25. Direct I/O in `bt-uring` (20a)](#25-direct-io-in-bt-uring-20a)
+- [25. Direct I/O in `uring` (20a)](#25-direct-io-in-uring-20a)
 - [26. Buffers to and from `bytes` (21)](#26-buffers-to-and-from-bytes-21)
 - [27. The benchmark on a real device (22)](#27-the-benchmark-on-a-real-device-22)
-- [28. A registered arena in `bt-uring` (20b)](#28-a-registered-arena-in-bt-uring-20b)
+- [28. A registered arena in `uring` (20b)](#28-a-registered-arena-in-uring-20b)
 - [29. A checkpoint writes many pages at once](#29-a-checkpoint-writes-many-pages-at-once)
 - [30. First numbers from a disk](#30-first-numbers-from-a-disk)
   - [30.1 What the first runs found](#301-what-the-first-runs-found)
@@ -471,7 +471,7 @@ write-through, `sync` mode, 64 tasks, arena), transactions a second:
 | A block device | Not touched: `create` is for files |
 | Not a method of `Device` | It is a step of making a file, done once before there is a device. A drive, SPDK or the simulator has nothing to do for it |
 
-On such a file the three direct-I/O modes of `bt-uring` (section 25) give, two runs
+On such a file the three direct-I/O modes of `uring` (section 25) give, two runs
 each: create 435 K with `sync`, 488 K with `fua`, 477 K with
 `write-through`; uniform overwrites 80 K, 93 K and 93 K. So for a file,
 `Fua` is the mode to take: it is correct on any drive, since each write
@@ -1087,10 +1087,11 @@ A written key or value is encoded once into the batch, and then copied
 twice: from the batch into its page, and from the batch into the device
 buffer of its log unit. Reads copy nothing: the closure gets slices that lie in the page.
 
-## 17. `bt-uring`: a device on io_uring
+## 17. `uring`: a device on io_uring
 
-`bt_uring::UringDevice` puts a file or a block device behind an
-io_uring. It is the backend for real use on Linux.
+`btree_kv::uring::UringDevice` puts a file or a block device behind an
+io_uring. It is the backend for real use on Linux, behind the feature
+`uring`.
 
 ```
  read_at / write_at / sync
@@ -1107,15 +1108,17 @@ io_uring. It is the backend for real use on Linux.
 | Driving the ring | Every poll of a call after its first submits and takes completions, so an executor that polls in a loop needs nothing more. An executor that sleeps until a waker fires calls `UringDevice::wait` when it has nothing to run; one that never sleeps may call `UringDevice::poll` |
 | Durability | By default the file is opened without `O_DIRECT` and `sync` is an `fdatasync` through the ring. The engine calls it at its durability points. Direct I/O and the other modes: section 25 |
 
-This is the one crate of the engine with `unsafe`: where the request that points
-into the buffer is put in the ring, in the aligned buffer of section 25,
-in the arena of section 28 and where it is registered, and in the
-`posix_fadvise` call of `create_with`. It does not use the workspace
-lints.
+This is the one module of the engine with `unsafe`: where the request
+that points into the buffer is put in the ring, in the aligned buffer of
+section 25, in the arena of section 28 and where it is registered, and in
+the `posix_fadvise` call of `create_with`. Without the feature `uring`,
+`lib.rs` forbids `unsafe` in the whole crate. With it, `unsafe` is denied
+everywhere but in this module, which also denies an unsafe operation
+outside an `unsafe` block, even inside an `unsafe fn`.
 
 Tests: read back and reopen; 600 tasks in flight on a ring of 256
 entries; a dropped call; and the store itself, run and recovered on a
-file through io_uring.
+file through io_uring (`tests/uring.rs`, with only the public API).
 
 ## 18. Write cost, measured
 
@@ -1639,7 +1642,7 @@ cap 64 MiB): create 1339 to 1317, uniform overwrite in the cache 3127 to
 2960, with a quarter cache 4054 to 3780. Prefixes pay with long keys, not
 with these.
 
-## 25. Direct I/O in `bt-uring` (20a)
+## 25. Direct I/O in `uring` (20a)
 
 ```
  buffered (default)                      direct (Options::direct)
@@ -1689,7 +1692,7 @@ whole sectors, are refused.
 
 A caller between a network and the device wants to pass data on without
 copying it. Behind the feature `bytes` (off by default, in `io` and
-`bt-uring`), as in ceph-rust:
+`uring`), as in ceph-rust:
 
 | Call | Meaning |
 |---|---|
@@ -1699,7 +1702,7 @@ copying it. Behind the feature `bytes` (off by default, in `io` and
 | Buffer | `into_shared` | `view` |
 |---|---|---|
 | `Vec<u8>` (simulated device, file device) | No copy | `None`: a `Vec` must own its memory |
-| `AlignedBuf` (`bt-uring`) | No copy: the bytes own the buffer | No copy, if the bytes are whole blocks at an aligned address. Bytes that came from `into_shared` of an `AlignedBuf` are |
+| `AlignedBuf` (`uring`) | No copy: the bytes own the buffer | No copy, if the bytes are whole blocks at an aligned address. Bytes that came from `into_shared` of an `AlignedBuf` are |
 | Any other buffer type | The default: one copy | The default: `None` |
 
 **A view is never written.** Shared bytes have other readers. So a view
@@ -1724,7 +1727,7 @@ any executor (`crates/btree-kv/examples/common`), with two front ends:
 | Example | Device | Executor | Updates per second mean |
 |---|---|---|---|
 | `cargo run --release -p btree-kv --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
-| `cargo run --release -p bt-uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB, or `BT_STORE_GB`) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
+| `cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB, or `BT_STORE_GB`) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
 
 Two things the real front end needed:
 
@@ -1749,7 +1752,7 @@ its cost grows with the square of the tree. It is a tool for tests, and
 the benchmark no longer calls it. (Section 33 made it load pages as it
 goes.)
 
-## 28. A registered arena in `bt-uring` (20b)
+## 28. A registered arena in `uring` (20b)
 
 With direct I/O the kernel must hold the pages of a buffer while a
 request uses it. For a plain buffer it looks them up and pins them at
@@ -1997,7 +2000,7 @@ the checkpoints) costs 16.7 µs of CPU. The profile is flat:
 | 1.2 | 7% | `memcpy`, `memset`, `memcmp` |
 | 1.1 | 7% | `malloc` and `free` |
 | 0.5 | 3% | The log |
-| 0.5 | 3% | `bt-uring` in user space |
+| 0.5 | 3% | `uring` in user space |
 | 0.4 | 2% | Hashing that is left (`std`) |
 | 1.4 | 8% | The rest |
 
@@ -2525,7 +2528,7 @@ changed.
 | Every request called the kernel in the poll that started it | 18% to 25% was the kernel | That poll no longer calls the kernel. The requests of all tasks that run before the executor waits go to it in one call |
 | A delta entry was built in a vector that grew as it was filled | 5% in `malloc` and `realloc` | It is built in a buffer the core keeps, and copied once at its size |
 | The queue of chains to fold asked for the age of every chain, a look-up the order by length does not use | 12% with a small cache, where there are a hundred freezes a second | The order by length looks at each chain and at nothing else |
-| A buffer was cleared and then filled by a read | 4% with a small cache | `Device::alloc_for_read`: a buffer whose content is not defined. `bt-uring` hands a piece of its arena out again without clearing it |
+| A buffer was cleared and then filled by a read | 4% with a small cache | `Device::alloc_for_read`: a buffer whose content is not defined. `uring` hands a piece of its arena out again without clearing it |
 
 ### 35.1 The way of the prepare phase is used again
 

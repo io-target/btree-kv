@@ -1,5 +1,5 @@
 //! The layers of the engine are modules of one crate, so Cargo no longer keeps them apart. This test does: a lower
-//! layer never names a higher one (`docs/plan.md` section 3).
+//! layer never names a higher one (`docs/plan.md` section 2).
 //!
 //! | Module | May name |
 //! |---|---|
@@ -7,15 +7,18 @@
 //! | `wal` | `io` |
 //! | `tree` | `io` |
 //! | `kv` | `io`, `wal`, `tree` |
+//! | `uring` (feature) | `io`: it is one more device, and the engine stays generic over `Device` |
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Each layer, and the layers it must not name.
 const RULES: &[(&str, &[&str])] = &[
-    ("io", &["wal", "tree", "kv"]),
-    ("wal", &["tree", "kv"]),
-    ("tree", &["wal", "kv"]),
+    ("io", &["wal", "tree", "kv", "uring"]),
+    ("wal", &["tree", "kv", "uring"]),
+    ("tree", &["wal", "kv", "uring"]),
+    ("kv", &["uring"]),
+    ("uring", &["wal", "tree", "kv"]),
 ];
 
 #[test]
