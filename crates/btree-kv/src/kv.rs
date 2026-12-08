@@ -38,12 +38,29 @@ use std::time::Duration;
 pub use crate::tree::{Batch as WriteBatch, Cursor as ScanCursor};
 
 /// Why a store call failed.
+///
+/// Each variant is something a caller can act on; the table in `docs/getting-started.md` says what to do. New
+/// variants may come in a minor release.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
-    /// The tree failed. See [`crate::tree::Error`].
-    Tree(crate::tree::Error),
-    /// The log failed. See [`crate::wal::Error`].
-    Log(crate::wal::Error),
+    /// The key is longer than a page of this size takes.
+    KeyTooLong { len: usize, max: usize },
+    /// Key plus value is longer than a page of this size takes. The caller splits such a value.
+    EntryTooLarge { len: usize, max: usize },
+    /// The batch touches more pages than the cache can hold at once, or its log record is larger than one unit of
+    /// the log takes. Nothing changed: make it smaller.
+    BatchTooLarge,
+    /// The batch breaks a rule of batches: a put inside an earlier range delete of the same batch, or two range
+    /// deletes of it that overlap. Nothing changed.
+    BadBatch(&'static str),
+    /// The device has no room for the change.
+    NoSpace,
+    /// The batch does not fit in the log even right after a checkpoint. A smaller batch, or a larger
+    /// [`Config::log_blocks`].
+    LogFull,
+    /// What was read from the device is not what was written there. That call fails; other pages keep working.
+    Corrupt(String),
     /// The device failed.
     Io(crate::io::Error),
     /// The device does not hold a store of this configuration.
@@ -57,8 +74,15 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Tree(e) => write!(f, "{e}"),
-            Error::Log(e) => write!(f, "{e}"),
+            Error::KeyTooLong { len, max } => write!(f, "key of {len} bytes, at most {max}"),
+            Error::EntryTooLarge { len, max } => {
+                write!(f, "key plus value of {len} bytes, at most {max}")
+            }
+            Error::BatchTooLarge => f.write_str("the batch is too large for the cache or for one log unit"),
+            Error::BadBatch(m) => write!(f, "bad batch: {m}"),
+            Error::NoSpace => f.write_str("no space left on the device"),
+            Error::LogFull => f.write_str("the batch does not fit in the log"),
+            Error::Corrupt(m) => write!(f, "corrupt: {m}"),
             Error::Io(e) => write!(f, "{e}"),
             Error::NotAStore(m) => write!(f, "not a store: {m}"),
             Error::BadConfig(m) => write!(f, "bad configuration: {m}"),
@@ -71,23 +95,55 @@ impl std::error::Error for Error {}
 
 impl From<crate::tree::Error> for Error {
     fn from(e: crate::tree::Error) -> Self {
+        use crate::tree::Error as T;
         match e {
-            crate::tree::Error::Poisoned => Error::Poisoned,
-            e => Error::Tree(e),
+            T::KeyTooLong { len, max } => Error::KeyTooLong { len, max },
+            T::EntryTooLarge { len, max } => Error::EntryTooLarge { len, max },
+            T::BatchTooLarge => Error::BatchTooLarge,
+            T::NoSpace => Error::NoSpace,
+            T::Io(e) => Error::Io(e),
+            T::Corrupt(m) => Error::Corrupt(m),
+            T::BadBatch(m) => Error::BadBatch(m),
+            T::BadConfig(m) => Error::BadConfig(m),
+            T::Poisoned => Error::Poisoned,
         }
     }
 }
 
 impl From<crate::wal::Error> for Error {
     fn from(e: crate::wal::Error) -> Self {
-        Error::Log(e)
+        use crate::wal::Error as W;
+        match e {
+            W::Io(e) => Error::Io(e),
+            W::Full => Error::LogFull,
+            W::TooLarge { .. } => Error::BatchTooLarge,
+            W::BadDevice(m) => Error::BadConfig(m),
+        }
+    }
+}
+
+/// An error of the tree while it replays a log record. A record that is not a batch, or a batch the tree refuses,
+/// is damage: it was a good batch when it was logged.
+fn in_log(e: crate::tree::Error) -> Error {
+    match e {
+        crate::tree::Error::BadBatch(m) => Error::Corrupt(format!("a log record is not a batch: {m}")),
+        e => e.into(),
     }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// How a store is set up. It must be the same at every open.
+///
+/// Start from [`Config::default`] and set the fields that differ: new fields may come in a minor release.
+///
+/// ```
+/// let mut cfg = btree_kv::Config::default();
+/// cfg.id = 7;
+/// cfg.cache_pages = 4096;
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Config {
     /// Bytes per tree page.
     pub page_size: usize,
@@ -109,6 +165,23 @@ pub struct Config {
     /// checkpoint in any case. A greater share lets more changes go into one checkpoint; more memory is then held by
     /// pages that cannot leave the cache. [`Config::DIRTY_SHARE`] is the usual value.
     pub checkpoint_dirty_percent: u8,
+}
+
+impl Default for Config {
+    /// 8 KiB pages, 8 MiB of cache, 16 MiB of leaf deltas, a log of 1024 blocks (4 MiB on 4 KiB blocks), `id` 1, and
+    /// the usual checkpoint triggers. Set `id` to a number of your own for each format of a device.
+    fn default() -> Self {
+        Config {
+            page_size: 8192,
+            cache_pages: 1024,
+            delta_cap: 16 << 20,
+            log_blocks: 1024,
+            id: 1,
+            checkpoint_interval: Duration::from_secs(5),
+            checkpoint_log_percent: Config::LOG_SHARE,
+            checkpoint_dirty_percent: Config::DIRTY_SHARE,
+        }
+    }
 }
 
 impl Config {
@@ -258,6 +331,7 @@ fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
 
 /// Counters of a store since it was opened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Stats {
     /// Tree pages read from the device.
     pub page_reads: u64,
@@ -383,9 +457,9 @@ impl<D: Device + Clone> Store<D> {
         };
         let wal = Wal::open(log_dev, cfg.id, start, keep).await?;
         for (lsn, rec) in &records {
-            let (payload, ops) = crate::tree::decode(rec)?;
+            let (payload, ops) = crate::tree::decode(rec).map_err(in_log)?;
             replay(*lsn, payload);
-            tree.apply_if(ops, || true).await?;
+            tree.apply_if(ops, || true).await.map_err(in_log)?;
         }
         Ok(Store {
             tree,
@@ -459,7 +533,7 @@ impl<D: Device + Clone> Store<D> {
                 Ok(()) => {}
                 // nothing to release: the record can never fit
                 Err(crate::wal::Error::Full) if self.checkpointed.get() == self.wal.last_lsn() => {
-                    return Err(crate::wal::Error::Full.into());
+                    return Err(Error::LogFull);
                 }
                 Err(crate::wal::Error::Full) => self.checkpoint().await?,
                 Err(e) => return Err(e.into()),

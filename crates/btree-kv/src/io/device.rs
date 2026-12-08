@@ -49,8 +49,9 @@ impl Geometry {
     }
 }
 
-/// Why a device call failed.
+/// Why a device call failed. New variants may come in a minor release.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The transfer does not lie inside the device.
     OutOfRange { block: u64, blocks: u32 },

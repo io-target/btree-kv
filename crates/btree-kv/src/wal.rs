@@ -363,6 +363,7 @@ impl<D: Device> Wal<D> {
     }
 
     /// The latest LSN that is durable.
+    #[cfg(test)]
     pub fn durable_lsn(&self) -> Lsn {
         self.st.borrow().durable
     }

@@ -67,25 +67,17 @@ This runs on the simulated device, which is memory. Nothing else is
 needed: no runtime, no file.
 
 ```rust
-use btree_kv::io::sim::{SimDevice, block_on};
-use btree_kv::kv::{Config, ScanCursor, Store};
+use btree_kv::sim::{SimDevice, block_on};
+use btree_kv::{Config, ScanCursor, Store};
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::time::Duration;
 
-fn main() -> Result<(), btree_kv::kv::Error> {
+fn main() -> btree_kv::Result<()> {
     // 64 MiB of 4 KiB blocks, in memory. Any `Device + Clone` works here.
     let dev = Rc::new(SimDevice::new(4096, 16384, 0));
-    let cfg = Config {
-        page_size: 8192,
-        cache_pages: 1024,
-        delta_cap: 16 << 20,
-        log_blocks: 1024,
-        id: 1,
-        checkpoint_interval: Duration::from_secs(5),
-        checkpoint_log_percent: Config::LOG_SHARE,
-        checkpoint_dirty_percent: Config::DIRTY_SHARE,
-    };
+    // 8 KiB pages, 8 MiB of cache, a log of 1024 blocks; see section 6
+    let mut cfg = Config::default();
+    cfg.id = 1; // new for every format of a device
 
     block_on(async {
         let store = Store::create(dev.clone(), cfg).await?;
@@ -118,7 +110,7 @@ fn main() -> Result<(), btree_kv::kv::Error> {
             .await?;
 
         store.checkpoint().await?;
-        Ok::<_, btree_kv::kv::Error>(())
+        Ok::<_, btree_kv::Error>(())
     })?;
 
     // "restart": open again and recover
@@ -132,7 +124,7 @@ fn main() -> Result<(), btree_kv::kv::Error> {
 
 ## 4. The API in one table
 
-The main calls of `btree_kv::kv::Store<D>`. Every call takes `&self`, so many
+The main calls of `btree_kv::Store<D>`. Every call takes `&self`, so many
 calls can be in flight on one thread.
 
 | Call | Meaning |
@@ -186,15 +178,19 @@ before `commit` returns.
 
 | Error | Meaning | What to do |
 |---|---|---|
-| `Tree(Corrupt(..))` | A page failed its checks | That call fails; other pages keep working |
+| `Corrupt(..)` | A page or a log record failed its checks | That call fails; other pages keep working |
 | `Poisoned` | A device write failed earlier | Open the store again |
-| `Tree(KeyTooLong { .. })`, `Tree(EntryTooLarge { .. })` | Over the limits above | Split the value |
-| `Tree(BatchTooLarge)`, `Tree(BadBatch(..))` | The batch was refused; nothing changed | Make it smaller or fix it |
-| `Tree(NoSpace)` | The device is full | |
-| `Log(Full)`, `Log(TooLarge { .. })` | One batch is larger than the log, or one log unit, can ever hold | A smaller batch, or a larger `log_blocks` |
+| `KeyTooLong { .. }`, `EntryTooLarge { .. }` | Over the limits above | Split the value |
+| `BatchTooLarge` | The batch touches too many pages, or is larger than one log unit; nothing changed | A smaller batch |
+| `BadBatch(..)` | A put inside an earlier range delete of the batch, or two range deletes that overlap; nothing changed | Fix the batch |
+| `NoSpace` | The device is full | |
+| `LogFull` | The batch does not fit in the log even after a checkpoint | A smaller batch, or a larger `log_blocks` |
 | `NotAStore(..)` | The device holds no store, or one of another `id`, page size or log size | Check the device and the `Config` |
-| `BadConfig(..)`, `Tree(BadConfig(..))`, `Log(BadDevice(..))` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small | Fix the `Config` |
+| `BadConfig(..)` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small | Fix the `Config` |
 | `Io(..)` | The device failed a call | |
+
+`Error` is one flat enum, and new variants may come in a minor release:
+keep a `_` arm when you match it.
 
 Nothing read from the device can make the engine panic.
 
@@ -202,20 +198,24 @@ Nothing read from the device can make the engine panic.
 
 ### 6.1 The fields
 
+Start from `Config::default()` and set the fields that differ. `Config`
+may get new fields in a minor release, so it cannot be written as a
+struct literal outside the crate.
+
 `page_size`, `log_blocks` and `id` are fixed when the device is
 formatted: an open with other values is refused. The other fields may
 change from one open to the next.
 
-| Field | Fixed at format? | Meaning | Hint |
-|---|---|---|---|
-| `page_size` | Yes | Bytes per tree page: a power of two, 4 to 32 KiB, whole device blocks | 8192 |
-| `log_blocks` | Yes | Device blocks of the log ring | Bounds recovery time |
-| `id` | Yes | A number that is new for every format of the device | So an old log is never replayed |
-| `cache_pages` | No | Most pages kept in memory, at least 64 | Size it to your memory |
-| `delta_cap` | No | Most bytes of leaf delta chains in memory; 0 turns leaf deltas off | 16 MiB and up |
-| `checkpoint_interval` | No | `run` makes a checkpoint after this time if something changed | 5 s |
-| `checkpoint_log_percent` | No | `run` makes a checkpoint when this share of the log is in use, 1 to 100 | `Config::LOG_SHARE`, 50 |
-| `checkpoint_dirty_percent` | No | ... or when this share of the cache is dirty pages, 1 to 50 | `Config::DIRTY_SHARE`, 25 |
+| Field | Fixed at format? | Meaning | Default | Hint |
+|---|---|---|---|---|
+| `page_size` | Yes | Bytes per tree page: a power of two, 4 to 32 KiB, whole device blocks | 8192 | |
+| `log_blocks` | Yes | Device blocks of the log ring | 1024 | Bounds recovery time |
+| `id` | Yes | A number that is new for every format of the device | 1 | Set your own, so an old log is never replayed |
+| `cache_pages` | No | Most pages kept in memory, at least 64 | 1024 | Size it to your memory |
+| `delta_cap` | No | Most bytes of leaf delta chains in memory; 0 turns leaf deltas off | 16 MiB | 16 MiB and up |
+| `checkpoint_interval` | No | `run` makes a checkpoint after this time if something changed | 5 s | |
+| `checkpoint_log_percent` | No | `run` makes a checkpoint when this share of the log is in use, 1 to 100 | `Config::LOG_SHARE`, 50 | |
+| `checkpoint_dirty_percent` | No | ... or when this share of the cache is dirty pages, 1 to 50 | `Config::DIRTY_SHARE`, 25 | |
 
 ### 6.2 When a checkpoint happens
 
@@ -248,7 +248,7 @@ checkpoint itself, only later than `run` would.
 ### 7.1 Open a drive
 
 ```rust
-use btree_kv::kv::{Error, Store};
+use btree_kv::{Error, Store};
 use btree_kv::uring::{Durability, Options, UringDevice};
 use std::rc::Rc;
 

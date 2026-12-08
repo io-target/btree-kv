@@ -101,18 +101,18 @@ impl Batch {
         self.buf.len() == self.ops_at
     }
 
-    /// The whole batch as bytes: what a log stores, and what [`decode`] reads.
+    /// The whole batch as bytes: what the log stores. Its length is the size of the batch.
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf
     }
 
     /// The whole batch as its buffer, with no copy.
-    pub fn into_bytes(self) -> Vec<u8> {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.buf
     }
 
     /// The operations, in the order they were added.
-    pub fn ops(&self) -> Ops<'_> {
+    pub(crate) fn ops(&self) -> Ops<'_> {
         Ops(&self.buf[self.ops_at..])
     }
 }

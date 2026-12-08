@@ -266,11 +266,51 @@ fn a_batch_larger_than_the_log_is_refused() {
     for n in 0..200 {
         b.put(&key(n), &[0; 900]);
     }
-    assert!(matches!(block_on(s.commit(b)), Err(Error::Log(_))));
+    assert!(matches!(block_on(s.commit(b)), Err(Error::BatchTooLarge)));
     assert_eq!(block_on(s.get(&key(0))), Ok(None));
     let mut b = s.batch(&[]);
     b.put(b"k", b"v");
     assert_eq!(block_on(s.commit(b)), Ok(1), "the store works on");
+}
+
+#[test]
+fn a_batch_that_breaks_a_rule_is_refused_and_not_logged() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"a", b"1").del_range(b"a", b"c").put(b"b", b"2");
+    assert!(matches!(block_on(s.commit(b)), Err(Error::BadBatch(_))));
+    assert_eq!((s.last_lsn(), block_on(s.get(b"a"))), (0, Ok(None)));
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    assert_eq!(block_on(s.commit(b)), Ok(1), "the store works on");
+    assert_eq!(block_on(open(&Rc::new(d.restart())).get(b"a")), Ok(None));
+}
+
+#[test]
+fn errors_inside_map_to_what_a_caller_can_act_on() {
+    use crate::{tree, wal};
+    let cases = [
+        (Error::from(tree::Error::BadBatch("x")), Error::BadBatch("x")),
+        (Error::from(tree::Error::Poisoned), Error::Poisoned),
+        (Error::from(tree::Error::BadConfig("x")), Error::BadConfig("x")),
+        (Error::from(wal::Error::Full), Error::LogFull),
+        (
+            Error::from(wal::Error::TooLarge { len: 2, max: 1 }),
+            Error::BatchTooLarge,
+        ),
+        (Error::from(wal::Error::BadDevice("x")), Error::BadConfig("x")),
+        (
+            Error::from(wal::Error::Io(crate::io::Error::Dead)),
+            Error::Io(crate::io::Error::Dead),
+        ),
+    ];
+    for (got, want) in cases {
+        assert_eq!(got, want);
+    }
+    // in replay, a record the tree refuses was a good batch when it was logged: the log is damaged
+    assert!(matches!(super::in_log(tree::Error::BadBatch("x")), Error::Corrupt(_)));
+    assert_eq!(super::in_log(tree::Error::NoSpace), Error::NoSpace);
 }
 
 #[test]

@@ -9,7 +9,7 @@
 
 mod common;
 
-use btree_kv::io::sim::{Executor, SimClock, SimDevice};
+use btree_kv::sim::{Executor, SimClock, SimDevice};
 use common::{Runner, Task};
 use std::future::Future;
 use std::rc::Rc;
@@ -34,7 +34,7 @@ impl Runner for Sim {
     }
 
     fn block_on<T>(&self, f: impl Future<Output = T>) -> T {
-        btree_kv::io::sim::block_on(f)
+        btree_kv::sim::block_on(f)
     }
 }
 

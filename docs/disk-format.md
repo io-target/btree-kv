@@ -655,7 +655,7 @@ What a caller sees on a full store:
 
 | Call | Result |
 |---|---|
-| `commit` | `Err(Tree(NoSpace))` |
+| `commit` | `Err(NoSpace)` |
 | Reads and scans | Work as before |
 | Deletes and range deletes | Need a few free pages too: a page that changes gets a new address first |
 | Delete data, then `checkpoint()`, then try again | The freed pages are usable, and commits go through |

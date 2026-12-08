@@ -320,6 +320,7 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     /// A copy of the value of `key`.
+    #[cfg(test)]
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_with(key, <[u8]>::to_vec).await
     }
@@ -402,6 +403,7 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     /// Set `key` to `val`.
+    #[cfg(test)]
     pub async fn put(&self, key: &[u8], val: &[u8]) -> Result<()> {
         let mut b = Batch::new();
         b.put(key, val);
@@ -409,6 +411,7 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     /// Remove every key from `start` (included) to `end` (excluded). The leaves in between are not read.
+    #[cfg(test)]
     pub async fn del_range(&self, start: &[u8], end: &[u8]) -> Result<()> {
         let mut b = Batch::new();
         b.del_range(start, end);
@@ -416,6 +419,7 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     /// Remove `key`.
+    #[cfg(test)]
     pub async fn del(&self, key: &[u8]) -> Result<()> {
         let mut b = Batch::new();
         b.del(key);
@@ -573,6 +577,7 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     /// Dead subtrees that could not be read, and so leaked.
+    #[cfg(test)]
     pub fn leaked(&self) -> u64 {
         self.core.borrow().leaked()
     }
@@ -740,6 +745,7 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     /// Levels of the tree: 1 when the root is a leaf.
+    #[cfg(test)]
     pub fn height(&self) -> u8 {
         self.core.borrow().height()
     }
@@ -770,16 +776,19 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     /// Number of pages evicted so far.
+    #[cfg(test)]
     pub fn evictions(&self) -> u64 {
         self.core.borrow().evictions()
     }
 
     /// Number of pages in memory.
+    #[cfg(test)]
     pub fn pages_in_memory(&self) -> usize {
         self.core.borrow().pages_in_memory()
     }
 
     /// Forget every clean page, so that the next use loads it again.
+    #[cfg(test)]
     pub fn evict_clean(&self) {
         self.core.borrow_mut().evict_clean();
     }

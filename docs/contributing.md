@@ -87,10 +87,10 @@ loop {
 
 | Tool | Where | What it checks |
 |---|---|---|
-| Simulated device | `btree_kv::io::sim::SimDevice` | Every write can be a crash point: `crash_at_write(n)`, `lose_write(n)`, `flip_byte` |
+| Simulated device | `btree_kv::sim::SimDevice` | Every write can be a crash point: `crash_at_write(n)`, `lose_write(n)`, `flip_byte` |
 | Model test | Against `std::collections::BTreeMap` | Every operation gives the model's answer |
-| Seeded executor | `btree_kv::io::sim::Executor` | Interleavings of calls in flight; a seed repeats a run exactly |
-| Simulated clock | `btree_kv::io::sim::SimClock` | Timers and triggers without real time |
+| Seeded executor | `btree_kv::sim::Executor` | Interleavings of calls in flight; a seed repeats a run exactly |
+| Simulated clock | `btree_kv::sim::SimClock` | Timers and triggers without real time |
 | Whole-tree checker | `Tree::check`, `Store::check` | Key order, every page reached once, the bitmap equals what is reachable |
 | Counting allocator | `crates/bt-alloc-test` | The allocation budget |
 | Fuzz-style tests | In `page.rs`, `delta.rs`, `batch.rs`, `meta.rs`, `wal/tests.rs` | Damaged bytes never panic |

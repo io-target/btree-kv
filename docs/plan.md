@@ -89,6 +89,11 @@ name, and the one module with `unsafe`. Without the feature the crate
 forbids `unsafe`. `bt-alloc-test` stays a crate of its own, not
 published: a counting global allocator needs `unsafe`.
 
+A caller sees the store's types at the crate root (`btree_kv::Store`,
+`Config`, `Error`, ...), and the modules `io`, `sim` and `uring`. `tree`
+and `wal` are private. `Error` is one flat enum, and it and `Config` are
+`#[non_exhaustive]` (`design.md` section 39).
+
 ## 3. The API a caller sees
 
 ```rust
@@ -367,7 +372,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | - | A profile on NVMe: one descent for each operation, one kernel call for a round of requests, and three smaller things | Done. 8% to 30% more transactions a second. See `design.md` section 35 |
 | - | Format 2: the bitmap written as change lists; feature bits, room and a second copy for the superblock; feature bits and room in the root slot | Done. On a device of 256 GiB the tree bytes for each update fall by half with a small cache. Older stores are not read. See `design.md` section 36 |
 | - | `Tree::check` on a cold tree is quadratic | Done: the tree is loaded level by level first (`design.md` 33) |
-| 23 | Publish on crates.io as one crate, `btree-kv` (section 2) | In progress. Done: the layers are modules, checked by a test; io_uring is the feature `uring`. To do: `tree` and `wal` private, one flat `Error`; README, CHANGELOG and package metadata; a publish dry run in CI |
+| 23 | Publish on crates.io as one crate, `btree-kv` (section 2) | In progress. Done: the layers are modules, checked by a test; io_uring is the feature `uring`; `tree` and `wal` private, one flat `Error`. To do: README, CHANGELOG and package metadata; a publish dry run in CI |
 
 ## 8. Conventions
 

@@ -138,6 +138,10 @@ This file describes what is built. It grows with each commit.
 - [38. The shares that start a checkpoint are settings](#38-the-shares-that-start-a-checkpoint-are-settings)
   - [38.1 What the two shares do](#381-what-the-two-shares-do)
   - [38.2 The usual values](#382-the-usual-values)
+- [39. One crate, and what it makes public](#39-one-crate-and-what-it-makes-public)
+  - [39.1 The paths](#391-the-paths)
+  - [39.2 One error type](#392-one-error-type)
+  - [39.3 Room to grow](#393-room-to-grow)
 
 ## 1. `io`: the device and the clock
 
@@ -511,7 +515,7 @@ that found the condition false).
 **Checkpoints and changes.** A checkpoint writes the tree of one moment
 while changes go on: section 11.
 
-**Testing interleavings.** `btree_kv::io::sim::Executor` polls several tasks one
+**Testing interleavings.** `btree_kv::sim::Executor` polls several tasks one
 at a time, in an order a seed decides; the simulated device makes every
 I/O call pending once. A test with writers, readers and a flusher in
 flight records the order in which batches were applied and checks, for
@@ -1353,8 +1357,8 @@ The benchmark now reports "chains not folded": 0 in every run.
 
 ## 22. Leaf deltas: the cap as a setting, and what it buys (17d)
 
-`delta_cap` is now a field of `btree_kv::kv::Config` too, and the store hands it
-to its tree. 0 turns leaf deltas off. `btree_kv::tree::Config::DEFAULT` and the
+`delta_cap` is now a field of `btree_kv::Config` too, and the store hands it
+to its tree. 0 turns leaf deltas off. The tree's `Config::DEFAULT` and the
 benchmark keep 16 MiB, the value ceph-rust uses per tree.
 
 ### 22.1 The benchmark with three caps
@@ -3054,3 +3058,68 @@ open.
 
 The benchmark takes `BT_LOG_MB`, `BT_CKPT_SECS`, `BT_CKPT_LOG_PCT` and
 `BT_CKPT_DIRTY_PCT`.
+
+## 39. One crate, and what it makes public
+
+The four layers are modules of one crate, `btree-kv` (section 1, and
+`plan.md` section 2). Inside one crate, an item that `kv` needs from
+`tree` can be `pub(crate)`. So the public API is only what a caller of
+the store uses, and only that is a promise once the crate is published.
+
+### 39.1 The paths
+
+| Path | Public | What is there |
+|---|---|---|
+| `btree_kv::{Store, Config, Error, Result, WriteBatch, ScanCursor, Stats, Lsn}` | Yes | The store and the types of its calls |
+| `btree_kv::io` | Yes | `Device`, `Clock`, `IoBuf`, `Geometry`, `Slice`, `Event`, `file::FileDevice` |
+| `btree_kv::sim` | Yes | The simulated device, clock and executor: the module `io::sim` |
+| `btree_kv::uring` | With the feature `uring` | `UringDevice` |
+| `kv`, `tree`, `wal` | No | |
+
+Methods of the tree and the log that only tests call are
+`#[cfg(test)]`. `WriteBatch` keeps `as_bytes`, whose length is the size
+of the batch; `into_bytes` and `ops` are for the store only.
+
+### 39.2 One error type
+
+`Error` was `Tree(tree::Error)`, `Log(wal::Error)` and four variants of
+its own, so a caller had to know the layers to match it. It is now one
+flat enum, with a variant for each thing a caller can act on:
+
+| Inside | `Error` |
+|---|---|
+| tree: `KeyTooLong`, `EntryTooLarge`, `BatchTooLarge`, `NoSpace`, `Corrupt`, `Io`, `BadConfig`, `Poisoned` | The same name |
+| tree: `BadBatch` at a commit | `BadBatch`: a put inside an earlier range delete of the batch, or two range deletes that overlap |
+| tree: `BadBatch` in replay | `Corrupt`: the record was a good batch when it was logged |
+| log: `Full` | `LogFull`: the batch does not fit even after a checkpoint |
+| log: `TooLarge` | `BatchTooLarge` |
+| log: `BadDevice` | `BadConfig` |
+| log: `Io` | `Io` |
+
+The enums inside stay. Each layer reports in its own words, and only
+`kv` turns them into `Error`.
+
+### 39.3 Room to grow
+
+`Error`, `io::Error`, `Config` and `Stats` are `#[non_exhaustive]`: a
+minor release may add a variant or a field. Outside the crate, a `match`
+on an error needs a `_` arm, and a `Config` starts from
+`Config::default()`:
+
+| Field | Default |
+|---|---|
+| `page_size` | 8192 |
+| `cache_pages` | 1024 |
+| `delta_cap` | 16 MiB |
+| `log_blocks` | 1024 |
+| `id` | 1; set your own for each format of a device |
+| `checkpoint_interval` | 5 s |
+| `checkpoint_log_percent` | `Config::LOG_SHARE`, 50 |
+| `checkpoint_dirty_percent` | `Config::DIRTY_SHARE`, 25 |
+
+These are the values of the first program in `getting-started.md`.
+
+Test: a batch that breaks a rule of batches fails with `BadBatch`,
+changes nothing and is not logged; each error inside maps as in the
+table of 39.2; `tests/uring.rs` and `bt-alloc-test` use only the paths
+at the root.

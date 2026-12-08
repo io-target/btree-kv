@@ -3,14 +3,12 @@
 //! A read of a page that is in memory must not allocate at all. A commit may allocate only a small, fixed number of
 //! times, however large the store is.
 
-use btree_kv::io::sim::{SimDevice, block_on};
-use btree_kv::kv::{Config, Store};
-use btree_kv::tree::Cursor;
+use btree_kv::sim::{SimDevice, block_on};
+use btree_kv::{Config, ScanCursor, Store};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 struct Counting;
 
@@ -49,16 +47,10 @@ fn key(n: u64) -> Vec<u8> {
 }
 
 fn store(keys: u64) -> Store<Rc<SimDevice>> {
-    let cfg = Config {
-        page_size: 4096,
-        cache_pages: 1 << 14,
-        delta_cap: 16 << 20,
-        log_blocks: 4096,
-        id: 1,
-        checkpoint_interval: Duration::from_secs(5),
-        checkpoint_log_percent: Config::LOG_SHARE,
-        checkpoint_dirty_percent: Config::DIRTY_SHARE,
-    };
+    let mut cfg = Config::default();
+    cfg.page_size = 4096;
+    cfg.cache_pages = 1 << 14;
+    cfg.log_blocks = 4096;
     let s = block_on(Store::create(Rc::new(SimDevice::new(4096, 1 << 15, 0)), cfg)).unwrap();
     for n in 0..keys {
         let mut b = s.batch(&[]);
@@ -88,7 +80,7 @@ fn reads_of_pages_in_memory_do_not_allocate() {
     );
 
     // a scan allocates only inside its cursor, and reuses that
-    let mut cur = Cursor::new(b"", None);
+    let mut cur = ScanCursor::new(b"", None);
     block_on(s.scan(&mut cur, |_, _| ControlFlow::Break(()))).unwrap();
     let (n, seen) = allocations(|| {
         let mut seen = 0u64;

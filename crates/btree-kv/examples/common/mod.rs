@@ -1,8 +1,8 @@
 //! The write-cost benchmark, for any device and executor: `bench.rs` runs it in memory, `bench_uring.rs` on a drive.
 
-use btree_kv::io::sim::Rng;
 use btree_kv::io::{Clock, Device};
-use btree_kv::kv::{Config, Stats, Store};
+use btree_kv::sim::Rng;
+use btree_kv::{Config, Stats, Store};
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
@@ -188,12 +188,11 @@ fn run<D: Device + Clone>(
     }
     runner.run(tasks);
     let (after, secs) = (store.stats(), start.elapsed().as_secs_f64());
-    let d = Stats {
-        freeze_max_micros: after.freeze_max_micros,
-        page_reads: after.page_reads - before.page_reads,
-        tree_bytes: after.tree_bytes - before.tree_bytes,
-        log_bytes: after.log_bytes - before.log_bytes,
-    };
+    // the counters of this run; the longest freeze stays as it is
+    let mut d = after;
+    d.page_reads -= before.page_reads;
+    d.tree_bytes -= before.tree_bytes;
+    d.log_bytes -= before.log_bytes;
     (d, secs, payload.get())
 }
 
@@ -230,18 +229,16 @@ pub fn bench<D: Device + Clone, R: Runner>(rate: &str, make: impl Fn() -> (D, R)
                 phase.replace(Instant::now()).elapsed().as_secs_f64()
             )
         };
-        let mut cfg = Config {
-            page_size,
-            cache_pages: large_cache,
-            delta_cap: cap_mb << 20,
-            // `BT_LOG_MB`: the log ring in MiB
-            log_blocks: env_or("BT_LOG_MB", 64u64) << 20 >> BLOCK.trailing_zeros(),
-            id: 1,
-            checkpoint_interval: Duration::from_secs(env_or("BT_CKPT_SECS", 5u64)),
-            // `BT_CKPT_LOG_PCT`, `BT_CKPT_DIRTY_PCT`: the shares of the log and of the cache that start a checkpoint
-            checkpoint_log_percent: env_or("BT_CKPT_LOG_PCT", Config::LOG_SHARE),
-            checkpoint_dirty_percent: env_or("BT_CKPT_DIRTY_PCT", Config::DIRTY_SHARE),
-        };
+        let mut cfg = Config::default();
+        cfg.page_size = page_size;
+        cfg.cache_pages = large_cache;
+        cfg.delta_cap = cap_mb << 20;
+        // `BT_LOG_MB`: the log ring in MiB
+        cfg.log_blocks = env_or("BT_LOG_MB", 64u64) << 20 >> BLOCK.trailing_zeros();
+        cfg.checkpoint_interval = Duration::from_secs(env_or("BT_CKPT_SECS", 5u64));
+        // `BT_CKPT_LOG_PCT`, `BT_CKPT_DIRTY_PCT`: the shares of the log and of the cache that start a checkpoint
+        cfg.checkpoint_log_percent = env_or("BT_CKPT_LOG_PCT", Config::LOG_SHARE);
+        cfg.checkpoint_dirty_percent = env_or("BT_CKPT_DIRTY_PCT", Config::DIRTY_SHARE);
         let next = Cell::new(0);
         let create = |_: &mut Rng| {
             next.set(next.get() + 1);

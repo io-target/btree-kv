@@ -475,6 +475,7 @@ impl<D: Device> Core<D> {
         chain.map_or(0, |c| c.bytes)
     }
 
+    #[cfg(test)]
     pub fn height(&self) -> u8 {
         self.height
     }
@@ -537,6 +538,7 @@ impl<D: Device> Core<D> {
         (self.chain.clone(), self.changes.clone())
     }
 
+    #[cfg(test)]
     pub fn pages_in_memory(&self) -> usize {
         self.map.len()
     }
@@ -769,11 +771,13 @@ impl<D: Device> Core<D> {
         self.dirty
     }
 
+    #[cfg(test)]
     pub fn evictions(&self) -> u64 {
         self.evictions
     }
 
     /// Forget every clean page, so that the next use loads it again.
+    #[cfg(test)]
     pub fn evict_clean(&mut self) {
         for f in 0..self.frames.len() as u32 {
             if self.frames[f as usize].as_ref().is_some_and(|fr| !fr.dirty) {
@@ -1131,6 +1135,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Dead subtrees that could not be read.
+    #[cfg(test)]
     pub fn leaked(&self) -> u64 {
         self.leaked
     }

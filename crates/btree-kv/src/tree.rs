@@ -13,7 +13,9 @@ pub mod page;
 #[allow(clippy::module_inception)] // the async layer; docs/design.md calls it tree.rs
 mod tree;
 
-pub use batch::{Batch, Op, Ops, decode};
+#[cfg(test)]
+pub use batch::Op;
+pub use batch::{Batch, decode};
 pub use core::Cursor;
 pub use error::{Error, Result};
 pub use tree::{Config, Tree};

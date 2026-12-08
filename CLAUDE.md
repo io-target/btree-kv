@@ -44,6 +44,11 @@ design constraint:
 
 `crates/btree-kv/tests/layers.rs` fails if a layer names one above it.
 
+Public: the store's types at the crate root (`Store`, `Config`, `Error`,
+...), and the modules `io`, `sim` and `uring`. `kv`, `tree` and `wal` are
+private, so an item one layer needs from another is `pub(crate)` or `pub`
+inside a private module, never a promise to callers.
+
 `uring` is the one module with `unsafe`. Without the feature, `lib.rs`
 forbids `unsafe` in the whole crate; with it, `unsafe` is denied
 everywhere else. Its tests run only in the `--all-features` commands.

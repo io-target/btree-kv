@@ -95,7 +95,7 @@ section of [`design.md`](design.md).
 | Term | Meaning | Design |
 |---|---|---|
 | Checkpoint | Make the tree as it is now the durable one | 8 |
-| Store | `btree_kv::kv::Store`: one tree and one log on one device | 10 |
+| Store | `btree_kv::Store`: one tree and one log on one device | 10 |
 | Checkpoint shares | `checkpoint_log_percent` and `checkpoint_dirty_percent`: how much of the log or of the cache may fill before `run` starts a checkpoint | 38 |
 | Root slot | One of two pages (A, B) that name the root of a checkpoint. The valid one with the greater number wins | 8.1 |
 | Bitmap | One bit per page: in use or free. On the device: the whole bitmap of some checkpoint, plus a change list for each one since | 8.1, 36.1 |

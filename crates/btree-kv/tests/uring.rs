@@ -2,14 +2,13 @@
 
 #![cfg(all(feature = "uring", target_os = "linux"))]
 
-use btree_kv::io::sim::{Rng, block_on};
-use btree_kv::kv::{Config, ScanCursor, Store};
+use btree_kv::sim::{Rng, block_on};
 use btree_kv::uring::{Durability, Options, UringDevice};
+use btree_kv::{Config, ScanCursor, Store};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
 
 /// A fresh path in the temp directory, removed when dropped.
 struct Temp(PathBuf);
@@ -54,16 +53,10 @@ fn the_store_runs_on_it() {
 
 fn the_store_runs(name: &str, opts: Options) {
     let tmp = Temp::new(name);
-    let cfg = Config {
-        page_size: 4096,
-        cache_pages: 256,
-        delta_cap: 16 << 20,
-        log_blocks: 1024,
-        id: 9,
-        checkpoint_interval: Duration::from_secs(5),
-        checkpoint_log_percent: Config::LOG_SHARE,
-        checkpoint_dirty_percent: Config::DIRTY_SHARE,
-    };
+    let mut cfg = Config::default();
+    cfg.page_size = 4096;
+    cfg.cache_pages = 256;
+    cfg.id = 9;
     let mut model = BTreeMap::new();
     {
         let dev = Rc::new(UringDevice::create_with(&tmp.0, 4096, 1 << 14, opts).unwrap());

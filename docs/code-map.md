@@ -27,7 +27,7 @@ against the source.
  Cargo.toml                    the workspace: two crates, lints, edition 2024
  crates/
    btree-kv/                   the engine: one crate, one module per layer
-     src/lib.rs                  the layers and what each may name
+     src/lib.rs                  the layers; the public API: Store, Config, Error ... at the root
      src/io.rs                   I/O foundation, depends on nothing: re-exports
      src/io/device.rs            Device, IoBuf, Geometry, Error
      src/io/clock.rs             Clock
@@ -182,7 +182,7 @@ the ones before.
 | # | Stop | Files | What to look for |
 |---|---|---|---|
 | 1 | The agreed design | `CLAUDE.md`, `docs/plan.md` | The layers and the rules. Every later stop is one of them in code |
-| 2 | The layers | `crates/btree-kv/src/lib.rs`, `docs/diagrams/framework.png` | One engine crate, one module per layer; `unsafe` forbidden by the workspace lints |
+| 2 | The layers | `crates/btree-kv/src/lib.rs`, `docs/diagrams/framework.png` | One engine crate, one module per layer. Public: the store's types at the root, `io`, `sim`, `uring`. `unsafe` only in `uring` |
 | 3 | The entry point | `kv.rs`, `btree-kv/examples/bench.rs` | `Store`: what a user sees. Skim it now, come back at stop 12 |
 | 4 | Device and clock | `io/device.rs`, `clock.rs` | Buffers go in by value and come back with the result |
 | 5 | Small blocks | `io/slice.rs`, `crc.rs`, `event.rs` | Three tools everything above uses |

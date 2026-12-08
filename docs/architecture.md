@@ -61,6 +61,10 @@ arrow is a `use` from one module to another. There is none between `tree`
 and `wal`: `crates/btree-kv/tests/layers.rs` fails if a layer names one
 above it.
 
+A caller sees the store's types at the crate root (`btree_kv::Store`,
+`Config`, `Error`, `WriteBatch`, `ScanCursor`, `Stats`, `Lsn`), and the
+modules `io`, `sim` and `uring`. `tree` and `wal` are private.
+
 ### 1.2 What each part does
 
 | Module or crate | Job | Lines | `unsafe` |
@@ -208,8 +212,8 @@ sequenceDiagram
 `commit` is `Store::commit_with` in `crates/btree-kv/src/kv.rs`. The gate
 is asked at the start of every try, so the first time before any page
 is loaded, and the last time in the very step that applies. A
-batch that the log can never hold fails with `Log(Full)` or
-`Log(TooLarge)`.
+batch that the log can never hold fails with `LogFull` or
+`BatchTooLarge`.
 
 ### 4.2 The rules a commit keeps
 
@@ -363,7 +367,7 @@ a while, so a batch cannot lose a page it loaded a moment ago.
 | `checkpoint_log_percent` of the log ring is in use (50, as a rule) | `run` | Starts a checkpoint |
 | `checkpoint_interval` has passed | `run` | Starts a checkpoint |
 | Half the cache is dirty | `commit` | Makes a checkpoint, or waits for the one that runs |
-| The log ring has no room for the record | `commit` | The same; it fails with `Log(Full)` only when a checkpoint could release nothing |
+| The log ring has no room for the record | `commit` | The same; it fails with `LogFull` only when a checkpoint could release nothing |
 | A batch misses more than half of `cache_pages` pages | `commit` | `BatchTooLarge`; nothing changed |
 
 `run` starts a checkpoint only when something was committed since the
