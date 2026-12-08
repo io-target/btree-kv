@@ -453,7 +453,7 @@ tests, tools and small stores.
 
 **A new file is written once, all of it.** `FileDevice::create` and
 `UringDevice::create` give the file its length and then write zeroes to
-every block (`btree_kv::io::file::fill`). A file that only has a length has no
+every block (`io::file::fill`). A file that only has a length has no
 blocks on the drive. The file system then gives it blocks at the first
 write to each part, and a sync after such a write waits for the journal
 of the file system. The store pays that at every commit, until each part
@@ -720,7 +720,7 @@ flowchart TD
     apply --> durable["wal.durable(lsn).await: DURABLE"]
     durable --> ok(["Ok(lsn)"])
     gate -- "no, and a checkpoint<br/>can release log" --> ckpt
-    gate -- "no, and it cannot:<br/>the batch is too large" --> full(["Log(Full) or Log(TooLarge)"])
+    gate -- "no, and it cannot:<br/>the batch is too large" --> full(["LogFull or BatchTooLarge"])
 ```
 
 | Rule | How it is kept |
@@ -3075,13 +3075,14 @@ the store uses, and only that is a promise once the crate is published.
 | Path | Public | What is there |
 |---|---|---|
 | `btree_kv::{Store, Config, Error, Result, WriteBatch, ScanCursor, Stats, Lsn}` | Yes | The store and the types of its calls |
-| `btree_kv::io` | Yes | `Device`, `Clock`, `IoBuf`, `Geometry`, `Slice`, `Event`, `file::FileDevice` |
+| `btree_kv::io` | Yes | `Device`, `Clock`, `IoBuf`, `Geometry`, `IoResult`, `Error`, `Result`, `file::FileDevice` |
 | `btree_kv::sim` | Yes | The simulated device, clock and executor: the module `io::sim` |
 | `btree_kv::uring` | With the feature `uring` | `UringDevice` |
 | `kv`, `tree`, `wal` | No | |
 
-Methods of the tree and the log that only tests call are
-`#[cfg(test)]`. `WriteBatch` keeps `as_bytes`, whose length is the size
+`Slice`, `Event`, `crc32c` and `file::fill` of `io` are for the layers
+above, so they are `pub(crate)`. Methods of the tree and the log that
+only tests call are `#[cfg(test)]`. `WriteBatch` keeps `as_bytes`, whose length is the size
 of the batch; `into_bytes` and `ops` are for the store only.
 
 A re-export at the root is one more way for a lower layer to name a

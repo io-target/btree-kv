@@ -33,7 +33,7 @@ You need current stable Rust (2024 edition). The feature `uring` needs Linux.
 | Format check | `cargo fmt --all --check` |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` |
 | All tests | `cargo test --workspace` |
-| The same with the feature `bytes` | `cargo test --workspace --all-features` |
+| The same with the features `bytes` and `uring` (Linux) | `cargo test --workspace --all-features` |
 | One test, by part of its name | `cargo test -p btree-kv a_crash_tears` |
 | Benchmark in memory | `cargo run --release -p btree-kv --example bench` |
 | Benchmark on a file or drive | `cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [mode]` |
@@ -178,7 +178,8 @@ before `commit` returns.
 
 | Error | Meaning | What to do |
 |---|---|---|
-| `Corrupt(..)` | A page or a log record failed its checks | That call fails; other pages keep working |
+| `Corrupt(..)` from a read | A page failed its checks | That call fails; other pages keep working |
+| `Corrupt(..)` from `open` | A checkpoint or the log is damaged; the store does not open | Restore the device from a copy |
 | `Poisoned` | A device write failed earlier | Open the store again |
 | `KeyTooLong { .. }`, `EntryTooLarge { .. }` | Over the limits above | Split the value |
 | `BatchTooLarge` | The batch touches too many pages, or is larger than one log unit; nothing changed | A smaller batch |
@@ -187,7 +188,7 @@ before `commit` returns.
 | `LogFull` | The batch does not fit in the log even after a checkpoint | A smaller batch, or a larger `log_blocks` |
 | `NotAStore(..)` | The device holds no store, or one of another `id`, page size or log size | Check the device and the `Config` |
 | `BadConfig(..)` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small; at `open`, also a cache too small to replay a batch of the log | Fix the `Config`; at `open`, the `cache_pages` the store was written with |
-| `Io(..)` | The device failed a call | |
+| `Io(..)` | The device failed a call. A failed write (of a commit, `durable`, `apply_unlogged` or a checkpoint) poisons the store; a failed read fails only its own call | After a write: open the store again. After a read: try again |
 
 `Error` is one flat enum, and new variants may come in a minor release:
 keep a `_` arm when you match it.

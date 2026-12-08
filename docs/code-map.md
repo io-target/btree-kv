@@ -240,7 +240,7 @@ A short path for someone in a hurry: stops 3, 8, 9 and 12.
 | How does eviction choose a page? | `Core::evict_one` |
 | Where are checkpoint triggers? | `Store::wants_checkpoint`, `Store::run`, `Config::check` |
 | What makes a commit wait? | The loop in `Store::commit_with` |
-| Where is a new file written in full? | `btree_kv::io::file::fill` |
+| Where is a new file written in full? | `io::file::fill` (crate-private) |
 | How is a crash injected in a test? | `SimDevice::crash_at_write` |
 | How do I check a whole tree? | `Store::check`, `Core::check` |
 

@@ -26,7 +26,7 @@ fn io(e: std::io::Error) -> Error {
 /// here, once: about a second for each gigabyte on a fast drive.
 ///
 /// To make a file without this, make it yourself and open it.
-pub fn fill(file: &File, len: u64) -> std::io::Result<()> {
+pub(crate) fn fill(file: &File, len: u64) -> std::io::Result<()> {
     file.set_len(len)?;
     let zeros = vec![0u8; 1 << 20];
     let mut at = 0;
@@ -39,7 +39,9 @@ pub fn fill(file: &File, len: u64) -> std::io::Result<()> {
 }
 
 impl FileDevice {
-    /// Create the file, `blocks` blocks long and reading as zeroes, with all its blocks on the drive: see [`fill`].
+    /// Create the file, `blocks` blocks long and reading as zeroes, with all its blocks on the drive. Every byte is
+    /// written once, about a second for each gigabyte: a file that only has a length gets its blocks at the first
+    /// write to each part, and a sync after such a write waits for the journal of the file system.
     /// It must not exist yet.
     pub fn create(path: &Path, block_size: u32, blocks: u64) -> Result<FileDevice> {
         let file = OpenOptions::new()

@@ -1,7 +1,8 @@
 //! An embedded, async key-value store: a copy-on-write B+tree plus a write-ahead log.
 //!
 //! The engine is generic over a [`io::Device`] and an [`io::Clock`], never spawns a task or a thread, and leaves the
-//! runtime to the caller. See `docs/architecture.md` for the shape and `docs/design.md` for every decision.
+//! runtime to the caller. See [architecture.md][architecture] for the shape and [design.md][design] for every
+//! decision.
 //!
 //! The store is [`Store`]: create or open one on a device with a [`Config`], put changes in a [`WriteBatch`] and
 //! commit it, read with `get`, `get_with`, `get_le_with` and `scan`. Every call returns a [`Result`] with the one
@@ -28,6 +29,9 @@
 //!
 //! **No `unsafe` code.** Without the feature `uring` the crate forbids it. With `uring` it is denied everywhere but in
 //! that one module, which hands buffer pointers to the kernel.
+//!
+//! [architecture]: https://github.com/io-target/btree/blob/main/docs/architecture.md
+//! [design]: https://github.com/io-target/btree/blob/main/docs/design.md
 
 #![cfg_attr(not(feature = "uring"), forbid(unsafe_code))]
 

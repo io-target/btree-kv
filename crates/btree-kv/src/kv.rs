@@ -39,8 +39,10 @@ pub use crate::tree::{Batch as WriteBatch, Cursor as ScanCursor};
 
 /// Why a store call failed.
 ///
-/// Each variant is something a caller can act on; the table in `docs/getting-started.md` says what to do. New
-/// variants may come in a minor release.
+/// Each variant is something a caller can act on; the [table of errors][errors] says what to do. New variants may
+/// come in a minor release.
+///
+/// [errors]: https://github.com/io-target/btree/blob/main/docs/getting-started.md#53-errors
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -59,9 +61,11 @@ pub enum Error {
     /// The batch does not fit in the log even right after a checkpoint. A smaller batch, or a larger
     /// [`Config::log_blocks`].
     LogFull,
-    /// What was read from the device is not what was written there. That call fails; other pages keep working.
+    /// What was read from the device is not what was written there. From a read, that call fails and other pages
+    /// keep working. From [`Store::open`], a checkpoint or the log is damaged, and the store does not open.
     Corrupt(String),
-    /// The device failed.
+    /// The device failed. If it failed a write (of a commit, `durable`, `apply_unlogged` or a checkpoint), the store
+    /// is poisoned: every later call returns [`Error::Poisoned`]. A failed read fails only its own call.
     Io(crate::io::Error),
     /// The device does not hold a store of this configuration.
     NotAStore(&'static str),
@@ -153,7 +157,8 @@ pub struct Config {
     pub page_size: usize,
     /// Most tree pages to keep in memory.
     pub cache_pages: usize,
-    /// Most bytes of leaf delta chains to keep in memory; 0 turns leaf deltas off. See `crate::tree::Config`.
+    /// Most bytes of leaf delta chains to keep in memory. A checkpoint then writes the changes of a leaf, not the
+    /// whole leaf, until its chain is folded. 0 turns leaf deltas off: every changed leaf is written whole.
     pub delta_cap: usize,
     /// Device blocks of the log ring.
     pub log_blocks: u64,
