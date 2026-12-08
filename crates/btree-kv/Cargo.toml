@@ -1,0 +1,18 @@
+[package]
+name = "btree-kv"
+description = "An embedded, async key-value store: a copy-on-write B+tree with a write-ahead log, generic over device and clock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Conversions between device buffers and `bytes::Bytes` without a copy, for callers that pass data to and from a network.
+bytes = ["dep:bytes"]
+
+[dependencies]
+crc32c = "0.6.8"
+bytes = { version = "1.9", optional = true }

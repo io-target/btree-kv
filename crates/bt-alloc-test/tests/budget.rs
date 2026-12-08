@@ -3,9 +3,9 @@
 //! A read of a page that is in memory must not allocate at all. A commit may allocate only a small, fixed number of
 //! times, however large the store is.
 
-use bt_io::sim::{SimDevice, block_on};
-use bt_kv::{Config, Store};
-use bt_tree::Cursor;
+use btree_kv::io::sim::{SimDevice, block_on};
+use btree_kv::kv::{Config, Store};
+use btree_kv::tree::Cursor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ops::ControlFlow;
 use std::rc::Rc;

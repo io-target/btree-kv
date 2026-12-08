@@ -24,7 +24,7 @@
 //!
 //! **When is a write durable?** That depends on the drive, and the caller says which it has: see [`Durability`].
 
-use bt_io::{Device, Error, Geometry, IoBuf, IoResult, Result};
+use btree_kv::io::{Device, Error, Geometry, IoBuf, IoResult, Result};
 use io_uring::{IoUring, opcode, types};
 use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
@@ -368,10 +368,10 @@ impl UringDevice {
             .create_new(true)
             .open(path)
             .map_err(io)?;
-        // Every block is written once: see `bt_io::file::fill`. Through a second handle, since a handle for direct
+        // Every block is written once: see `btree_kv::io::file::fill`. Through a second handle, since a handle for direct
         // I/O takes only aligned buffers; what that leaves in the page cache is dropped again.
         let plain = OpenOptions::new().write(true).open(path).map_err(io)?;
-        bt_io::file::fill(&plain, u64::from(block_size) * blocks).map_err(io)?;
+        btree_kv::io::file::fill(&plain, u64::from(block_size) * blocks).map_err(io)?;
         // SAFETY: a call on a file descriptor that is open; it gives advice and touches no memory of this process.
         unsafe { libc::posix_fadvise(plain.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         UringDevice::with(file, block_size, blocks, opts)
@@ -671,8 +671,8 @@ impl Device for UringDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bt_io::sim::{Executor, Rng, block_on};
-    use bt_kv::{Config, Store};
+    use btree_kv::io::sim::{Executor, Rng, block_on};
+    use btree_kv::kv::{Config, Store};
     use std::collections::BTreeMap;
     use std::ops::ControlFlow;
     use std::path::PathBuf;
@@ -971,7 +971,7 @@ mod tests {
             .collect();
         for w in &mut writes {
             assert!(
-                bt_io::sim::poll_once(w.as_mut()).is_none(),
+                btree_kv::io::sim::poll_once(w.as_mut()).is_none(),
                 "a request waits for the kernel"
             );
         }
@@ -1026,7 +1026,7 @@ mod tests {
         let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
         {
             let mut w = std::pin::pin!(d.write_at(0, filled(1, 4096)));
-            assert!(bt_io::sim::poll_once(w.as_mut()).is_none() || d.slots.borrow().is_empty());
+            assert!(btree_kv::io::sim::poll_once(w.as_mut()).is_none() || d.slots.borrow().is_empty());
         }
         // the request is in the kernel; its buffer stays with the device until it completes
         while !d.slots.borrow().is_empty() {
@@ -1085,7 +1085,7 @@ mod tests {
             got.insert(k.to_vec(), v.to_vec());
             ControlFlow::Continue(())
         };
-        block_on(s.scan(&mut bt_tree::Cursor::new(b"", None), all)).unwrap();
+        block_on(s.scan(&mut btree_kv::tree::Cursor::new(b"", None), all)).unwrap();
         assert_eq!(got, model);
         assert_eq!(block_on(s.check()), Ok(model.len()));
     }

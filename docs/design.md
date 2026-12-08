@@ -5,12 +5,12 @@ This file describes what is built. It grows with each commit.
 
 ## Contents
 
-- [1. `bt-io`: the device and the clock](#1-bt-io-the-device-and-the-clock)
+- [1. `io`: the device and the clock](#1-io-the-device-and-the-clock)
   - [1.1 The traits](#11-the-traits)
   - [1.2 `Slice`: one device, several regions](#12-slice-one-device-several-regions)
   - [1.3 The simulated device](#13-the-simulated-device)
-- [2. `bt-tree`: the page](#2-bt-tree-the-page)
-- [3. `bt-tree`: the tree in memory](#3-bt-tree-the-tree-in-memory)
+- [2. `tree`: the page](#2-tree-the-page)
+- [3. `tree`: the tree in memory](#3-tree-the-tree-in-memory)
 - [4. Ordered reads: scan and predecessor](#4-ordered-reads-scan-and-predecessor)
   - [4.1 Scan](#41-scan)
   - [4.2 Predecessor](#42-predecessor)
@@ -27,13 +27,13 @@ This file describes what is built. It grows with each commit.
   - [8.3 When a page may be used again](#83-when-a-page-may-be-used-again)
   - [8.4 Failure](#84-failure)
   - [8.5 Tests](#85-tests)
-- [9. `bt-wal`: the log](#9-bt-wal-the-log)
+- [9. `wal`: the log](#9-wal-the-log)
   - [9.1 The API](#91-the-api)
   - [9.2 Rules](#92-rules)
   - [9.3 Group commit](#93-group-commit)
   - [9.4 Copies](#94-copies)
   - [9.5 Tests](#95-tests)
-- [10. `bt-kv`: the store](#10-bt-kv-the-store)
+- [10. `kv`: the store](#10-kv-the-store)
   - [10.1 Commit](#101-commit)
   - [10.2 Visible before durable](#102-visible-before-durable)
   - [10.3 Checkpoint](#103-checkpoint)
@@ -139,14 +139,14 @@ This file describes what is built. It grows with each commit.
   - [38.1 What the two shares do](#381-what-the-two-shares-do)
   - [38.2 The usual values](#382-the-usual-values)
 
-## 1. `bt-io`: the device and the clock
+## 1. `io`: the device and the clock
 
 The engine never opens a file or a drive. It is given a `Device` and a
 `Clock`, and the caller decides what stands behind them.
 
 ```
- engine code                bt-io                       behind the trait
- -----------                -----                       ----------------
+ engine code                io                          behind the trait
+ -----------                --                          ----------------
  read_at / write_at  --->   trait Device   <--- impl    SimDevice (tests)
  sync                                                   FileDevice      (section 6.4)
                                                         UringDevice     (section 17)
@@ -172,7 +172,7 @@ Rules:
 - Offsets and lengths are whole blocks. `Geometry::check` is the one
   place that decides whether a transfer is allowed.
 - Every method takes `&self`, so many calls can be in flight.
-- The futures need not be `Send`. Nothing in `bt-io` spawns a task.
+- The futures need not be `Send`. Nothing in `io` spawns a task.
 - `&D` and `Rc<D>` are devices too, so a device can be shared.
 
 ### 1.2 `Slice`: one device, several regions
@@ -215,7 +215,7 @@ on, a sleep jumps time to its own end.
 never completes. `sim::Executor` runs several tasks in a seeded order
 (section 7).
 
-## 2. `bt-tree`: the page
+## 2. `tree`: the page
 
 A page is one block-aligned image. The bytes in memory are the bytes on
 the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
@@ -258,10 +258,10 @@ returns `Ok`, no accessor can panic on that page. A fuzz test damages
 pages at random, fixes the checksum, and reads every page that still
 passes.
 
-The checksum is CRC-32C. `bt-io` takes it from the `crc32c` crate, which
+The checksum is CRC-32C. `io` takes it from the `crc32c` crate, which
 uses the CRC instructions of the CPU (section 31.1).
 
-## 3. `bt-tree`: the tree in memory
+## 3. `tree`: the tree in memory
 
 ```
  Tree
@@ -439,14 +439,14 @@ whole on the device (section 8).
 
 ### 6.4 A plain file as a device
 
-`bt_io::file::FileDevice` implements `Device` with ordinary positional
+`btree_kv::io::file::FileDevice` implements `Device` with ordinary positional
 reads and writes. Its `sync` is `fdatasync`, which is where a write that
 sits in the page cache reaches the media. Its calls block, so it is for
 tests, tools and small stores.
 
 **A new file is written once, all of it.** `FileDevice::create` and
 `UringDevice::create` give the file its length and then write zeroes to
-every block (`bt_io::file::fill`). A file that only has a length has no
+every block (`btree_kv::io::file::fill`). A file that only has a length has no
 blocks on the drive. The file system then gives it blocks at the first
 write to each part, and a sync after such a write waits for the journal
 of the file system. The store pays that at every commit, until each part
@@ -511,7 +511,7 @@ that found the condition false).
 **Checkpoints and changes.** A checkpoint writes the tree of one moment
 while changes go on: section 11.
 
-**Testing interleavings.** `bt_io::sim::Executor` polls several tasks one
+**Testing interleavings.** `btree_kv::io::sim::Executor` polls several tasks one
 at a time, in an order a seed decides; the simulated device makes every
 I/O call pending once. A test with writers, readers and a flusher in
 flight records the order in which batches were applied and checks, for
@@ -604,7 +604,7 @@ checkpoint.
 - With writers, readers and a checkpointer in flight, a copy of the
   device taken after each checkpoint opens to the model of that moment.
 
-## 9. `bt-wal`: the log
+## 9. `wal`: the log
 
 A ring of opaque records on a device. The log does not know what a
 record means.
@@ -674,9 +674,9 @@ once, into the device buffer of its unit, when the unit is written.
 - Any flipped byte in the ring ends the replay early, with no panic and no
   wrong record.
 
-## 10. `bt-kv`: the store
+## 10. `kv`: the store
 
-`bt-kv` joins the tree and the log. Neither knows the other.
+`kv` joins the tree and the log. Neither knows the other.
 
 ```
  block:   0            1          2 ... 2+log_blocks-1      2+log_blocks ... the end
@@ -1075,7 +1075,7 @@ time jumps: without that, a loop of sleeps would never let them run.
 
 `crates/bt-alloc-test` installs a counting global allocator and measures
 the store. It is a crate of its own because a global allocator needs
-`unsafe`, which the engine crates forbid.
+`unsafe`, which the engine crate forbids.
 
 | Path | Allocations |
 |---|---|
@@ -1107,7 +1107,7 @@ io_uring. It is the backend for real use on Linux.
 | Driving the ring | Every poll of a call after its first submits and takes completions, so an executor that polls in a loop needs nothing more. An executor that sleeps until a waker fires calls `UringDevice::wait` when it has nothing to run; one that never sleeps may call `UringDevice::poll` |
 | Durability | By default the file is opened without `O_DIRECT` and `sync` is an `fdatasync` through the ring. The engine calls it at its durability points. Direct I/O and the other modes: section 25 |
 
-This is the one engine crate with `unsafe`: where the request that points
+This is the one crate of the engine with `unsafe`: where the request that points
 into the buffer is put in the ring, in the aligned buffer of section 25,
 in the arena of section 28 and where it is registered, and in the
 `posix_fadvise` call of `create_with`. It does not use the workspace
@@ -1119,7 +1119,7 @@ file through io_uring.
 
 ## 18. Write cost, measured
 
-`cargo run --release -p bt-kv --example bench` runs the shape of the
+`cargo run --release -p btree-kv --example bench` runs the shape of the
 requirement note's runs: 200,000 objects of three records each (one per
 "kind", so they sit in three parts of the tree), 8 KiB pages, eight tasks
 committing, the background task making checkpoints. One commit changes
@@ -1350,8 +1350,8 @@ The benchmark now reports "chains not folded": 0 in every run.
 
 ## 22. Leaf deltas: the cap as a setting, and what it buys (17d)
 
-`delta_cap` is now a field of `bt_kv::Config` too, and the store hands it
-to its tree. 0 turns leaf deltas off. `bt_tree::Config::DEFAULT` and the
+`delta_cap` is now a field of `btree_kv::kv::Config` too, and the store hands it
+to its tree. 0 turns leaf deltas off. `btree_kv::tree::Config::DEFAULT` and the
 benchmark keep 16 MiB, the value ceph-rust uses per tree.
 
 ### 22.1 The benchmark with three caps
@@ -1688,7 +1688,7 @@ whole sectors, are refused.
 ## 26. Buffers to and from `bytes` (21)
 
 A caller between a network and the device wants to pass data on without
-copying it. Behind the feature `bytes` (off by default, in `bt-io` and
+copying it. Behind the feature `bytes` (off by default, in `io` and
 `bt-uring`), as in ceph-rust:
 
 | Call | Meaning |
@@ -1719,11 +1719,11 @@ blocks give `None`. CI runs lints and tests with the feature on and off.
 ## 27. The benchmark on a real device (22)
 
 The benchmark of section 18 is now one piece of code for any device and
-any executor (`crates/bt-kv/examples/common`), with two front ends:
+any executor (`crates/btree-kv/examples/common`), with two front ends:
 
 | Example | Device | Executor | Updates per second mean |
 |---|---|---|---|
-| `cargo run --release -p bt-kv --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
+| `cargo run --release -p btree-kv --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
 | `cargo run --release -p bt-uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB, or `BT_STORE_GB`) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
 
 Two things the real front end needed:
@@ -2023,10 +2023,10 @@ It creates 200 000 small objects and then sends transactions to random
 objects, 64 at a time. One transaction writes 4 KiB of data, two
 attributes, a log key and a trim. The cache holds the whole tree. The
 store wants 4 KiB sectors, so it ran on a loop device with direct I/O
-over the drive; the `bt-kv` profile of 31.2 was taken on the same loop
+over the drive; the `kv` profile of 31.2 was taken on the same loop
 device.
 
-| | `bt-kv` (`bench_uring`) | ceph-rust store (`cold4k:64`) |
+| | `kv` (`bench_uring`) | ceph-rust store (`cold4k:64`) |
 |---|---|---|
 | What one operation is | 3 puts of 200 B values | A 4 KiB data write, 2 attributes, a log key, a trim |
 | Operations per second, cache holds the tree | 49 K uniform, 115 K skewed | 37 K to 40 K uniform |
@@ -2069,7 +2069,7 @@ allocations in the commit path, and the freeze.
 
 The table in 31.3 compares two different operations. For a fair
 comparison both engines must do the same calls. The part of ceph-rust
-that matches `bt-kv` is one **shard**: a tree, a log and checkpoints
+that matches `kv` is one **shard**: a tree, a log and checkpoints
 behind `Shard::submit` (puts and deletes), `Shard::get` and
 `Shard::poll`, with no object layer above. `bench/ceph-rust/kv.rs` adds
 a mode to ceph-rust's tool that drives one shard with the workload of
@@ -2088,7 +2088,7 @@ on the drive set to write-through.
 
 **Three puts of 200-byte values** (our usual benchmark):
 
-| Run | Cache | `bt-kv` txn/s | ceph-rust txn/s | `bt-kv` B written / txn | ceph-rust B written / txn |
+| Run | Cache | `kv` txn/s | ceph-rust txn/s | `kv` B written / txn | ceph-rust B written / txn |
 |---|---|---|---|---|---|
 | Create | larger than the tree | 206 K | 399 K to 532 K | 2 040 | 1 504 |
 | Overwrite, uniform | larger than the tree | 47 K | 74 K | 9 646 | 5 178 |
@@ -2103,7 +2103,7 @@ shape was traced with `bpftrace` from ceph-rust's store benchmark with
 its data write turned off: keys of 88, 11, 17, 10 and 34 bytes, values of
 251, 33 and 181 bytes, a log of changes for each of 32 groups.
 
-| Run | Cache | `bt-kv` txn/s | ceph-rust txn/s | `bt-kv` B written / txn | ceph-rust B written / txn |
+| Run | Cache | `kv` txn/s | ceph-rust txn/s | `kv` B written / txn | ceph-rust B written / txn |
 |---|---|---|---|---|---|
 | Create | larger than the tree | 138 K | 193 K to 222 K | 1 510 | 1 496 |
 | Overwrite, uniform | larger than the tree | 66 K | 72 K | 4 760 | 2 919 |
@@ -2279,7 +2279,7 @@ A create run of a million objects on each engine
 (`BT_CREATE_ONLY=1 BT_OBJECTS=1000000`, `--kv --nobj 1000000`): one
 transaction cost us 4.6 µs of CPU and ceph-rust 2.4 µs.
 
-| µs per transaction | `bt-kv` | ceph-rust |
+| µs per transaction | `kv` | ceph-rust |
 |---|---|---|
 | Kernel | 1.72 | 0.53 |
 | Tree: search and insert in pages | 0.86 | 0.57 |
@@ -2743,7 +2743,7 @@ will be a bit here, and old code will refuse the store instead of
 reading it wrong.
 
 The tree keeps its own word because it does not know the superblock:
-that belongs to `bt-kv` (section 36.3).
+that belongs to `kv` (section 36.3).
 
 Tests: slots of versions 1, 2 and 4 and slots with a feature bit are
 refused; the room after the header is not looked at.

@@ -1,0 +1,506 @@
+//! A write-ahead log: a ring of opaque records on a device.
+//!
+//! The log knows nothing about what a record means. A caller appends bytes and gets an LSN, waits until an LSN is
+//! durable, and after a restart gets the records back in order.
+//!
+//! ```text
+//! the ring:     | unit | unit | unit | ......free...... | unit | unit |
+//!                               head ^            tail ^
+//!
+//! a unit:       header (40 bytes) | record | record | ... | padding to a whole block
+//! header:       0 crc u32 | 4 magic u32 | 8 log id u64 | 16 first lsn u64 | 24 records u32 | 28 bytes u32
+//!               32 crc of the unit before u32 | 36 flags u32
+//! a record:     length u32 | bytes
+//! ```
+//!
+//! * A unit is one device write. Its checksum covers the header and the records, so a torn unit is not a unit.
+//! * Units are chained: each holds the checksum of the unit before it and the LSN it starts at. Replay follows the
+//!   chain and stops at the first block that is not the next unit. Old bytes in the ring can never be taken for it.
+//! * A unit never wraps around the end of the ring. If it does not fit there, a pad unit fills the rest and the unit
+//!   goes to block 0.
+//! * **Group commit.** One unit is written at a time. Records appended meanwhile wait and go out together in the next
+//!   unit.
+
+use crate::io::{Device, Event, crc32c};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fmt;
+
+const MAGIC: u32 = 0x5557_5442; // "BTWU"
+const HDR: usize = 40;
+const PAD: u32 = 1;
+/// Most blocks of one unit.
+const MAX_UNIT_BLOCKS: u32 = 64;
+
+/// The number of a record: 1 for the first record ever appended, then counting up.
+pub type Lsn = u64;
+
+/// Why a log call failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The device failed. The log accepts nothing more.
+    Io(crate::io::Error),
+    /// The ring has no room: release old units first.
+    Full,
+    /// The record is larger than one unit can hold.
+    TooLarge { len: usize, max: usize },
+    /// The device is too small or its blocks are too small for a log.
+    BadDevice(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "{e}"),
+            Error::Full => f.write_str("the log is full"),
+            Error::TooLarge { len, max } => write!(f, "record of {len} bytes, at most {max}"),
+            Error::BadDevice(m) => write!(f, "bad log device: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A place in the log where replay can start: the start of a unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    /// The block where the unit starts.
+    pub block: u64,
+    /// The LSN of its first record.
+    pub lsn: Lsn,
+    /// The checksum of the unit before it.
+    pub prev_crc: u32,
+}
+
+impl Position {
+    /// The start of a new log.
+    pub const START: Position = Position {
+        block: 0,
+        lsn: 1,
+        prev_crc: 0,
+    };
+}
+
+/// A unit that is in the ring.
+#[derive(Clone, Copy, Debug)]
+struct Unit {
+    at: Position,
+    blocks: u64,
+    /// LSN of its last record; `at.lsn - 1` for a pad unit.
+    last: Lsn,
+}
+
+/// Records that will go out as one unit.
+#[derive(Debug, Default)]
+struct Group {
+    first: Lsn,
+    records: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl State {
+    /// Add a unit at the end of the ring.
+    fn push(&mut self, unit: Unit) {
+        self.used += unit.blocks;
+        self.units.push_back(unit);
+    }
+}
+
+#[derive(Debug)]
+struct State {
+    /// Units in the ring, oldest first.
+    units: VecDeque<Unit>,
+    /// Blocks of all units in the ring: kept as a sum, because every append asks for it.
+    used: u64,
+    /// Where the next unit goes, and how it chains.
+    head: Position,
+    /// Records not yet written, oldest group first. Only the last group still takes records.
+    groups: VecDeque<Group>,
+    next_lsn: Lsn,
+    durable: Lsn,
+    writing: bool,
+    failed: Option<Error>,
+    /// Blocks written so far.
+    written: u64,
+}
+
+/// A write-ahead log on the device `D`.
+pub struct Wal<D: Device> {
+    dev: D,
+    id: u64,
+    bs: usize,
+    blocks: u64,
+    max_unit: usize,
+    st: RefCell<State>,
+    changed: Event,
+}
+
+impl<D: Device> fmt::Debug for Wal<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let st = self.st.borrow();
+        f.debug_struct("Wal")
+            .field("head", &st.head)
+            .field("durable", &st.durable)
+            .finish_non_exhaustive()
+    }
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+impl<D: Device> Wal<D> {
+    fn with(dev: D, id: u64) -> Result<Self> {
+        let geo = dev.geometry();
+        let bs = geo.block_size as usize;
+        if bs < 512 {
+            return Err(Error::BadDevice("blocks of at least 512 bytes are needed"));
+        }
+        let unit_blocks = MAX_UNIT_BLOCKS.min(geo.max_transfer);
+        if geo.blocks < 4 * u64::from(unit_blocks) {
+            return Err(Error::BadDevice("the ring must hold at least four units"));
+        }
+        Ok(Wal {
+            dev,
+            id,
+            bs,
+            blocks: geo.blocks,
+            max_unit: unit_blocks as usize * bs - HDR,
+            st: RefCell::new(State {
+                units: VecDeque::new(),
+                used: 0,
+                head: Position::START,
+                groups: VecDeque::new(),
+                next_lsn: 1,
+                durable: 0,
+                writing: false,
+                failed: None,
+                written: 0,
+            }),
+            changed: Event::default(),
+        })
+    }
+
+    /// A new, empty log on `dev`. `id` tells this log from any older log on the same device: units with another id
+    /// are not part of it. Nothing is written.
+    pub fn create(dev: D, id: u64) -> Result<Self> {
+        Wal::with(dev, id)
+    }
+
+    /// Open the log `id` and replay it from `start`: `f` gets every record from there on, in order, with its LSN.
+    /// The slices lie in the buffer that was read. New records are appended after the last one found.
+    pub async fn open(dev: D, id: u64, start: Position, mut f: impl FnMut(Lsn, &[u8])) -> Result<Self> {
+        let wal = Wal::with(dev, id)?;
+        let mut at = start;
+        // a ring of n blocks holds at most n units
+        for _ in 0..wal.blocks {
+            let Some((unit, buf)) = wal.read_unit(at).await? else {
+                break;
+            };
+            let b = buf.as_ref();
+            let mut rest = &b[HDR..HDR + u32_at(b, 28) as usize];
+            for lsn in at.lsn..=unit.last {
+                let len = u32_at(rest, 0) as usize;
+                f(lsn, &rest[4..4 + len]);
+                rest = &rest[4 + len..];
+            }
+            at = wal.after(&unit, u32_at(b, 0));
+            wal.st.borrow_mut().push(unit);
+        }
+        {
+            let mut st = wal.st.borrow_mut();
+            st.head = at;
+            st.next_lsn = at.lsn;
+            st.durable = at.lsn - 1;
+        }
+        Ok(wal)
+    }
+
+    /// Where the unit after `unit` starts.
+    fn after(&self, unit: &Unit, crc: u32) -> Position {
+        Position {
+            block: (unit.at.block + unit.blocks) % self.blocks,
+            lsn: unit.last + 1,
+            prev_crc: crc,
+        }
+    }
+
+    /// Read the unit that should start at `at`. `None`: what is there is not that unit, so the log ends here.
+    async fn read_unit(&self, at: Position) -> Result<Option<(Unit, D::Buf)>> {
+        let (r, mut buf) = self.dev.read_at(at.block, self.dev.alloc(self.bs)).await;
+        r.map_err(Error::Io)?;
+        let Some(blocks) = self.unit_blocks(buf.as_ref(), at) else {
+            return Ok(None);
+        };
+        if blocks > 1 && u32_at(buf.as_ref(), 36) & PAD == 0 {
+            let (r, whole) = self
+                .dev
+                .read_at(at.block, self.dev.alloc(blocks as usize * self.bs))
+                .await;
+            r.map_err(Error::Io)?;
+            buf = whole;
+        }
+        let b = buf.as_ref();
+        let (records, bytes) = (u64::from(u32_at(b, 24)), u32_at(b, 28) as usize);
+        if u32_at(b, 0) != crc32c(0, &b[4..HDR + bytes]) {
+            return Ok(None);
+        }
+        // the records must fill the unit exactly
+        let mut rest = &b[HDR..HDR + bytes];
+        for _ in 0..records {
+            if rest.len() < 4 || rest.len() - 4 < u32_at(rest, 0) as usize {
+                return Ok(None);
+            }
+            rest = &rest[4 + u32_at(rest, 0) as usize..];
+        }
+        if !rest.is_empty() {
+            return Ok(None);
+        }
+        let unit = Unit {
+            at,
+            blocks,
+            last: at.lsn + records - 1,
+        };
+        Ok(Some((unit, buf)))
+    }
+
+    /// Check the header in the first block of a unit expected at `at`, and return how many blocks the unit covers.
+    fn unit_blocks(&self, b: &[u8], at: Position) -> Option<u64> {
+        let (bytes, flags) = (u32_at(b, 28) as usize, u32_at(b, 36));
+        let ours = u32_at(b, 4) == MAGIC && u64_at(b, 8) == self.id;
+        let next = u64_at(b, 16) == at.lsn && u32_at(b, 32) == at.prev_crc;
+        if !ours || !next || bytes > self.max_unit {
+            return None;
+        }
+        let to_end = self.blocks - at.block;
+        if flags & PAD != 0 {
+            return (bytes == 0 && u32_at(b, 24) == 0).then_some(to_end);
+        }
+        let blocks = (HDR + bytes).div_ceil(self.bs) as u64;
+        (blocks <= to_end).then_some(blocks)
+    }
+
+    // ------------------------------------------------------------ append
+
+    /// Largest record this log takes.
+    pub fn max_record(&self) -> usize {
+        self.max_unit - 4
+    }
+
+    /// Blocks of the ring that are free.
+    pub fn free_blocks(&self) -> u64 {
+        let st = self.st.borrow();
+        debug_assert_eq!(st.used, st.units.iter().map(|u| u.blocks).sum::<u64>());
+        self.blocks - st.used
+    }
+
+    /// Blocks the waiting records need in the worst case (a pad before each unit), if a record of `len` bytes joins.
+    fn needed(&self, st: &State, len: usize) -> u64 {
+        let blocks = |bytes: usize| 2 * (HDR + bytes).div_ceil(self.bs) as u64;
+        let joins = st.groups.back().is_some_and(|g| g.bytes + len <= self.max_unit);
+        let mut need: u64 = st.groups.iter().map(|g| blocks(g.bytes)).sum();
+        match st.groups.back() {
+            Some(g) if joins => need += blocks(g.bytes + len) - blocks(g.bytes),
+            _ => need += blocks(len),
+        }
+        need
+    }
+
+    /// Would [`Wal::append`] take a record of `len` bytes right now?
+    pub fn check_room(&self, len: usize) -> Result<()> {
+        let st = self.st.borrow();
+        if let Some(e) = &st.failed {
+            return Err(e.clone());
+        }
+        if 4 + len > self.max_unit {
+            return Err(Error::TooLarge {
+                len,
+                max: self.max_record(),
+            });
+        }
+        if st.used + self.needed(&st, 4 + len) > self.blocks {
+            Err(Error::Full)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Add a record and return its LSN. Nothing waits: the record goes to the device when [`Wal::durable`] is called.
+    ///
+    /// The log takes the buffer as it is and copies it once, into the device buffer of its unit.
+    pub fn append(&self, record: Vec<u8>) -> Result<Lsn> {
+        self.check_room(record.len())?;
+        let mut st = self.st.borrow_mut();
+        let len = 4 + record.len();
+        let lsn = st.next_lsn;
+        if st.groups.back().is_none_or(|g| g.bytes + len > self.max_unit) {
+            st.groups.push_back(Group {
+                first: lsn,
+                ..Group::default()
+            });
+        }
+        let group = st.groups.back_mut().unwrap();
+        group.bytes += len;
+        group.records.push(record);
+        st.next_lsn += 1;
+        Ok(lsn)
+    }
+
+    /// Bytes written to the device so far.
+    pub fn bytes_written(&self) -> u64 {
+        self.st.borrow().written * self.bs as u64
+    }
+
+    /// The LSN of the latest record appended; 0 if there is none.
+    pub fn last_lsn(&self) -> Lsn {
+        self.st.borrow().next_lsn - 1
+    }
+
+    /// The latest LSN that is durable.
+    pub fn durable_lsn(&self) -> Lsn {
+        self.st.borrow().durable
+    }
+
+    // ------------------------------------------------------------ write
+
+    /// Return when the record `lsn` is on the device.
+    ///
+    /// One unit is written at a time. A caller that finds a write in flight waits for it; the records appended
+    /// meanwhile go out together in the next unit.
+    pub async fn durable(&self, lsn: Lsn) -> Result<()> {
+        // a record that was never appended cannot become durable: wait for the latest one
+        let lsn = lsn.min(self.last_lsn());
+        loop {
+            let job = {
+                let mut st = self.st.borrow_mut();
+                if let Some(e) = &st.failed {
+                    return Err(e.clone());
+                }
+                if st.durable >= lsn {
+                    return Ok(());
+                }
+                if st.writing {
+                    None
+                } else {
+                    Some(self.next_unit(&mut st))
+                }
+            };
+            let Some((pad, unit, buf)) = job else {
+                self.changed.wait().await;
+                continue;
+            };
+            let r = self.write_unit(pad, unit, buf).await;
+            let mut st = self.st.borrow_mut();
+            st.writing = false;
+            match r {
+                Ok(()) => st.durable = unit.last,
+                Err(e) => st.failed = Some(Error::Io(e)),
+            }
+            drop(st);
+            self.changed.notify();
+        }
+    }
+
+    /// Take the oldest waiting group and build its unit: where it goes, an optional pad unit before it, its bytes.
+    fn next_unit(&self, st: &mut State) -> (Option<D::Buf>, Unit, D::Buf) {
+        let group = st
+            .groups
+            .pop_front()
+            .expect("a record above the durable LSN is waiting");
+        st.writing = true;
+        let blocks = (HDR + group.bytes).div_ceil(self.bs) as u64;
+        let mut pad = None;
+        if st.head.block + blocks > self.blocks {
+            // the unit does not fit before the end of the ring: a pad unit takes the rest
+            let unit = Unit {
+                at: st.head,
+                blocks: self.blocks - st.head.block,
+                last: st.head.lsn - 1,
+            };
+            let mut buf = self.dev.alloc(self.bs);
+            let crc = self.encode(buf.as_mut(), &unit, PAD, &[]);
+            st.head = self.after(&unit, crc);
+            st.push(unit);
+            pad = Some(buf);
+        }
+        let unit = Unit {
+            at: st.head,
+            blocks,
+            last: group.first + group.records.len() as u64 - 1,
+        };
+        debug_assert_eq!(unit.at.lsn, group.first);
+        let mut buf = self.dev.alloc(blocks as usize * self.bs);
+        let crc = self.encode(buf.as_mut(), &unit, 0, &group.records);
+        st.head = self.after(&unit, crc);
+        st.written += blocks + u64::from(pad.is_some());
+        // in the ring from now on, so that a position taken during the write does not skip it
+        st.push(unit);
+        (pad, unit, buf)
+    }
+
+    /// Write the header and the records of a unit into `b` and return its checksum.
+    fn encode(&self, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -> u32 {
+        let mut at = HDR;
+        for r in records {
+            b[at..at + 4].copy_from_slice(&(r.len() as u32).to_le_bytes());
+            b[at + 4..at + 4 + r.len()].copy_from_slice(r);
+            at += 4 + r.len();
+        }
+        b[4..8].copy_from_slice(&MAGIC.to_le_bytes());
+        b[8..16].copy_from_slice(&self.id.to_le_bytes());
+        b[16..24].copy_from_slice(&unit.at.lsn.to_le_bytes());
+        b[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
+        b[28..32].copy_from_slice(&((at - HDR) as u32).to_le_bytes());
+        b[32..36].copy_from_slice(&unit.at.prev_crc.to_le_bytes());
+        b[36..40].copy_from_slice(&flags.to_le_bytes());
+        let crc = crc32c(0, &b[4..at]);
+        b[0..4].copy_from_slice(&crc.to_le_bytes());
+        crc
+    }
+
+    async fn write_unit(&self, pad: Option<D::Buf>, unit: Unit, buf: D::Buf) -> crate::io::Result<()> {
+        if let Some(pad) = pad {
+            // the pad starts where the ring ended for this unit: one block before the wrap is enough to find it
+            let at = self
+                .st
+                .borrow()
+                .units
+                .iter()
+                .rev()
+                .nth(1)
+                .expect("the pad unit")
+                .at
+                .block;
+            self.dev.write_at(at, pad).await.0?;
+        }
+        self.dev.write_at(unit.at.block, buf).await.0?;
+        self.dev.sync().await
+    }
+
+    // ------------------------------------------------------------ release
+
+    /// Where replay must start so that it delivers every record after `lsn`: the unit that holds record `lsn + 1`,
+    /// or the place of the next unit if that record is not in the ring yet.
+    pub fn position_after(&self, lsn: Lsn) -> Position {
+        let st = self.st.borrow();
+        st.units.iter().find(|u| u.last > lsn).map_or(st.head, |u| u.at)
+    }
+
+    /// Give the units before `pos` back to the ring. `pos` comes from [`Wal::position_after`].
+    pub fn release(&self, pos: Position) {
+        let mut st = self.st.borrow_mut();
+        while st.units.front().is_some_and(|u| u.at != pos) {
+            let unit = st.units.pop_front().expect("it was looked at");
+            st.used -= unit.blocks;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

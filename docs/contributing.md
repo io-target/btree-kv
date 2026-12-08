@@ -50,14 +50,14 @@ should fail; if none does, add the test.
 | Rule | In practice | Guarded by |
 |---|---|---|
 | **No change spans an `.await`** | Load every page first, then change the tree in one step. Never hold a `RefCell` borrow across an `.await`. New tree logic goes in `core.rs`, which has no `async fn` | Interleaving tests with a seeded executor |
-| **Visible before durable** | Apply, then log. Apply order = LSN order = log order = replay order | Crash tests in `bt-kv` |
+| **Visible before durable** | Apply, then log. Apply order = LSN order = log order = replay order | Crash tests in `kv` |
 | **The device owns its buffers** | Buffers go into `read_at` / `write_at` by value. The cache holds `D::Buf` directly | The type system |
 | **Zero-copy budget** | Reads and device traffic copy nothing. No new allocation on a cached read | `bt-alloc-test` |
 | **No runtime dependency** | No spawn, no thread, no `dyn` device, no tokio types in public APIs | Review |
 | **Nothing read from the device may panic** | Validate first; return `Corrupt` | Fuzz tests of pages, deltas, batches, root slots, log units |
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
-| **No `unsafe` in the base crates** | Only `bt-uring` and `bt-alloc-test` may use it | Workspace lints |
-| **The crate split** | `bt-tree` and `bt-wal` must not know each other | `Cargo.toml` of each crate |
+| **No `unsafe` in the engine** | Only `bt-uring` and `bt-alloc-test` may use it | Workspace lints |
+| **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `crates/btree-kv/tests/layers.rs` |
 | **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` in `bt-uring`; `bytes` behind a feature | Review |
 
 ### A common mistake
@@ -87,13 +87,13 @@ loop {
 
 | Tool | Where | What it checks |
 |---|---|---|
-| Simulated device | `bt_io::sim::SimDevice` | Every write can be a crash point: `crash_at_write(n)`, `lose_write(n)`, `flip_byte` |
+| Simulated device | `btree_kv::io::sim::SimDevice` | Every write can be a crash point: `crash_at_write(n)`, `lose_write(n)`, `flip_byte` |
 | Model test | Against `std::collections::BTreeMap` | Every operation gives the model's answer |
-| Seeded executor | `bt_io::sim::Executor` | Interleavings of calls in flight; a seed repeats a run exactly |
-| Simulated clock | `bt_io::sim::SimClock` | Timers and triggers without real time |
+| Seeded executor | `btree_kv::io::sim::Executor` | Interleavings of calls in flight; a seed repeats a run exactly |
+| Simulated clock | `btree_kv::io::sim::SimClock` | Timers and triggers without real time |
 | Whole-tree checker | `Tree::check`, `Store::check` | Key order, every page reached once, the bitmap equals what is reachable |
 | Counting allocator | `crates/bt-alloc-test` | The allocation budget |
-| Fuzz-style tests | In `page.rs`, `delta.rs`, `batch.rs`, `meta.rs`, `bt-wal/src/tests.rs` | Damaged bytes never panic |
+| Fuzz-style tests | In `page.rs`, `delta.rs`, `batch.rs`, `meta.rs`, `wal/tests.rs` | Damaged bytes never panic |
 
 ### 4.2 What a change should bring
 
@@ -122,7 +122,7 @@ The usual crash test, in words:
 ### 4.4 Names
 
 Test names are sentences: `a_committed_batch_survives_a_restart_without_a_checkpoint`.
-Run one by a part of its name: `cargo test -p bt-kv survives_a_restart`.
+Run one by a part of its name: `cargo test -p btree-kv survives_a_restart`.
 
 ## 5. Writing docs
 
@@ -141,6 +141,6 @@ exported from them and committed next to the source.
 | Want to | Start with |
 |---|---|
 | Learn the code | The reading tour in [`code-map.md`](code-map.md) section 4 |
-| See the engine run | `cargo run --release -p bt-kv --example bench` |
-| Add a backend | Implement `Device`; `crates/bt-io/src/file.rs` is the model. The store's tests can then run on it, as they do in `bt-uring` |
+| See the engine run | `cargo run --release -p btree-kv --example bench` |
+| Add a backend | Implement `Device`; `crates/btree-kv/src/io/file.rs` is the model. The store's tests can then run on it, as they do in `bt-uring` |
 | Pick up open work | [`plan-next.md`](plan-next.md), and "partly" or "put off" rows in `plan.md` section 7a |

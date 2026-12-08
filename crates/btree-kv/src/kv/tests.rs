@@ -1,0 +1,780 @@
+use super::*;
+use crate::io::sim::{Executor, Rng, SimDevice, block_on, poll_once};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+type Dev = Rc<SimDevice>;
+
+const CFG: Config = Config {
+    page_size: 4096,
+    cache_pages: 4096,
+    delta_cap: 16 << 20,
+    log_blocks: 2048,
+    id: 1,
+    checkpoint_interval: Duration::from_secs(5),
+    checkpoint_log_percent: Config::LOG_SHARE,
+    checkpoint_dirty_percent: Config::DIRTY_SHARE,
+};
+
+fn dev(seed: u64) -> Dev {
+    Rc::new(SimDevice::new(512, 1 << 17, seed))
+}
+
+fn create(d: &Dev) -> Store<Dev> {
+    block_on(Store::create(d.clone(), CFG)).unwrap()
+}
+
+fn open(d: &Dev) -> Store<Dev> {
+    block_on(Store::open(d.clone(), CFG, |_, _| {})).unwrap()
+}
+
+fn key(n: u64) -> Vec<u8> {
+    format!("key{n:06}").into_bytes()
+}
+
+/// A random batch, applied to `model` too.
+fn batch(s: &Store<Dev>, rng: &mut Rng, model: &mut Model, keys: u64) -> Batch {
+    let mut b = s.batch(&[]);
+    for _ in 0..1 + rng.below(6) {
+        let k = key(rng.below(keys));
+        if rng.below(4) == 0 {
+            b.del(&k);
+            model.remove(&k);
+        } else {
+            let v = rng.bytes_below(600);
+            b.put(&k, &v);
+            model.insert(k, v);
+        }
+    }
+    b
+}
+
+fn assert_same(s: &Store<Dev>, model: &Model) {
+    assert_eq!(block_on(s.check()), Ok(model.len()));
+    let mut got = Model::new();
+    let all = |k: &[u8], v: &[u8]| {
+        got.insert(k.to_vec(), v.to_vec());
+        ControlFlow::Continue(())
+    };
+    block_on(s.scan(&mut Cursor::new(b"", None), all)).unwrap();
+    assert_eq!(&got, model);
+}
+
+#[test]
+fn a_committed_batch_survives_a_restart_without_a_checkpoint() {
+    let d = dev(1);
+    let s = create(&d);
+    let (mut rng, mut model) = (Rng::new(1), Model::new());
+    for n in 1..=200 {
+        let b = batch(&s, &mut rng, &mut model, 300);
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+    }
+    assert_eq!(s.checkpointed_lsn(), 0);
+    assert_same(&open(&Rc::new(d.restart())), &model);
+}
+
+#[test]
+fn a_checkpoint_lets_the_log_forget_and_recovery_replays_only_what_is_after_it() {
+    let d = dev(1);
+    let s = create(&d);
+    let (mut rng, mut model) = (Rng::new(2), Model::new());
+    for _ in 0..300 {
+        let b = batch(&s, &mut rng, &mut model, 300);
+        block_on(s.commit(b)).unwrap();
+    }
+    let used = CFG.log_blocks - s.log_free_blocks();
+    block_on(s.checkpoint()).unwrap();
+    assert_eq!(s.checkpointed_lsn(), 300);
+    assert!(s.log_free_blocks() > CFG.log_blocks - used / 10, "the log was released");
+    for n in 0..7u8 {
+        let mut b = s.batch(&[n]);
+        b.put(b"after", &[n]);
+        model.insert(b"after".to_vec(), vec![n]);
+        block_on(s.commit(b)).unwrap();
+    }
+    let mut replayed = Vec::new();
+    let again = block_on(Store::open(d.clone(), CFG, |lsn, payload| {
+        replayed.push((lsn, payload.to_vec()))
+    }))
+    .unwrap();
+    let want: Vec<_> = (0..7u8).map(|n| (301 + u64::from(n), vec![n])).collect();
+    assert_eq!(
+        replayed, want,
+        "the hook gets the payload of each replayed batch, in order"
+    );
+    assert_same(&again, &model);
+    assert_eq!(again.last_lsn(), 307);
+}
+
+#[test]
+fn a_batch_is_visible_before_it_is_durable() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    let mut commit = std::pin::pin!(s.commit(b));
+    assert!(poll_once(commit.as_mut()).is_none(), "the log write is in flight");
+    // another task reads it already
+    assert_eq!(block_on(s.get(b"k")).unwrap().as_deref(), Some(&b"v"[..]));
+    assert_eq!(s.last_lsn(), 1);
+    // a crash now loses it: it was never durable
+    assert_eq!(block_on(open(&Rc::new(d.restart())).get(b"k")), Ok(None));
+    // a reader that must not show it early waits
+    let mut wait = std::pin::pin!(s.durable(1));
+    assert!(poll_once(wait.as_mut()).is_none());
+    assert_eq!(block_on(commit), Ok(1));
+    assert_eq!(block_on(wait), Ok(()));
+    assert_eq!(
+        block_on(open(&Rc::new(d.restart())).get(b"k")).unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+}
+
+/// The same commits and checkpoints, with a crash at the `nth` write. Returns the device after the crash, the model
+/// after each commit, and how many commits were acknowledged; `None` if no crash happened.
+fn crash_run(nth: u64) -> Option<(SimDevice, Vec<Model>, usize)> {
+    let d = dev(nth);
+    let s = create(&d);
+    d.crash_at_write(nth);
+    let (mut rng, mut model) = (Rng::new(3), Model::new());
+    let mut states = vec![model.clone()];
+    let mut acked = 0;
+    for n in 0..120 {
+        let b = batch(&s, &mut rng, &mut model, 200);
+        states.push(model.clone());
+        if block_on(s.commit(b)).is_err() {
+            break;
+        }
+        acked = n + 1;
+        if n % 25 == 24 && block_on(s.checkpoint()).is_err() {
+            break;
+        }
+    }
+    d.is_dead().then(|| (d.restart(), states, acked))
+}
+
+#[test]
+fn a_crash_at_any_write_keeps_every_acknowledged_commit() {
+    let mut crashes = 0;
+    for nth in 1.. {
+        let Some((after, states, acked)) = crash_run(nth) else {
+            break;
+        };
+        crashes += 1;
+        let d = Rc::new(after);
+        let s = open(&d);
+        // the store holds the commits 1..=m for some m: all acknowledged ones, and maybe one that was not
+        let m = s.last_lsn() as usize;
+        assert!(
+            m >= acked && m <= acked + 1,
+            "write {nth}: {acked} acknowledged, {m} recovered"
+        );
+        assert_same(&s, &states[m]);
+        // and it works on: commit, checkpoint, restart
+        let mut model = states[m].clone();
+        let mut rng = Rng::new(nth);
+        for _ in 0..10 {
+            let b = batch(&s, &mut rng, &mut model, 200);
+            block_on(s.commit(b)).unwrap();
+        }
+        block_on(s.checkpoint()).unwrap();
+        assert_same(&open(&d), &model);
+    }
+    assert!(crashes > 100, "{crashes} crash points");
+}
+
+#[test]
+fn commits_in_flight_are_recovered_in_lsn_order() {
+    for seed in 0..10 {
+        let d = dev(seed);
+        let s = create(&d);
+        let log = RefCell::new(Vec::new());
+        let mut ex = Executor::new(seed);
+        for w in 0..5u64 {
+            let (s, log) = (&s, &log);
+            ex.spawn(async move {
+                let mut rng = Rng::new(100 * seed + w);
+                for _ in 0..30 {
+                    let mut scratch = Model::new();
+                    let b = batch(s, &mut rng, &mut scratch, 100);
+                    let copy = b.clone();
+                    let lsn = s.commit(b).await.unwrap();
+                    log.borrow_mut().push((lsn, copy));
+                }
+            });
+        }
+        let s2 = &s;
+        ex.spawn(async move {
+            for _ in 0..4 {
+                s2.checkpoint().await.unwrap();
+                for _ in 0..40 {
+                    s2.get(b"x").await.unwrap();
+                }
+            }
+        });
+        ex.run();
+        drop(ex);
+        let mut log = log.into_inner();
+        log.sort_by_key(|(lsn, _)| *lsn);
+        assert_eq!(
+            log.iter().map(|(lsn, _)| *lsn).collect::<Vec<_>>(),
+            (1..=150).collect::<Vec<_>>()
+        );
+        let mut model = Model::new();
+        for (_, b) in &log {
+            for op in b.ops() {
+                match op {
+                    crate::tree::Op::Put { key, val } => model.insert(key.to_vec(), val.to_vec()),
+                    crate::tree::Op::Del { key } => model.remove(key),
+                    crate::tree::Op::DelRange { .. } => unreachable!(),
+                };
+            }
+        }
+        assert_same(&s, &model);
+        assert_same(&open(&Rc::new(d.restart())), &model);
+    }
+}
+
+#[test]
+fn a_full_log_makes_a_commit_wait_for_a_checkpoint_and_not_fail() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut model = Model::new();
+    // several times what the log ring holds, and nobody calls checkpoint
+    for n in 0..4000u64 {
+        let mut b = s.batch(&[]);
+        b.put(&key(n % 500), &[n as u8; 900]);
+        model.insert(key(n % 500), vec![n as u8; 900]);
+        assert_eq!(block_on(s.commit(b)), Ok(n + 1));
+    }
+    assert!(
+        s.checkpointed_lsn() > 3000,
+        "checkpoints made room: {}",
+        s.checkpointed_lsn()
+    );
+    assert_same(&open(&Rc::new(d.restart())), &model);
+}
+
+#[test]
+fn a_batch_larger_than_the_log_is_refused() {
+    let small = Config { log_blocks: 300, ..CFG };
+    let s = block_on(Store::create(dev(1), small)).unwrap();
+    let mut b = s.batch(&[]);
+    for n in 0..200 {
+        b.put(&key(n), &[0; 900]);
+    }
+    assert!(matches!(block_on(s.commit(b)), Err(Error::Log(_))));
+    assert_eq!(block_on(s.get(&key(0))), Ok(None));
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    assert_eq!(block_on(s.commit(b)), Ok(1), "the store works on");
+}
+
+#[test]
+fn many_dirty_pages_make_a_commit_wait_for_a_checkpoint() {
+    let cfg = Config {
+        cache_pages: 256,
+        log_blocks: 1 << 15,
+        ..CFG
+    };
+    let s = block_on(Store::create(dev(1), cfg)).unwrap();
+    let mut rng = Rng::new(4);
+    let mut most = 0;
+    for _ in 0..3000 {
+        let mut b = s.batch(&[]);
+        b.put(&key(rng.below(100_000)), &[0; 600]);
+        block_on(s.commit(b)).unwrap();
+        most = most.max(s.dirty_pages());
+    }
+    assert!(most <= 256 / 2 + 8, "{most} dirty pages with a cache of 256");
+    assert!(s.checkpointed_lsn() > 0);
+}
+
+#[test]
+fn run_makes_checkpoints_when_they_are_due() {
+    use crate::io::sim::SimClock;
+    for seed in 0..4 {
+        let d = dev(seed);
+        let s = create(&d);
+        let clock = SimClock::new();
+        clock.set_auto_advance(true);
+        let model = RefCell::new(Model::new());
+        let after_load = std::cell::Cell::new(0);
+        let mut ex = Executor::new(seed);
+        ex.spawn(s.run(&clock));
+        let (s2, model2, clock2, after2) = (&s, &model, &clock, &after_load);
+        ex.spawn(async move {
+            let mut rng = Rng::new(seed);
+            for _ in 0..1500 {
+                let b = batch(s2, &mut rng, &mut model2.borrow_mut(), 300);
+                s2.commit(b).await.unwrap();
+            }
+            after2.set(s2.checkpointed_lsn());
+            // quiet now: the timer makes the last checkpoint
+            while s2.checkpointed_lsn() < s2.last_lsn() {
+                crate::io::sim::yield_now().await;
+            }
+            assert!(clock2.now() >= Duration::from_secs(5));
+            s2.stop();
+        });
+        ex.run();
+        drop(ex);
+        assert!(after_load.get() > 0, "the log trigger made checkpoints under load");
+        assert_eq!(s.checkpointed_lsn(), 1500);
+        assert!(s.log_free_blocks() == CFG.log_blocks, "nothing is left to replay");
+        let mut replayed = 0;
+        let again = block_on(Store::open(Rc::new(d.restart()), CFG, |_, _| replayed += 1)).unwrap();
+        assert_eq!(replayed, 0);
+        assert_same(&again, &model.borrow());
+    }
+}
+
+#[test]
+fn the_shares_that_start_a_checkpoint_are_settings() {
+    // the same load on three stores: some of the log in use and some pages dirty, far from all
+    let load = |log: u8, dirty: u8| {
+        let cfg = Config {
+            cache_pages: 256,
+            checkpoint_log_percent: log,
+            checkpoint_dirty_percent: dirty,
+            ..CFG
+        };
+        let s = block_on(Store::create(dev(1), cfg)).unwrap();
+        let (mut rng, mut model) = (Rng::new(1), Model::new());
+        for _ in 0..300 {
+            let b = batch(&s, &mut rng, &mut model, 300);
+            block_on(s.commit(b)).unwrap();
+        }
+        let log_used = (CFG.log_blocks - s.log_free_blocks()) * 100 / CFG.log_blocks;
+        let dirty = s.dirty_pages() * 100 / cfg.cache_pages;
+        assert!(
+            (2..50).contains(&log_used) && (2..50).contains(&dirty),
+            "log {log_used} %, dirty {dirty} %"
+        );
+        s.wants_checkpoint()
+    };
+    assert!(!load(100, 50), "neither share is reached");
+    assert!(load(2, 50), "the share of the log");
+    assert!(load(100, 2), "the share of dirty pages");
+
+    for (log, dirty) in [(0, 25), (101, 25), (50, 0), (50, 51)] {
+        let cfg = Config {
+            checkpoint_log_percent: log,
+            checkpoint_dirty_percent: dirty,
+            ..CFG
+        };
+        assert!(matches!(block_on(Store::create(dev(1), cfg)), Err(Error::BadConfig(_))));
+        let d = dev(1);
+        create(&d);
+        assert!(matches!(
+            block_on(Store::open(d, cfg, |_, _| {})),
+            Err(Error::BadConfig(_))
+        ));
+    }
+}
+
+#[test]
+fn open_refuses_a_device_that_is_not_this_store() {
+    let d = dev(1);
+    let not = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(not, Err(Error::NotAStore(_))));
+    create(&d);
+    let other = Config { id: 2, ..CFG };
+    assert!(matches!(
+        block_on(Store::open(d.clone(), other, |_, _| {})),
+        Err(Error::NotAStore(_))
+    ));
+    let small = Config {
+        log_blocks: 1 << 17,
+        ..CFG
+    };
+    assert!(matches!(block_on(Store::create(d, small)), Err(Error::BadConfig(_))));
+}
+
+#[test]
+fn a_new_store_on_an_old_device_does_not_replay_the_old_log() {
+    let d = dev(1);
+    let old = create(&d);
+    let mut b = old.batch(&[]);
+    b.put(b"old", b"1");
+    block_on(old.commit(b)).unwrap();
+    drop(old);
+    let cfg = Config { id: 2, ..CFG };
+    block_on(Store::create(d.clone(), cfg)).unwrap();
+    let new = block_on(Store::open(d, cfg, |_, _| panic!("nothing to replay"))).unwrap();
+    assert_eq!(block_on(new.get(b"old")), Ok(None));
+}
+
+/// Tasks commit while checkpoints run, and the device dies at the `nth` write. Each task owns its keys and puts
+/// number 0, 1, 2, ... in order, so after a restart its keys must be a run from 0 with every acknowledged one in it.
+#[test]
+fn a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commit() {
+    let mut crashes = 0;
+    for nth in (1..2000).step_by(7) {
+        let d = dev(nth);
+        let s = create(&d);
+        // requests in flight end in any order, so the crash finds any subset of them done
+        d.delay_up_to(1 + nth % 7);
+        d.crash_at_write(nth);
+        let acked = RefCell::new([0u64; 4]);
+        let mut ex = Executor::new(nth);
+        for w in 0..4usize {
+            let (s, acked) = (&s, &acked);
+            ex.spawn(async move {
+                for i in 0..60u64 {
+                    let mut b = s.batch(&[]);
+                    b.put(format!("task{w}-{i:04}").as_bytes(), &[w as u8; 300]);
+                    if s.commit(b).await.is_err() {
+                        return;
+                    }
+                    acked.borrow_mut()[w] = i + 1;
+                }
+            });
+        }
+        let s2 = &s;
+        ex.spawn(async move {
+            while s2.checkpoint().await.is_ok() && s2.last_lsn() < 240 {
+                crate::io::sim::yield_now().await;
+            }
+        });
+        ex.run();
+        drop(ex);
+        if !d.is_dead() {
+            break;
+        }
+        crashes += 1;
+        let after = open(&Rc::new(d.restart()));
+        let mut found = [0u64; 4];
+        let count = |k: &[u8], _: &[u8]| {
+            let (w, i) = (
+                usize::from(k[4] - b'0'),
+                std::str::from_utf8(&k[6..]).unwrap().parse::<u64>().unwrap(),
+            );
+            assert_eq!(i, found[w], "write {nth}: the keys of task {w} are a run from 0");
+            found[w] += 1;
+            ControlFlow::Continue(())
+        };
+        block_on(after.scan(&mut Cursor::new(b"", None), count)).unwrap();
+        for (w, (found, acked)) in found.iter().zip(acked.borrow().iter()).enumerate() {
+            assert!(
+                found >= acked,
+                "write {nth}: task {w}: {found} found, {acked} acknowledged"
+            );
+        }
+        assert!(block_on(after.check()).is_ok());
+    }
+    assert!(crashes > 30, "{crashes} crash points");
+}
+
+#[test]
+fn the_delta_cap_of_the_store_reaches_the_tree() {
+    for (cap, deltas) in [(0, false), (16 << 20, true)] {
+        let cfg = Config { delta_cap: cap, ..CFG };
+        let d = dev(1);
+        let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+        let mut model = Model::new();
+        for round in 0..2u8 {
+            // the second round changes a little of leaves that are on the device
+            for n in (0..2000).step_by(if round == 0 { 1 } else { 50 }) {
+                let mut b = s.batch(&[]);
+                b.put(&key(n), &[round; 100]);
+                model.insert(key(n), vec![round; 100]);
+                block_on(s.commit(b)).unwrap();
+            }
+            block_on(s.checkpoint()).unwrap();
+        }
+        let (pages, bytes, _) = s.delta_stats();
+        assert_eq!((pages > 0, bytes > 0), (deltas, deltas), "cap {cap}");
+        let again = block_on(Store::open(Rc::new(d.restart()), cfg, |_, _| {})).unwrap();
+        assert_same(&again, &model);
+    }
+}
+
+// ---------------------------------------------------------------- the checkpoint hook
+
+/// A caller with state of its own: a sum per bucket, which follows the batches. Every batch puts one key
+/// `{bucket}-task{w}-{i}` and adds `i + 1` to the sum of its bucket; its payload says so, for replay. The sums live in
+/// the tree as `{bucket}-sum`, put there by the checkpoint hook only.
+const BUCKETS: u64 = 32;
+
+#[derive(Default)]
+struct Sums {
+    sums: BTreeMap<u64, u64>,
+    /// Buckets that changed since the hook last gave them.
+    dirty: Vec<u64>,
+    /// What the hook gave for the checkpoint that has not started yet.
+    given: Vec<u64>,
+    asked_again: u64,
+}
+
+impl Sums {
+    fn add(&mut self, bucket: u64, amount: u64) {
+        *self.sums.entry(bucket).or_default() += amount;
+        self.dirty.push(bucket);
+    }
+
+    fn hook(&mut self, batch: &mut Batch, again: bool) {
+        if again {
+            self.asked_again += 1;
+        } else {
+            self.given.clear();
+        }
+        self.given.append(&mut self.dirty);
+        for bucket in &self.given {
+            batch.put(format!("{bucket:02}-sum").as_bytes(), &self.sums[bucket].to_le_bytes());
+        }
+    }
+}
+
+fn with_sums(s: &Store<Dev>) -> Rc<RefCell<Sums>> {
+    let sums = Rc::new(RefCell::new(Sums::default()));
+    let for_hook = sums.clone();
+    s.set_checkpoint_hook(move |batch, again| for_hook.borrow_mut().hook(batch, again));
+    sums
+}
+
+async fn sum_commit(s: &Store<Dev>, sums: &RefCell<Sums>, w: u64, i: u64) -> Result<Lsn> {
+    let (bucket, amount) = ((w * 7 + i * 5) % BUCKETS, i + 1);
+    let mut b = s.batch(&[bucket as u8, amount as u8]);
+    b.put(format!("{bucket:02}-task{w}-{i:04}").as_bytes(), &[w as u8; 300]);
+    // the state changes in the step that applies the batch
+    s.commit_with(b, |_| sums.borrow_mut().add(bucket, amount)).await
+}
+
+/// Open after a crash or a stop, as the caller would: the sums in the tree, plus the payloads of the replayed batches.
+/// They must be the sums of exactly the keys that are in the tree.
+fn assert_sums_match_keys(d: &Dev, cfg: Config, what: &str) -> Store<Dev> {
+    let mut sums = BTreeMap::new();
+    let mut replayed = Vec::new();
+    let s = block_on(Store::open(d.clone(), cfg, |_, p| {
+        replayed.push((u64::from(p[0]), u64::from(p[1])))
+    }))
+    .unwrap();
+    let mut want = BTreeMap::new();
+    let read = |k: &[u8], v: &[u8]| {
+        let k = std::str::from_utf8(k).unwrap();
+        let bucket: u64 = k[..2].parse().unwrap();
+        if &k[3..] == "sum" {
+            sums.insert(bucket, u64::from_le_bytes(v.try_into().unwrap()));
+        } else {
+            let i: u64 = k[k.len() - 4..].parse().unwrap();
+            *want.entry(bucket).or_default() += i + 1;
+        }
+        ControlFlow::Continue(())
+    };
+    block_on(s.scan(&mut Cursor::new(b"", None), read)).unwrap();
+    for (bucket, amount) in replayed {
+        *sums.entry(bucket).or_default() += amount;
+    }
+    assert_eq!(sums, want, "{what}");
+    s
+}
+
+#[test]
+fn the_state_a_hook_puts_matches_the_batches_of_its_checkpoint() {
+    // a cache so small that the hook often meets a page that is not in memory
+    let cfg = Config { cache_pages: 64, ..CFG };
+    let mut asked_again = 0;
+    for seed in 0..6 {
+        let d = dev(seed);
+        let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+        let sums = with_sums(&s);
+        let mut ex = Executor::new(seed);
+        for w in 0..4u64 {
+            let (s, sums) = (&s, &sums);
+            ex.spawn(async move {
+                for i in 0..200 {
+                    sum_commit(s, sums, w, i).await.unwrap();
+                }
+            });
+        }
+        let s2 = &s;
+        ex.spawn(async move {
+            while s2.last_lsn() < 800 {
+                s2.checkpoint().await.unwrap();
+                crate::io::sim::yield_now().await;
+            }
+        });
+        ex.run();
+        drop(ex);
+        asked_again += sums.borrow().asked_again;
+        // a stop without a last checkpoint: the batches after the latest checkpoint come back through replay
+        let again = assert_sums_match_keys(&Rc::new(d.restart()), cfg, &format!("seed {seed}"));
+        assert_eq!(again.last_lsn(), 800);
+        // and with one: nothing is replayed, the tree alone holds the sums
+        block_on(s.checkpoint()).unwrap();
+        let mut replayed = 0;
+        block_on(Store::open(Rc::new(d.restart()), cfg, |_, _| replayed += 1)).unwrap();
+        assert_eq!(replayed, 0);
+        assert_sums_match_keys(&Rc::new(d.restart()), cfg, &format!("seed {seed}, after a checkpoint"));
+    }
+    assert!(asked_again > 0, "the hook was asked again after a missing page");
+}
+
+#[test]
+fn a_crash_at_any_write_keeps_the_state_of_a_hook_in_step_with_its_checkpoint() {
+    let cfg = Config { cache_pages: 64, ..CFG };
+    let mut crashes = 0;
+    for nth in (1..3000).step_by(5) {
+        let d = dev(nth);
+        let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+        let sums = with_sums(&s);
+        d.delay_up_to(1 + nth % 7);
+        d.crash_at_write(nth);
+        let mut ex = Executor::new(nth);
+        for w in 0..4u64 {
+            let (s, sums) = (&s, &sums);
+            ex.spawn(async move {
+                for i in 0..60 {
+                    if sum_commit(s, sums, w, i).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        let s2 = &s;
+        ex.spawn(async move {
+            while s2.checkpoint().await.is_ok() && s2.last_lsn() < 240 {
+                crate::io::sim::yield_now().await;
+            }
+        });
+        ex.run();
+        drop(ex);
+        if !d.is_dead() {
+            break;
+        }
+        crashes += 1;
+        let after = assert_sums_match_keys(&Rc::new(d.restart()), cfg, &format!("write {nth}"));
+        assert!(block_on(after.check()).is_ok());
+    }
+    assert!(crashes > 30, "{crashes} crash points");
+}
+
+#[test]
+fn state_can_be_put_without_a_log_record() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"logged", b"1");
+    block_on(s.commit(b)).unwrap();
+    let mut b = s.batch(&[]);
+    b.put(b"state", b"1");
+    block_on(s.apply_unlogged(&b)).unwrap();
+    assert_eq!(s.last_lsn(), 1, "no record");
+    assert_eq!(
+        block_on(s.get(b"state")).unwrap().as_deref(),
+        Some(&b"1"[..]),
+        "visible"
+    );
+    // without a checkpoint it is gone after a restart; with one it is there
+    let again = open(&Rc::new(d.restart()));
+    assert_eq!(block_on(again.get(b"state")).unwrap(), None);
+    assert_eq!(block_on(again.get(b"logged")).unwrap().as_deref(), Some(&b"1"[..]));
+    block_on(s.checkpoint()).unwrap();
+    let again = open(&Rc::new(d.restart()));
+    assert_eq!(block_on(again.get(b"state")).unwrap().as_deref(), Some(&b"1"[..]));
+}
+
+/// Change the superblock in `block` with `edit` and give it a checksum that fits again.
+fn edit_superblock(d: &Dev, block: u64, edit: impl FnOnce(&mut [u8])) {
+    let (r, mut b) = block_on(d.read_at(block, d.alloc(512)));
+    r.unwrap();
+    let bytes: &mut [u8] = b.as_mut();
+    edit(bytes);
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let crc = crc32c(0, &bytes[4..len]);
+    bytes[0..4].copy_from_slice(&crc.to_le_bytes());
+    block_on(d.write_at(block, b)).0.unwrap();
+}
+
+#[test]
+fn a_store_with_a_damaged_superblock_opens_from_the_copy() {
+    let d = dev(21);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    block_on(s.commit(b)).unwrap();
+    drop(s);
+    let (r, first) = block_on(d.read_at(0, d.alloc(512)));
+    r.unwrap();
+    let (r, copy) = block_on(d.read_at(1, d.alloc(512)));
+    r.unwrap();
+    let (first, copy): (&[u8], &[u8]) = (first.as_ref(), copy.as_ref());
+    assert_eq!(first, copy, "block 1 is a copy of block 0");
+    for block in [0, 1] {
+        d.flip_byte(block, 60);
+        assert_eq!(block_on(open(&d).get(b"k")).unwrap().as_deref(), Some(&b"v"[..]));
+        d.flip_byte(block, 60);
+    }
+    d.flip_byte(0, 60);
+    d.flip_byte(1, 9);
+    let none = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(none, Err(Error::NotAStore(_))), "both damaged");
+}
+
+#[test]
+fn a_feature_bit_decides_whether_a_store_opens() {
+    let d = dev(22);
+    drop(create(&d));
+    // (offset of the feature word, whether a store with an unknown bit in it opens)
+    for (word, opens) in [(24, true), (32, false), (40, false)] {
+        for block in [0, 1] {
+            edit_superblock(&d, block, |b| b[word + 3] |= 0x10);
+        }
+        let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+        if opens {
+            r.unwrap();
+        } else {
+            assert!(matches!(r, Err(Error::NotAStore(_))), "word at {word}");
+        }
+        for block in [0, 1] {
+            edit_superblock(&d, block, |b| b[word + 3] &= !0x10);
+        }
+    }
+    // a later superblock may be longer, and may use the room that is zero today
+    edit_superblock(&d, 0, |b| {
+        b[12..16].copy_from_slice(&200u32.to_le_bytes());
+        b[150] = 7;
+    });
+    open(&d);
+    // another version, or another checksum, is refused, also when the copy is good: block 0 is whole and says so
+    edit_superblock(&d, 0, |b| b[8] = 3);
+    let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::NotAStore(_))));
+    edit_superblock(&d, 0, |b| (b[8], b[80]) = (2, 2));
+    let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::NotAStore(_))));
+}
+
+#[test]
+fn the_log_and_the_tree_are_where_the_superblock_says() {
+    let d = dev(23);
+    drop(create(&d));
+    let lay = Layout::of(&d, CFG).unwrap();
+    assert_eq!((lay.log, lay.tree.0), ((2, CFG.log_blocks), 2 + CFG.log_blocks));
+    let (r, b) = block_on(d.read_at(0, d.alloc(512)));
+    r.unwrap();
+    let b: &[u8] = b.as_ref();
+    assert_eq!(read_superblock(b, &d, CFG), Ok(lay));
+    // places that are not on the device, or that lie over each other, are refused without a panic
+    for (at, value) in [
+        (56, 1u64),
+        (56, u64::MAX),
+        (72, 5),
+        (72, 1 << 17),
+        (72, u64::MAX),
+        (64, u64::MAX),
+    ] {
+        let mut bad = b.to_vec();
+        bad[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        let cfg = Config {
+            log_blocks: u64::from_le_bytes(bad[64..72].try_into().unwrap()),
+            ..CFG
+        };
+        let r = read_superblock(&bad, &d, cfg);
+        assert!(matches!(r, Err(Error::NotAStore(_))), "{value} at {at}");
+    }
+}

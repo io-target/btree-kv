@@ -1,0 +1,2594 @@
+//! The tree a caller uses: every call is `async` and loads the pages it needs.
+//!
+//! A checkpoint makes the tree durable: see [`Tree::checkpoint`].
+//!
+//! Each call is a loop around a step of the core: run the step; if it wants a page, read that page from the device,
+//! hand it to the core, and run the step again. A step that wants a page has changed nothing, so running it again is
+//! safe.
+
+use crate::io::{Device, Event};
+use crate::tree::alloc::Bitmap;
+use crate::tree::batch::{Batch, Ops};
+use crate::tree::core::{Base, Core, Cursor, PageState, Stop, Want};
+use crate::tree::delta;
+use crate::tree::meta::{self, Slot};
+use crate::tree::page::{self, ChildRef};
+use crate::tree::{Error, Result};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+
+/// How a tree is set up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Bytes per page: a power of two from 4 KiB to 32 KiB, and a whole number of device blocks.
+    pub page_size: usize,
+    /// Most pages to keep in memory, at least 64. Dirty pages cannot leave, so there may be more for a while. A
+    /// batch should touch well under half of this.
+    pub cache_pages: usize,
+    /// Most bytes of leaf delta chains to keep in memory. 0 turns leaf deltas off: every changed leaf is written
+    /// whole.
+    pub delta_cap: usize,
+}
+
+impl Config {
+    pub const DEFAULT: Config = Config {
+        page_size: 8192,
+        cache_pages: 16384,
+        delta_cap: 16 << 20,
+    };
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config::DEFAULT
+    }
+}
+
+/// A B+tree on a device.
+///
+/// Every call takes `&self`, and many calls may be in flight: while one waits for the device, others run. The rule
+/// that keeps this correct is that **no change spans an `.await`**: the core is borrowed only for a step that does not
+/// wait, so at every `.await` the tree is whole.
+pub struct Tree<D: Device> {
+    dev: D,
+    core: RefCell<Core<D>>,
+    /// Addresses being read from the device, so that no page is read twice at the same time.
+    loading: RefCell<HashSet<u64>>,
+    /// True while a checkpoint is written: one at a time.
+    flushing: Cell<bool>,
+    /// True after a device write failed: the tree in memory and the device may no longer agree.
+    poisoned: Cell<bool>,
+    /// Notified when a page arrived, a write ended or a flush ended.
+    changed: Event,
+    /// Pages read from and written to the device.
+    reads: Cell<u64>,
+    writes: Cell<u64>,
+    /// The longest freeze step so far.
+    freeze_max: Cell<std::time::Duration>,
+    /// Scratch for the key a predecessor read delivers.
+    key: RefCell<Vec<u8>>,
+}
+
+/// The pages one batch found missing while it tried to get all its pages into memory at once.
+///
+/// A page that just came in is safe from eviction for `cache_pages / 2` installs. So a batch that misses more
+/// different pages than that can lose the first ones again before it has the last: it is refused as soon as that is
+/// known, and not after going round many times. A batch under the limit can still go round if other tasks fill
+/// the cache meanwhile; a count of rounds ends that.
+#[derive(Default)]
+struct Misses {
+    pages: HashSet<u64>,
+    rounds: usize,
+}
+
+impl Misses {
+    /// Note that the page at `addr` was missing. `Err`: the cache cannot hold this batch.
+    fn note(&mut self, addr: u64, cache_pages: usize) -> Result<()> {
+        self.pages.insert(addr);
+        self.rounds += 1;
+        if self.pages.len() > cache_pages / 2 || self.rounds > 4 * cache_pages {
+            return Err(Error::BatchTooLarge);
+        }
+        Ok(())
+    }
+}
+
+/// How one try to start a checkpoint ended.
+enum Freeze {
+    /// The checkpoint started; it writes this many pages.
+    Done(usize),
+    /// A page of a dead subtree, of a chain to fold, or on the way of the hook's batch must be loaded first.
+    Dead(Want),
+    Fold(Want),
+    Hook(Want),
+    /// The hook's batch was applied and left work to do before the freeze.
+    Again,
+}
+
+/// Device requests one piece of work of the tree keeps in flight, such as the page writes of a checkpoint.
+const WINDOW: usize = 32;
+
+/// Leaves whose delta entry is built in one step ahead of a freeze.
+const DRAFT_SLICE: usize = 256;
+
+/// Give the other tasks a turn: pending once, and awake at once.
+struct Yield(bool);
+
+impl std::future::Future for Yield {
+    type Output = ();
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if std::mem::replace(&mut self.0, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
+
+impl<D: Device> std::fmt::Debug for Tree<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.core.borrow().fmt(f)
+    }
+}
+
+impl<D: Device + Clone> Tree<D> {
+    fn with(dev: D, core: Core<D>) -> Self {
+        Tree {
+            dev,
+            core: RefCell::new(core),
+            loading: RefCell::default(),
+            flushing: Cell::new(false),
+            poisoned: Cell::new(false),
+            changed: Event::default(),
+            reads: Cell::new(0),
+            writes: Cell::new(0),
+            freeze_max: Cell::default(),
+            // room for the longest key of the largest page: it never grows
+            key: RefCell::new(Vec::with_capacity(page::max_key(page::MAX_PAGE))),
+        }
+    }
+
+    /// Format `dev` and return the new, empty tree. The first checkpoint is written here.
+    pub async fn create(dev: D, cfg: Config) -> Result<Self> {
+        let t = Tree::with(dev.clone(), Core::format(dev, cfg)?);
+        t.checkpoint(&[]).await?;
+        Ok(t)
+    }
+
+    /// The tree of the latest checkpoint on `dev`.
+    pub async fn open(dev: D, cfg: Config) -> Result<Self> {
+        let bpp = Core::blocks_per_page(&dev, cfg)?;
+        let read = async |addr: u64| {
+            let (r, buf) = dev.read_at(addr * bpp, dev.alloc_for_read(cfg.page_size)).await;
+            r.map(|()| buf).map_err(Error::Io)
+        };
+        // the valid root slot with the greater number is the latest checkpoint
+        let mut slot: Option<Slot> = None;
+        for addr in 0..2 {
+            let found = Slot::decode(read(addr).await?.as_ref());
+            if let Some(found) = found
+                && slot.as_ref().is_none_or(|s| found.seq > s.seq)
+            {
+                slot = Some(found);
+            }
+        }
+        let slot = slot.ok_or_else(|| Error::Corrupt("no valid root slot".into()))?;
+        let bad = || Error::Corrupt("the bitmap of the checkpoint is damaged".into());
+        // No writer makes more bitmap pages than the device has pages, or lists longer than the bitmap. A slot that
+        // says so could send this around a chain that names itself.
+        if u64::from(slot.bitmap_pages) > slot.pages || slot.change_pages > slot.bitmap_pages {
+            return Err(bad());
+        }
+        let (mut bits, mut chain, mut next) = (Vec::new(), Vec::new(), slot.bitmap);
+        for _ in 0..slot.bitmap_pages {
+            if next.addr < 2 || next.addr >= slot.pages {
+                return Err(bad());
+            }
+            let buf = read(next.addr).await?;
+            let (part, after) = meta::decode_bits(buf.as_ref(), next).ok_or_else(bad)?;
+            bits.extend_from_slice(part);
+            chain.push(next.addr);
+            next = after;
+        }
+        let mut alloc = Bitmap::from_bytes(&bits, slot.pages).ok_or_else(bad)?;
+        // the change lists written since that bitmap: the bits of every run in them are turned over
+        let (mut changes, mut next) = (Vec::new(), slot.changes);
+        for _ in 0..slot.change_pages {
+            if next.addr < 2 || next.addr >= slot.pages {
+                return Err(bad());
+            }
+            let buf = read(next.addr).await?;
+            let (part, after) = meta::decode_bits(buf.as_ref(), next).ok_or_else(bad)?;
+            for run in part.chunks(8) {
+                let run = u64::from_le_bytes(run.try_into().map_err(|_| bad())?);
+                let (addr, len) = crate::tree::alloc::unpack_run(run);
+                if !alloc.toggle(addr, len) {
+                    return Err(bad());
+                }
+            }
+            changes.push(next.addr);
+            next = after;
+        }
+        // read newest first, kept oldest first
+        changes.reverse();
+        // the delta directory, then every delta page it names
+        let bad = || Error::Corrupt("the delta pages of the checkpoint are damaged".into());
+        if u64::from(slot.delta_pages) > slot.pages {
+            return Err(bad());
+        }
+        let (mut list, mut dir, mut next) = (Vec::new(), Vec::new(), slot.deltas);
+        for _ in 0..slot.delta_pages {
+            if next.addr < 2 || next.addr >= slot.pages {
+                return Err(bad());
+            }
+            let buf = read(next.addr).await?;
+            let (part, after) = meta::decode_bits(buf.as_ref(), next).ok_or_else(bad)?;
+            list.extend_from_slice(part);
+            dir.push(next.addr);
+            next = after;
+        }
+        let mut deltas = Vec::new();
+        for e in list.chunks(20) {
+            if e.len() != 20 {
+                return Err(bad());
+            }
+            let (c, a, crc) = (&e[..8], &e[8..16], &e[16..]);
+            let checkpoint = u64::from_le_bytes(c.try_into().map_err(|_| bad())?);
+            let at = ChildRef {
+                addr: u64::from_le_bytes(a.try_into().map_err(|_| bad())?),
+                crc: u32::from_le_bytes(crc.try_into().map_err(|_| bad())?),
+            };
+            if at.addr < 2 || at.addr >= slot.pages {
+                return Err(bad());
+            }
+            let buf = read(at.addr).await?;
+            let found = delta::entries(buf.as_ref(), at).ok_or_else(bad)?;
+            let entries = found
+                .into_iter()
+                .map(|e| {
+                    let base = Base {
+                        at: e.base,
+                        checkpoint: e.checkpoint,
+                    };
+                    (base, e.changes.to_vec(), e.restart)
+                })
+                .collect();
+            deltas.push((at, checkpoint, entries));
+        }
+        Ok(Tree::with(
+            dev.clone(),
+            Core::load(dev, cfg, slot, alloc, (chain, changes), dir, deltas)?,
+        ))
+    }
+
+    fn usable(&self) -> Result<()> {
+        if self.poisoned.get() {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Wait until the page a step wants may be usable: read it, or wait for the task that reads or writes it.
+    ///
+    /// The caller runs its step again afterwards, and comes back here if the page is still not usable.
+    async fn make_available(&self, want: Want) -> Result<()> {
+        let addr = want.child.addr;
+        let (state, psz, block) = {
+            let core = self.core.borrow();
+            (core.state_of(addr), core.page_size(), core.block_of(addr))
+        };
+        match state {
+            PageState::Ready => return Ok(()),
+            PageState::Busy => {
+                self.changed.wait().await;
+                return Ok(());
+            }
+            PageState::Absent => {}
+        }
+        if !self.loading.borrow_mut().insert(addr) {
+            // another task reads this page
+            self.changed.wait().await;
+            return Ok(());
+        }
+        let (r, buf) = self.dev.read_at(block, self.dev.alloc_for_read(psz)).await;
+        self.reads.set(self.reads.get() + 1);
+        self.loading.borrow_mut().remove(&addr);
+        let r = r
+            .map_err(Error::Io)
+            .and_then(|()| self.core.borrow_mut().install(want, buf));
+        self.changed.notify();
+        r
+    }
+
+    /// Call `f` with the value of `key`, which lies in a page of the tree. `None`: there is no such key.
+    ///
+    /// `f` runs while the tree is borrowed: it must not call the tree.
+    pub async fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>> {
+        self.usable()?;
+        loop {
+            let want = {
+                let core = self.core.borrow();
+                match core.find(key) {
+                    Ok(pos) => return Ok(pos.map(|pos| f(core.value(pos)))),
+                    Err(want) => want,
+                }
+            };
+            self.make_available(want).await?;
+        }
+    }
+
+    /// A copy of the value of `key`.
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_with(key, <[u8]>::to_vec).await
+    }
+
+    /// Call `f` with the greatest entry whose key is at most `key`. `None`: every key is greater.
+    ///
+    /// `f` runs while the tree is borrowed: it must not call the tree.
+    pub async fn get_le_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8], &[u8]) -> R) -> Result<Option<R>> {
+        self.usable()?;
+        loop {
+            let want = {
+                let core = self.core.borrow();
+                match core.find_le(key) {
+                    Ok(pos) => {
+                        return Ok(pos.map(|pos| {
+                            // the key is put together in a buffer that is kept, so a read allocates nothing
+                            let mut key = self.key.take();
+                            core.key_into(pos, &mut key);
+                            let r = f(&key, core.value(pos));
+                            self.key.replace(key);
+                            r
+                        }));
+                    }
+                    Err(want) => want,
+                }
+            };
+            self.make_available(want).await?;
+        }
+    }
+
+    /// Deliver the entries from the cursor on, in key order, until the range ends or `f` breaks. The slices lie in a
+    /// page of the tree. After a break the scan can go on with the same cursor.
+    ///
+    /// There are no snapshots: other calls run between the leaves of a scan, and the scan sees the tree as it is when
+    /// it reaches each leaf. `f` runs while the tree is borrowed: it must not call the tree.
+    pub async fn scan(&self, cur: &mut Cursor, mut f: impl FnMut(&[u8], &[u8]) -> ControlFlow<()>) -> Result<()> {
+        self.usable()?;
+        while !cur.is_done() {
+            let step = self.core.borrow().scan_leaf(cur, &mut f);
+            match step {
+                Ok(ControlFlow::Break(())) => break,
+                Ok(ControlFlow::Continue(())) => {}
+                Err(want) => self.make_available(want).await?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply the operations of `batch` in order, all or nothing.
+    ///
+    /// Other calls see either none or all of the batch: it is applied in one step that does not wait. The call
+    /// returns in that same step.
+    pub async fn apply(&self, batch: &Batch) -> Result<()> {
+        self.apply_if(batch.ops(), || true).await.map(|_| ())
+    }
+
+    /// Like [`Tree::apply`], for operations from any buffer, and only if `gate` agrees. Returns whether the
+    /// operations were applied.
+    ///
+    /// `gate` runs in the step that applies, right before the change. If it returns `false`, nothing is applied. The
+    /// call returns in the step that applied, so what the caller does next (give the batch to a log, say) happens
+    /// before any other task can run.
+    pub async fn apply_if(&self, ops: Ops<'_>, mut gate: impl FnMut() -> bool) -> Result<bool> {
+        self.usable()?;
+        let mut misses = Misses::default();
+        loop {
+            if !gate() {
+                return Ok(false);
+            }
+            let step = self.core.borrow_mut().apply(ops.clone());
+            match step {
+                Ok(()) => return Ok(true),
+                Err(Stop::Err(e)) => return Err(e),
+                Err(Stop::Want(want)) => {
+                    misses.note(want.child.addr, self.core.borrow().cache_pages())?;
+                    self.make_available(want).await?;
+                }
+            }
+        }
+    }
+
+    /// Set `key` to `val`.
+    pub async fn put(&self, key: &[u8], val: &[u8]) -> Result<()> {
+        let mut b = Batch::new();
+        b.put(key, val);
+        self.apply(&b).await
+    }
+
+    /// Remove every key from `start` (included) to `end` (excluded). The leaves in between are not read.
+    pub async fn del_range(&self, start: &[u8], end: &[u8]) -> Result<()> {
+        let mut b = Batch::new();
+        b.del_range(start, end);
+        self.apply(&b).await
+    }
+
+    /// Remove `key`.
+    pub async fn del(&self, key: &[u8]) -> Result<()> {
+        let mut b = Batch::new();
+        b.del(key);
+        self.apply(&b).await
+    }
+
+    /// Make the tree as it is now the durable one. `meta`: bytes of the caller that [`Tree::meta`] returns after the
+    /// next open.
+    ///
+    /// The checkpoint holds the tree of the moment it starts. Reads and changes go on while it is written: a change
+    /// that meets a page the checkpoint has not written yet sets a copy aside for it first. A crash at any point
+    /// leaves either the previous checkpoint or this one.
+    pub async fn checkpoint(&self, meta: &[u8]) -> Result<()> {
+        if meta.len() > meta::MAX_META {
+            return Err(Error::BadConfig("checkpoint meta is too long"));
+        }
+        self.checkpoint_begin(|| ()).await?;
+        self.checkpoint_end(meta).await
+    }
+
+    /// The first half of a checkpoint: write the pages and the bitmap, and make them durable.
+    ///
+    /// `at_freeze` runs in the step that starts the checkpoint: the tree it writes is the tree of that step. A caller
+    /// with a log notes there which record is the last one in that tree.
+    ///
+    /// Every page goes to an address the previous checkpoint does not use, so that checkpoint stays whole.
+    pub async fn checkpoint_begin(&self, at_freeze: impl FnOnce()) -> Result<()> {
+        self.checkpoint_begin_with(|_, _| (), at_freeze).await
+    }
+
+    /// Like [`Tree::checkpoint_begin`], for a caller with state of its own that must be in the tree of the
+    /// checkpoint, such as an allocator's map.
+    ///
+    /// `hook` fills a batch with the puts and deletes that bring that state up to date. The batch is applied in the
+    /// very step that starts the checkpoint, right before `at_freeze`. If a page it needs is not in memory, nothing
+    /// is applied, the page is loaded, and the hook is asked again with `true`: "the checkpoint has not started
+    /// since your last answer, say everything again". Other calls ran in between, so the answer may differ. A hook
+    /// can be asked more than once after a batch that was applied, so its puts must be plain state, not steps.
+    pub async fn checkpoint_begin_with(
+        &self,
+        hook: impl FnMut(&mut Batch, bool),
+        at_freeze: impl FnOnce(),
+    ) -> Result<()> {
+        self.usable()?;
+        while self.flushing.replace(true) {
+            self.changed.wait().await;
+        }
+        let r = self.freeze_and_write(hook, at_freeze).await;
+        if r.is_err() {
+            self.poisoned.set(true);
+            self.flushing.set(false);
+            self.changed.notify();
+        }
+        r
+    }
+
+    async fn freeze_and_write(&self, mut hook: impl FnMut(&mut Batch, bool), at_freeze: impl FnOnce()) -> Result<()> {
+        // the entries of the dirty leaves are built ahead, a slice per step, so that the freeze step stays short
+        while self.core.borrow_mut().draft(DRAFT_SLICE) {
+            Yield(false).await;
+        }
+        let (mut last, mut tries) = (None, 0);
+        let (mut batch, mut asked, mut misses) = (Batch::new(), false, Misses::default());
+        let pages = loop {
+            let want = match self.freeze_step(&mut hook, &mut batch, asked)? {
+                Freeze::Done(pages) => break pages,
+                Freeze::Again => {
+                    asked = true;
+                    continue;
+                }
+                // a checkpoint must not hold dead subtrees: after it, nothing would remember to free them
+                Freeze::Dead(want) => {
+                    self.load_dead(want).await?;
+                    continue;
+                }
+                Freeze::Hook(want) => {
+                    asked = true;
+                    misses.note(want.child.addr, self.core.borrow().cache_pages())?;
+                    self.make_available(want).await?;
+                    continue;
+                }
+                Freeze::Fold(want) => want,
+            };
+            if self.loading.borrow().contains(&want.child.addr) {
+                // another task reads that page: wait for it
+                self.changed.wait().await;
+                continue;
+            }
+            // the same page wanted again and again, or a page that does not load: leave that chain as it is
+            tries = if last == Some(want.child.addr) { tries + 1 } else { 0 };
+            last = Some(want.child.addr);
+            if matches!(self.make_available(want).await, Err(Error::Corrupt(_))) || tries >= 8 {
+                self.core.borrow_mut().skip_fold();
+            }
+        };
+        at_freeze();
+        self.write_pages(pages).await
+    }
+
+    /// One try to start a checkpoint, in one step: give up dead subtrees, fold old chains, put the caller's state,
+    /// freeze. Whatever needs a page that is not in memory stops the try; the caller loads the page and tries again.
+    fn freeze_step(&self, hook: &mut impl FnMut(&mut Batch, bool), batch: &mut Batch, asked: bool) -> Result<Freeze> {
+        let mut core = self.core.borrow_mut();
+        if let Some(want) = core.reap() {
+            return Ok(Freeze::Dead(want));
+        }
+        if let Err(want) = core.fold() {
+            return Ok(Freeze::Fold(want));
+        }
+        // the hook must be free to look at its own things, not at a tree that is borrowed
+        drop(core);
+        batch.clear();
+        hook(batch, asked);
+        let mut core = self.core.borrow_mut();
+        if !batch.is_empty() {
+            match core.apply(batch.ops()) {
+                Ok(()) => {}
+                Err(Stop::Err(e)) => return Err(e),
+                Err(Stop::Want(want)) => return Ok(Freeze::Hook(want)),
+            }
+            // a range delete of the hook left subtrees to give up first
+            if core.has_dead() {
+                return Ok(Freeze::Again);
+            }
+        }
+        // the freeze settles leaves: its cost grows with the dirty leaves
+        let start = std::time::Instant::now();
+        let pages = core.freeze();
+        self.freeze_max.set(self.freeze_max.get().max(start.elapsed()));
+        Ok(Freeze::Done(pages))
+    }
+
+    /// Bring a dead interior page into memory so that its children can be given up. A page that cannot be read is
+    /// given up alone, and what lies below it leaks.
+    async fn load_dead(&self, want: Want) -> Result<()> {
+        match self.make_available(want).await {
+            Err(Error::Corrupt(_)) => {
+                self.core.borrow_mut().forget_dead(want.child.addr);
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
+    /// Give up the pages of every subtree a range delete unlinked. A checkpoint does this by itself.
+    pub async fn reap(&self) -> Result<()> {
+        self.usable()?;
+        loop {
+            let want = self.core.borrow_mut().reap();
+            match want {
+                None => return Ok(()),
+                Some(want) => self.load_dead(want).await?,
+            }
+        }
+    }
+
+    /// Dead subtrees that could not be read, and so leaked.
+    pub fn leaked(&self) -> u64 {
+        self.core.borrow().leaked()
+    }
+
+    /// The second half: write the root slot. When it is durable, this checkpoint is the current one and the pages
+    /// only the previous one used are free.
+    pub async fn checkpoint_end(&self, meta: &[u8]) -> Result<()> {
+        assert!(self.flushing.get(), "checkpoint_end without checkpoint_begin");
+        let r = if meta.len() > meta::MAX_META {
+            Err(Error::BadConfig("checkpoint meta is too long"))
+        } else {
+            self.write_slot(meta).await
+        };
+        // a checkpoint that began and did not end leaves the tree unusable
+        self.poisoned.set(r.is_err());
+        self.flushing.set(false);
+        self.changed.notify();
+        r
+    }
+
+    /// Give up a checkpoint after [`Tree::checkpoint_begin`]: the tree is poisoned, and changes no longer wait.
+    pub fn checkpoint_abort(&self) {
+        assert!(self.flushing.get(), "checkpoint_abort without checkpoint_begin");
+        self.poisoned.set(true);
+        self.flushing.set(false);
+        self.changed.notify();
+    }
+
+    async fn write(&self, addr: u64, buf: D::Buf) -> (Result<()>, D::Buf) {
+        let block = self.core.borrow().block_of(addr);
+        self.writes.set(self.writes.get() + 1);
+        let (r, buf) = self.dev.write_at(block, buf).await;
+        (r.map_err(Error::Io), buf)
+    }
+
+    async fn write_pages(&self, pages: usize) -> Result<()> {
+        // Children before parents, the root last: that is the order in which the pages are *taken*, because taking a
+        // page puts its checksum into its parent. The writes themselves need no order, so many are in flight: nothing
+        // names these pages before the root slot is written, and that waits for all of them.
+        self.in_flight(pages, |i| {
+            let (addr, buf, live) = self.core.borrow_mut().ckpt_take(i);
+            async move {
+                let (r, buf) = self.write(addr, buf).await;
+                self.core.borrow_mut().ckpt_wrote(addr, buf, live, r.is_ok());
+                self.changed.notify();
+                r
+            }
+        })
+        .await?;
+        // the delta pages are filled a window at a time, between the steps of other tasks; the directory is last
+        loop {
+            let mut extra = self.core.borrow_mut().ckpt_extra_pages(WINDOW).into_iter();
+            if extra.len() == 0 {
+                break;
+            }
+            self.in_flight(extra.len(), |_| {
+                let (addr, buf) = extra.next().expect("counted");
+                async move { self.write(addr, buf).await.0 }
+            })
+            .await?;
+        }
+        let mut bitmap = self.core.borrow_mut().ckpt_bitmap_pages().into_iter();
+        self.in_flight(bitmap.len(), |_| {
+            let (addr, buf) = bitmap.next().expect("counted");
+            async move { self.write(addr, buf).await.0 }
+        })
+        .await?;
+        self.dev.sync().await.map_err(Error::Io)
+    }
+
+    /// Run `count` pieces of work, `start(0)`, `start(1)`, ... in that order, with up to [`WINDOW`] of them in flight.
+    /// Returns when all that were started have ended. After a failure no more are started, and the first error is
+    /// returned.
+    async fn in_flight<F: Future<Output = Result<()>>>(
+        &self,
+        count: usize,
+        mut start: impl FnMut(usize) -> F,
+    ) -> Result<()> {
+        let mut flying: Vec<std::pin::Pin<Box<F>>> = Vec::new();
+        let (mut next, mut failed) = (0, None);
+        std::future::poll_fn(|cx| {
+            loop {
+                while failed.is_none() && next < count && flying.len() < WINDOW {
+                    flying.push(Box::pin(start(next)));
+                    next += 1;
+                }
+                let before = flying.len();
+                flying.retain_mut(|f| match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(r) => {
+                        if let Err(e) = r {
+                            failed.get_or_insert(e);
+                        }
+                        false
+                    }
+                    std::task::Poll::Pending => true,
+                });
+                if flying.is_empty() && (next == count || failed.is_some()) {
+                    return std::task::Poll::Ready(());
+                }
+                if flying.len() == before {
+                    // nothing ended: every one in flight left its waker with the device
+                    return std::task::Poll::Pending;
+                }
+            }
+        })
+        .await;
+        failed.map_or(Ok(()), Err)
+    }
+
+    async fn write_slot(&self, meta: &[u8]) -> Result<()> {
+        let (addr, buf) = self.core.borrow_mut().ckpt_slot_page(meta);
+        self.write(addr, buf).await.0?;
+        self.dev.sync().await.map_err(Error::Io)?;
+        self.core.borrow_mut().ckpt_done(meta);
+        Ok(())
+    }
+
+    /// The caller's bytes of the latest checkpoint.
+    pub fn meta(&self) -> Vec<u8> {
+        self.core.borrow().meta().to_vec()
+    }
+
+    /// Pages of the device that are free.
+    pub fn free_pages(&self) -> u64 {
+        self.core.borrow().free_pages()
+    }
+
+    /// Walk the whole tree, loading what is not in memory, and check its shape. Returns the number of keys.
+    ///
+    /// The check needs every page in memory at once, so the cache limit does not apply while it runs.
+    ///
+    /// The tree is brought in level by level first, many pages at a time. The walk that checks starts again from
+    /// the root whenever it meets a page that is not in memory, so on a tree that is mostly on the device it would
+    /// otherwise walk once for every page.
+    pub async fn check(&self) -> Result<usize> {
+        self.reap().await?;
+        let limit = self.core.borrow_mut().set_cache_pages(usize::MAX);
+        let r = self.load_and_check().await;
+        self.core.borrow_mut().set_cache_pages(limit);
+        r
+    }
+
+    async fn load_and_check(&self) -> Result<usize> {
+        loop {
+            let absent = self.core.borrow().absent();
+            if absent.is_empty() {
+                break;
+            }
+            let mut absent = absent.into_iter();
+            self.in_flight(absent.len(), |_| {
+                let want = absent.next().expect("counted");
+                self.make_available(want)
+            })
+            .await?;
+        }
+        // a call that ran meanwhile may have changed the tree: the walk still loads what it misses
+        loop {
+            let step = self.core.borrow().check();
+            match step {
+                Ok(keys) => return Ok(keys),
+                Err(Stop::Err(e)) => return Err(e),
+                Err(Stop::Want(want)) => self.make_available(want).await?,
+            }
+        }
+    }
+
+    /// Levels of the tree: 1 when the root is a leaf.
+    pub fn height(&self) -> u8 {
+        self.core.borrow().height()
+    }
+
+    /// Pages read from the device and pages written to it (tree pages, bitmap pages and root slots) so far.
+    pub fn io_counts(&self) -> (u64, u64) {
+        (self.reads.get(), self.writes.get())
+    }
+
+    /// Chains whose leaf could not be loaded for folding.
+    pub fn fold_skipped(&self) -> u64 {
+        self.core.borrow().fold_skipped()
+    }
+
+    /// The longest freeze step so far: the one step of a checkpoint that other calls of the tree wait for.
+    pub fn freeze_max(&self) -> std::time::Duration {
+        self.freeze_max.get()
+    }
+
+    /// Number of delta pages on the device, and bytes of delta chains in memory.
+    pub fn delta_stats(&self) -> (usize, usize) {
+        self.core.borrow().delta_stats()
+    }
+
+    /// Number of dirty pages in memory.
+    pub fn dirty_pages(&self) -> usize {
+        self.core.borrow().dirty_pages()
+    }
+
+    /// Number of pages evicted so far.
+    pub fn evictions(&self) -> u64 {
+        self.core.borrow().evictions()
+    }
+
+    /// Number of pages in memory.
+    pub fn pages_in_memory(&self) -> usize {
+        self.core.borrow().pages_in_memory()
+    }
+
+    /// Forget every clean page, so that the next use loads it again.
+    pub fn evict_clean(&self) {
+        self.core.borrow_mut().evict_clean();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::io::sim::{Rng, SimDevice, block_on};
+    use crate::tree::page;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    pub const PSZ: usize = 4096;
+    const CFG: Config = Config {
+        page_size: PSZ,
+        ..Config::DEFAULT
+    };
+
+    /// The tree with blocking calls, for tests.
+    pub struct T(pub Tree<Rc<SimDevice>>);
+
+    /// A new tree on `dev`.
+    pub fn on(dev: Rc<SimDevice>) -> T {
+        T(block_on(Tree::create(dev, CFG)).unwrap())
+    }
+
+    /// The tree of the latest checkpoint on `dev`.
+    pub fn open(dev: Rc<SimDevice>) -> T {
+        T(block_on(Tree::open(dev, CFG)).unwrap())
+    }
+
+    /// The tree of the latest checkpoint on `dev`, with another configuration.
+    pub fn open_with(dev: Rc<SimDevice>, cfg: Config) -> T {
+        T(block_on(Tree::open(dev, cfg)).unwrap())
+    }
+
+    pub fn tree() -> T {
+        on(Rc::new(SimDevice::new(4096, 1 << 16, 0)))
+    }
+
+    impl T {
+        pub fn put(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
+            block_on(self.0.put(k, v))
+        }
+        pub fn get(&mut self, k: &[u8]) -> Option<Vec<u8>> {
+            block_on(self.0.get(k)).unwrap()
+        }
+        pub fn get_with<R>(&mut self, k: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+            block_on(self.0.get_with(k, f)).unwrap()
+        }
+        pub fn get_le_with<R>(&mut self, k: &[u8], f: impl FnOnce(&[u8], &[u8]) -> R) -> Option<R> {
+            block_on(self.0.get_le_with(k, f)).unwrap()
+        }
+        /// Remove `k` and say whether it was there.
+        pub fn del(&mut self, k: &[u8]) -> bool {
+            let found = self.get(k).is_some();
+            block_on(self.0.del(k)).unwrap();
+            found
+        }
+        pub fn apply(&mut self, b: &Batch) -> Result<()> {
+            block_on(self.0.apply(b))
+        }
+        pub fn scan(&mut self, cur: &mut Cursor, f: impl FnMut(&[u8], &[u8]) -> ControlFlow<()>) {
+            block_on(self.0.scan(cur, f)).unwrap()
+        }
+        pub fn check(&mut self) -> Result<usize> {
+            block_on(self.0.check())
+        }
+        pub fn height(&self) -> u8 {
+            self.0.height()
+        }
+        pub fn flush(&mut self) {
+            block_on(self.0.checkpoint(&[])).unwrap()
+        }
+        fn dev(&self) -> Rc<SimDevice> {
+            self.0.dev.clone()
+        }
+        /// Like [`T::reopen`], with another configuration.
+        pub fn reopen_with(&mut self, cfg: Config) -> T {
+            self.flush();
+            T(block_on(Tree::open(self.dev(), cfg)).unwrap())
+        }
+        /// The tree as a restart finds it: a new tree on the same device, from a checkpoint made now.
+        pub fn reopen(&mut self) -> T {
+            self.flush();
+            open(self.dev())
+        }
+    }
+
+    /// A key that sorts like `n` and is `len` bytes long.
+    pub fn key(n: u64, len: usize) -> Vec<u8> {
+        let mut k = format!("{n:08}").into_bytes();
+        k.resize(len.max(8), b'.');
+        k
+    }
+
+    fn assert_same(t: &mut T, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
+        assert_eq!(t.check(), Ok(model.len()));
+        for (k, v) in model {
+            assert_eq!(t.get(k).as_deref(), Some(v.as_slice()));
+        }
+    }
+
+    #[test]
+    fn an_empty_tree_finds_nothing() {
+        let mut t = tree();
+        assert_eq!(t.get(b"k"), None);
+        assert_eq!(t.check(), Ok(0));
+        assert_eq!(t.height(), 1);
+    }
+
+    #[test]
+    fn put_get_del_on_one_leaf() {
+        let mut t = tree();
+        t.put(b"b", b"2").unwrap();
+        t.put(b"a", b"1").unwrap();
+        assert_eq!(t.get(b"a").as_deref(), Some(&b"1"[..]));
+        t.put(b"a", b"one").unwrap();
+        assert_eq!(t.get(b"a").as_deref(), Some(&b"one"[..]));
+        assert_eq!(t.get_with(b"b", |v| v.len()), Some(1));
+        assert!(t.del(b"a"));
+        assert!(!t.del(b"a"));
+        assert_eq!(t.get(b"a"), None);
+        assert_eq!(t.check(), Ok(1));
+    }
+
+    #[test]
+    fn the_empty_key_is_a_key() {
+        let mut t = tree();
+        t.put(b"", b"empty").unwrap();
+        t.put(b"a", b"1").unwrap();
+        assert_eq!(t.get(b"").as_deref(), Some(&b"empty"[..]));
+        assert!(t.del(b""));
+        assert_eq!(t.check(), Ok(1));
+    }
+
+    #[test]
+    fn entries_over_the_limits_are_refused() {
+        let mut t = tree();
+        let long_key = vec![0; page::max_key(PSZ) + 1];
+        assert!(matches!(t.put(&long_key, b""), Err(Error::KeyTooLong { .. })));
+        let big = vec![0; page::max_entry(PSZ)];
+        assert!(matches!(t.put(b"k", &big), Err(Error::EntryTooLarge { .. })));
+        assert_eq!(t.put(b"", &big), Ok(()), "exactly the limit fits");
+        assert_eq!(t.check(), Ok(1));
+    }
+
+    #[test]
+    fn a_bad_page_size_is_refused() {
+        for page_size in [1000, 2048, 5000, 65536] {
+            let r = block_on(Tree::create(
+                Rc::new(SimDevice::new(4096, 16, 0)),
+                Config {
+                    page_size,
+                    ..Config::DEFAULT
+                },
+            ));
+            assert!(matches!(r, Err(Error::BadConfig(_))), "{page_size}");
+        }
+        let r = block_on(Tree::create(
+            Rc::new(SimDevice::new(8192, 16, 0)),
+            Config {
+                page_size: 4096,
+                ..Config::DEFAULT
+            },
+        ));
+        assert!(matches!(r, Err(Error::BadConfig(_))), "smaller than a block");
+    }
+
+    #[test]
+    fn the_tree_grows_by_splits_and_keeps_every_key() {
+        let mut t = tree();
+        let mut model = BTreeMap::new();
+        // ascending, descending and the largest entries
+        for n in (0..3000).chain((3000..6000).rev()) {
+            let (k, v) = (key(n, 8), vec![n as u8; 300]);
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        for n in 6000..6200 {
+            let k = key(n, page::max_key(PSZ));
+            let v = vec![1; page::max_entry(PSZ) - k.len()];
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        assert!(t.height() >= 3, "height {}", t.height());
+        assert_same(&mut t, &model);
+    }
+
+    #[test]
+    fn the_check_finds_a_child_that_holds_keys_of_the_next_one() {
+        // A lookup of such a key goes to the next child and finds nothing, though the keys of the tree are in order.
+        for (damage, why) in [(1, "key above its range"), (0, "separators out of order")] {
+            let mut t = tree();
+            for n in 0..200 {
+                t.put(&key(n, 8), &[7; 300]).unwrap();
+            }
+            assert_eq!((t.height(), t.check()), (2, Ok(200)));
+            {
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                // the key of entry 2 becomes a key that lies in child 1, or the key of entry 1 again
+                let first: u64 = String::from_utf8_lossy(page::suffix(root, 1)).parse().unwrap();
+                let child = page::child(root, 2);
+                page::remove(root, 2);
+                assert!(page::insert_child(root, 2, &key(first + damage, 8), child));
+            }
+            match t.check() {
+                Err(Error::Corrupt(found)) => assert!(found.ends_with(why), "{found}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn deleting_everything_leaves_one_empty_leaf() {
+        let mut t = tree();
+        for n in 0..4000 {
+            t.put(&key(n, 8), &[0; 200]).unwrap();
+        }
+        assert!(t.height() >= 3);
+        // from the middle outwards, so pages empty in no simple order
+        for n in (0..2000).flat_map(|i| [2000 + i, 1999 - i]) {
+            assert!(t.del(&key(n, 8)));
+        }
+        assert_eq!(t.check(), Ok(0));
+        assert_eq!(t.height(), 1);
+        assert_eq!(t.0.pages_in_memory(), 1, "every other page was dropped");
+    }
+
+    #[test]
+    fn random_operations_match_a_model() {
+        for seed in 0..8 {
+            let mut rng = Rng::new(seed);
+            let mut t = tree();
+            let mut model = BTreeMap::new();
+            // phases that grow and phases that shrink, so the height goes up and down
+            for phase in 0..6 {
+                let del_weight = if phase % 2 == 0 { 2 } else { 7 };
+                for _ in 0..3000 {
+                    let k = key(rng.below(1500), 8 + rng.below(40) as usize);
+                    if rng.below(10) < del_weight {
+                        assert_eq!(t.del(&k), model.remove(&k).is_some());
+                    } else {
+                        let v = rng.bytes_below(900);
+                        t.put(&k, &v).unwrap();
+                        model.insert(k, v);
+                    }
+                }
+                assert_same(&mut t, &model);
+            }
+        }
+    }
+    #[test]
+    fn a_batch_applies_its_operations_in_order() {
+        let mut t = tree();
+        t.put(b"old", b"1").unwrap();
+        let mut b = Batch::new();
+        b.put(b"a", b"1")
+            .put(b"a", b"2")
+            .del(b"old")
+            .put(b"b", b"1")
+            .del(b"b")
+            .del(b"none");
+        t.apply(&b).unwrap();
+        assert_eq!(t.get(b"a").as_deref(), Some(&b"2"[..]), "the later put wins");
+        assert_eq!(t.get(b"old"), None);
+        assert_eq!(t.get(b"b"), None, "put then del leaves nothing");
+        assert_eq!(t.check(), Ok(1));
+    }
+
+    #[test]
+    fn a_batch_with_a_bad_operation_changes_nothing() {
+        let mut t = tree();
+        t.put(b"keep", b"1").unwrap();
+        let mut b = Batch::new();
+        b.put(b"new", b"1").del(b"keep").put(b"big", &vec![0; PSZ]);
+        assert!(matches!(t.apply(&b), Err(Error::EntryTooLarge { .. })));
+        assert_eq!(t.get(b"new"), None);
+        assert_eq!(t.get(b"keep").as_deref(), Some(&b"1"[..]));
+        let mut b = Batch::new();
+        b.put(b"new", b"1").del(&vec![0; PSZ]);
+        assert!(matches!(t.apply(&b), Err(Error::KeyTooLong { .. })));
+        assert_eq!(t.check(), Ok(1));
+    }
+
+    #[test]
+    fn a_batch_may_empty_a_leaf_and_fill_it_again() {
+        let mut t = tree();
+        for n in 0..2000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        // delete a run of keys that covers whole leaves, then put some of them back, all in one batch
+        let mut b = Batch::new();
+        for n in 500..900 {
+            b.del(&key(n, 8));
+        }
+        for n in (500..900).step_by(7) {
+            b.put(&key(n, 8), b"back");
+        }
+        t.apply(&b).unwrap();
+        assert_eq!(t.check(), Ok(2000 - 400 + 58));
+        assert_eq!(t.get(&key(507, 8)).as_deref(), Some(&b"back"[..]));
+        assert_eq!(t.get(&key(508, 8)), None);
+    }
+
+    #[test]
+    fn a_batch_that_splits_pages_on_its_way_still_finds_every_key() {
+        // The apply phase goes the ways the prepare phase found, as long as the shape of the tree is the same. This
+        // batch changes the shape many times: its puts split leaves and interior pages, and the operations after
+        // each split must find their keys in the tree as it is then.
+        let mut t = tree();
+        let mut model = BTreeMap::new();
+        for n in (0..2000).step_by(4) {
+            t.put(&key(n, 12), &[1; 300]).unwrap();
+            model.insert(key(n, 12), vec![1; 300]);
+        }
+        let height = t.height();
+        let mut b = Batch::new();
+        for n in 0..2000u64 {
+            match n % 4 {
+                // overwrite: the same way as before, no split
+                0 if n % 8 == 0 => {
+                    b.put(&key(n, 12), &[2; 300]);
+                    model.insert(key(n, 12), vec![2; 300]);
+                }
+                0 => {
+                    b.del(&key(n, 12));
+                    model.remove(&key(n, 12));
+                }
+                // new keys between the old ones: these split
+                _ => {
+                    b.put(&key(n, 12), &[3; 700]);
+                    model.insert(key(n, 12), vec![3; 700]);
+                }
+            }
+        }
+        t.apply(&b).unwrap();
+        assert!(t.height() > height, "the batch made the tree grow");
+        assert_same(&mut t, &model);
+        t.flush();
+        assert_same(&mut t.reopen(), &model);
+    }
+
+    #[test]
+    fn random_batches_match_a_model() {
+        for seed in 0..6 {
+            let mut rng = Rng::new(seed);
+            let mut t = tree();
+            let mut model = BTreeMap::new();
+            let mut b = Batch::new();
+            for round in 0..1500 {
+                b.clear();
+                // some rounds mostly delete, so leaves empty inside a batch
+                let del_weight = if (round / 100) % 2 == 0 { 3 } else { 8 };
+                for _ in 0..1 + rng.below(25) {
+                    let k = key(rng.below(1200), 8 + rng.below(30) as usize);
+                    if rng.below(10) < del_weight {
+                        b.del(&k);
+                        model.remove(&k);
+                    } else {
+                        let v = rng.bytes_below(900);
+                        b.put(&k, &v);
+                        model.insert(k, v);
+                    }
+                }
+                t.apply(&b).unwrap();
+                if round % 100 == 99 {
+                    assert_same(&mut t, &model);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- ordered reads
+
+    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    fn filled(n: u64, rng: &mut Rng) -> (T, Model) {
+        let mut t = tree();
+        let mut model = Model::new();
+        for _ in 0..n {
+            let (k, v) = (key(rng.below(5000), 8), rng.bytes_below(700));
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        (t, model)
+    }
+
+    fn collect(t: &mut T, cur: &mut Cursor, max: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        t.scan(cur, |k, v| {
+            out.push((k.to_vec(), v.to_vec()));
+            if out.len() == max {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        out
+    }
+
+    fn range(model: &Model, start: &[u8], end: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        model
+            .iter()
+            .filter(|(k, _)| k.as_slice() >= start && end.is_none_or(|e| k.as_slice() < e))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_scan_of_an_empty_tree_delivers_nothing() {
+        let mut t = tree();
+        let mut cur = Cursor::new(b"", None);
+        assert!(collect(&mut t, &mut cur, usize::MAX).is_empty());
+        assert!(cur.is_done());
+    }
+
+    #[test]
+    fn a_full_scan_delivers_every_entry_in_order() {
+        let (mut t, model) = filled(3000, &mut Rng::new(1));
+        assert!(t.height() >= 3);
+        let got = collect(&mut t, &mut Cursor::new(b"", None), usize::MAX);
+        assert_eq!(got, range(&model, b"", None));
+    }
+
+    #[test]
+    fn a_scan_respects_both_bounds() {
+        let mut rng = Rng::new(2);
+        let (mut t, model) = filled(3000, &mut rng);
+        for _ in 0..300 {
+            let (a, b) = (key(rng.below(5200), 8), key(rng.below(5200), 8));
+            let end = (rng.below(4) > 0).then_some(b.as_slice());
+            let mut cur = Cursor::new(&a, end);
+            assert_eq!(collect(&mut t, &mut cur, usize::MAX), range(&model, &a, end));
+            assert!(cur.is_done());
+        }
+    }
+
+    #[test]
+    fn a_stopped_scan_goes_on_where_it_stopped() {
+        let (mut t, model) = filled(2000, &mut Rng::new(3));
+        for chunk in [1, 2, 7, 100] {
+            let mut cur = Cursor::new(b"", None);
+            let mut got = Vec::new();
+            while !cur.is_done() {
+                let part = collect(&mut t, &mut cur, chunk);
+                assert!(part.len() <= chunk);
+                got.extend(part);
+            }
+            assert_eq!(got, range(&model, b"", None), "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn a_scan_stays_correct_when_the_tree_changes_between_steps() {
+        let mut rng = Rng::new(4);
+        let (mut t, mut model) = filled(2000, &mut rng);
+        let mut cur = Cursor::new(b"", None);
+        let mut got = Vec::new();
+        while !cur.is_done() {
+            let part = collect(&mut t, &mut cur, 50);
+            let Some((last, _)) = part.last().cloned() else {
+                break;
+            };
+            got.extend(part);
+            // change only keys above the last one delivered, so the model can say what the scan must still deliver
+            for _ in 0..40 {
+                let k = key(rng.below(5000), 8);
+                if k <= last {
+                    continue;
+                }
+                if rng.below(2) == 0 {
+                    t.del(&k);
+                    model.remove(&k);
+                } else {
+                    let v = rng.bytes_below(700);
+                    t.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+            }
+        }
+        assert_eq!(got, range(&model, b"", None));
+        assert_eq!(t.check(), Ok(model.len()));
+    }
+
+    #[test]
+    fn get_le_finds_the_greatest_entry_at_or_below_a_key() {
+        let mut rng = Rng::new(5);
+        let (mut t, model) = filled(3000, &mut rng);
+        let probes = (0..2000).map(|_| key(rng.below(5200), 8));
+        for k in probes.chain([Vec::new(), b"zzzz".to_vec()]) {
+            let want = model.range(..=k.clone()).next_back();
+            let got = t.get_le_with(&k, |k, v| (k.to_vec(), v.to_vec()));
+            assert_eq!(got.as_ref().map(|(k, v)| (k, v)), want);
+        }
+    }
+
+    #[test]
+    fn get_le_looks_into_the_leaf_before() {
+        let mut t = tree();
+        for n in 0..2000 {
+            t.put(&key(2 * n, 8), &[0; 300]).unwrap();
+        }
+        // every odd key lies between two entries; some of them just before the first key of a leaf
+        for n in 0..1999 {
+            let got = t.get_le_with(&key(2 * n + 1, 8), |k, _| k.to_vec());
+            assert_eq!(got, Some(key(2 * n, 8)));
+        }
+        assert_eq!(t.get_le_with(b"", |_, _| ()), None);
+    }
+
+    // ---------------------------------------------------------------- on the device
+
+    #[test]
+    fn a_flushed_tree_is_found_again_by_a_new_tree() {
+        let mut rng = Rng::new(9);
+        let (mut t, model) = filled(4000, &mut rng);
+        let mut again = t.reopen();
+        assert_eq!(again.0.pages_in_memory(), 0, "nothing is loaded before it is needed");
+        assert_same(&mut again, &model);
+        let got = collect(&mut again, &mut Cursor::new(b"", None), usize::MAX);
+        assert_eq!(got, range(&model, b"", None));
+    }
+
+    #[test]
+    fn a_point_read_loads_one_page_per_level() {
+        let (mut t, model) = filled(4000, &mut Rng::new(10));
+        let mut again = t.reopen();
+        let (k, v) = model.iter().next().unwrap();
+        assert_eq!(again.get(k).as_ref(), Some(v));
+        assert_eq!(again.0.pages_in_memory(), again.height() as usize);
+    }
+
+    #[test]
+    fn changes_after_a_flush_are_flushed_too() {
+        let mut rng = Rng::new(11);
+        let (mut t, mut model) = filled(3000, &mut rng);
+        for round in 0..5 {
+            t.flush();
+            if round % 2 == 0 {
+                t.0.evict_clean();
+            }
+            for _ in 0..400 {
+                let k = key(rng.below(5000), 8);
+                if rng.below(3) == 0 {
+                    t.del(&k);
+                    model.remove(&k);
+                } else {
+                    let v = rng.bytes_below(700);
+                    t.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+            }
+            assert_same(&mut t, &model);
+            assert_same(&mut t.reopen(), &model);
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_writes_only_what_changed() {
+        let (mut t, _) = filled(4000, &mut Rng::new(12));
+        t.flush();
+        let dev = t.dev();
+        let writes = dev.stats().writes;
+        t.flush();
+        assert_eq!(dev.stats().writes - writes, 1, "nothing changed: only the root slot");
+
+        let writes = dev.stats().writes;
+        t.put(&key(77, 8), b"new").unwrap();
+        t.flush();
+        // the change as a delta entry in one delta page, the directory, one page with the list of the bits that
+        // changed, and the root slot: no tree page at all, and not the bitmap, which is three pages here
+        assert_eq!(dev.stats().writes - writes, 1 + 1 + 1 + 1);
+    }
+
+    #[test]
+    fn the_bitmap_is_written_as_change_lists_and_whole_again_when_the_lists_are_as_long() {
+        let (mut t, mut model) = filled(3000, &mut Rng::new(31));
+        let dev = t.dev();
+        let whole = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64) as usize;
+        assert!(whole > 1, "a bitmap of more than one page");
+        let mut rng = Rng::new(32);
+        let (mut lists, mut wholes, mut before) = (0, 0, t.0.core.borrow().bitmap_pages());
+        for round in 0..40 {
+            for _ in 0..rng.below(30) + 1 {
+                let (k, v) = (key(rng.below(5000), 8), rng.bytes_below(700));
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            t.flush();
+            let now = t.0.core.borrow().bitmap_pages();
+            assert_eq!(now.0.len(), whole);
+            assert!(now.1.len() <= whole, "the lists never take more pages than the bitmap");
+            if now.0 == before.0 {
+                assert!(now.1.len() > before.1.len(), "round {round}: a list was added");
+                assert_eq!(now.1[..before.1.len()], before.1[..], "the lists before it are kept");
+                lists += 1;
+            } else {
+                assert!(
+                    now.1.is_empty(),
+                    "round {round}: a whole bitmap takes the place of the lists"
+                );
+                assert!(now.0.iter().all(|a| !before.0.contains(a)), "at new addresses");
+                wholes += 1;
+            }
+            before = now;
+            // what a restart reads, the whole bitmap and every list after it, is the bitmap in memory: the check
+            // counts every page in use
+            let mut again = open(dev.clone());
+            assert_eq!(again.0.core.borrow().bitmap_pages(), before);
+            again.check().unwrap();
+            assert_same(&mut again, &model);
+            t.check().unwrap();
+        }
+        assert!(lists > 20 && wholes > 3, "{lists} lists, {wholes} whole bitmaps");
+    }
+
+    #[test]
+    fn a_slot_whose_chains_do_not_fit_its_bitmap_is_an_error_at_open() {
+        let (mut t, _) = filled(3000, &mut Rng::new(34));
+        t.flush();
+        t.put(&key(1, 8), b"one").unwrap();
+        t.flush();
+        let dev = t.dev();
+        let (chain, lists) = t.0.core.borrow().bitmap_pages();
+        let read = |page: u64| block_on(dev.read_at(page, dev.alloc(PSZ))).1;
+        let at = [0, 1]
+            .into_iter()
+            .max_by_key(|&a| Slot::decode(read(a).as_ref()).map(|s| s.seq))
+            .unwrap();
+        let slot = Slot::decode(read(at).as_ref()).unwrap();
+        let write = |slot: &Slot| {
+            let mut buf = dev.alloc(PSZ);
+            slot.encode(buf.as_mut());
+            block_on(dev.write_at(at, buf)).0.unwrap();
+        };
+        let refused = || matches!(block_on(Tree::open(dev.clone(), CFG)), Err(Error::Corrupt(_)));
+        // more list pages than bitmap pages: no checkpoint writes that
+        let mut bad = slot.clone();
+        bad.change_pages = bad.bitmap_pages + 1;
+        write(&bad);
+        assert!(refused(), "too many list pages");
+        // a list, valid as a page, that frees a page of the bitmap chain: the chain would be given out again
+        let newest = *lists.last().unwrap();
+        let page = read(newest);
+        let (runs, next) = meta::decode_bits(page.as_ref(), slot.changes).unwrap();
+        let mut runs = runs.to_vec();
+        runs.extend(chain[0].to_le_bytes());
+        let mut buf = dev.alloc(PSZ);
+        let crc = meta::encode_bits(buf.as_mut(), newest, next, &runs);
+        block_on(dev.write_at(newest, buf)).0.unwrap();
+        let mut bad = slot.clone();
+        bad.changes.crc = crc;
+        write(&bad);
+        assert!(refused(), "a chain page that the bitmap calls free");
+        // the list chain led onto a page of the bitmap chain: one page, used twice
+        block_on(dev.write_at(newest, page)).0.unwrap();
+        let mut bad = slot.clone();
+        (bad.changes, bad.change_pages) = (bad.bitmap, 1);
+        write(&bad);
+        assert!(refused(), "a page in two chains");
+        write(&slot);
+        open(dev.clone()).check().unwrap();
+    }
+
+    #[test]
+    fn a_damaged_change_list_is_an_error_at_open() {
+        let (mut t, _) = filled(3000, &mut Rng::new(33));
+        t.flush();
+        t.put(&key(1, 8), b"one").unwrap();
+        t.flush();
+        t.put(&key(2, 8), b"two").unwrap();
+        t.flush();
+        let (_, lists) = t.0.core.borrow().bitmap_pages();
+        assert!(lists.len() >= 2, "{lists:?}");
+        // the older list is reached through the newer one
+        for &page in &lists {
+            let dev = t.dev();
+            dev.flip_byte(page * (PSZ as u64 / 4096), 40);
+            let r = block_on(Tree::open(dev.clone(), CFG));
+            assert!(matches!(r, Err(Error::Corrupt(_))), "page {page}");
+            dev.flip_byte(page * (PSZ as u64 / 4096), 40);
+        }
+        open(t.dev()).check().unwrap();
+    }
+
+    #[test]
+    fn a_damaged_page_is_an_error_for_the_reads_that_need_it() {
+        let (mut t, model) = filled(4000, &mut Rng::new(13));
+        t.flush();
+        let dev = t.dev();
+        // damage one leaf: the page that holds the first key
+        let mut probe = open(dev.clone());
+        let (first, _) = model.iter().next().unwrap();
+        probe.get(first);
+        let leaf = probe.0.core.borrow().loaded_leaves()[0];
+        dev.flip_byte(leaf * (PSZ as u64 / 4096), 100);
+
+        let mut t = open(dev);
+        let bad = block_on(t.0.get(first));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        let (last, v) = model.iter().next_back().unwrap();
+        assert_eq!(t.get(last).as_ref(), Some(v), "other pages still work");
+    }
+
+    #[test]
+    fn a_lost_write_of_a_page_or_a_delta_page_is_found() {
+        // a leaf written whole: the checksum in its parent finds the lost write
+        let (mut t, model) = filled(4000, &mut Rng::new(14));
+        t.flush();
+        let mut first = model.keys();
+        let (k, k2) = (first.next().unwrap(), first.next().unwrap());
+        // two changes in one leaf, together too large for a delta entry: the leaf is written whole, as the first
+        // write of the checkpoint
+        t.put(k, &[7; 600]).unwrap();
+        t.put(k2, &[7; 600]).unwrap();
+        t.dev().lose_write(1);
+        let again = t.reopen();
+        let got = block_on(again.0.get(k));
+        assert!(matches!(got, Err(Error::Corrupt(_))), "{got:?}");
+
+        // a small change: the first write is its delta page, and the directory names that page with its checksum
+        let (mut t, model) = filled(4000, &mut Rng::new(14));
+        t.flush();
+        let (k, _) = model.iter().next().unwrap();
+        t.put(k, b"changed").unwrap();
+        t.dev().lose_write(1);
+        t.flush();
+        assert!(matches!(block_on(Tree::open(t.dev(), CFG)), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn a_full_device_refuses_a_batch_and_changes_nothing() {
+        let dev = Rc::new(SimDevice::new(4096, 40, 0));
+        let mut t = on(dev);
+        let mut n = 0;
+        let full = loop {
+            match t.put(&key(n, 8), &[0; 900]) {
+                Ok(()) => n += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(full, Error::NoSpace);
+        assert_eq!(t.check(), Ok(n as usize));
+        assert_eq!(t.get(&key(n, 8)), None);
+    }
+
+    // ---------------------------------------------------------------- many calls in flight
+
+    use crate::io::sim::Executor;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn readers_in_flight_read_each_page_from_the_device_once() {
+        for seed in 0..10 {
+            let (mut t, model) = filled(3000, &mut Rng::new(20));
+            let again = t.reopen();
+            let dev = again.dev();
+            let before = dev.stats().reads;
+            let mut ex = Executor::new(seed);
+            for (k, v) in model.iter().step_by(5) {
+                let tree = &again.0;
+                ex.spawn(async move {
+                    assert_eq!(tree.get(k).await.unwrap().as_ref(), Some(v));
+                });
+            }
+            ex.run();
+            drop(ex);
+            let read = dev.stats().reads - before;
+            assert_eq!(read, again.0.pages_in_memory() as u64, "no page was read twice");
+        }
+    }
+
+    #[test]
+    fn a_batch_is_seen_whole_or_not_at_all() {
+        for seed in 0..20 {
+            let t = tree();
+            block_on(t.0.put(b"a", b"0")).unwrap();
+            block_on(t.0.put(b"b", b"0")).unwrap();
+            let mut ex = Executor::new(seed);
+            for i in 1..20u8 {
+                let tree = &t.0;
+                ex.spawn(async move {
+                    let mut b = Batch::new();
+                    b.put(b"a", &[i]).put(b"b", &[i]);
+                    tree.apply(&b).await.unwrap();
+                });
+                ex.spawn(async move {
+                    // both keys are in one leaf, so one step of a scan sees them at one moment
+                    let mut seen = Vec::new();
+                    let mut cur = Cursor::new(b"a", None);
+                    let all = |_: &[u8], v: &[u8]| {
+                        seen.push(v.to_vec());
+                        ControlFlow::Continue(())
+                    };
+                    tree.scan(&mut cur, all).await.unwrap();
+                    assert_eq!(seen[0], seen[1], "half a batch was visible");
+                });
+            }
+            ex.run();
+        }
+    }
+
+    /// Writers, readers and a checkpointer in flight. Every checkpoint holds the tree of one moment.
+    #[test]
+    fn calls_in_flight_keep_the_tree_and_every_checkpoint_whole() {
+        for seed in 0..12 {
+            let (mut t, model) = filled(1500, &mut Rng::new(30 + seed));
+            // start cold, so that calls wait for pages while others run
+            let t = t.reopen();
+            let dev = t.dev();
+            let tree = &t.0;
+            // the batches in the order they were applied, and after how many of them each flush started
+            let applied = RefCell::new(Vec::<Batch>::new());
+            let flushes = RefCell::new(Vec::<(Rc<SimDevice>, usize)>::new());
+            let mut ex = Executor::new(seed);
+            for w in 0..6u64 {
+                let applied = &applied;
+                ex.spawn(async move {
+                    let mut rng = Rng::new(1000 * seed + w);
+                    for _ in 0..40 {
+                        let mut b = Batch::new();
+                        for _ in 0..1 + rng.below(8) {
+                            let k = key(rng.below(5000), 8);
+                            if rng.below(3) == 0 {
+                                b.del(&k);
+                            } else {
+                                b.put(&k, &rng.bytes_below(700));
+                            }
+                        }
+                        tree.apply(&b).await.unwrap();
+                        // no await since the batch was applied: this is the order of application
+                        applied.borrow_mut().push(b);
+                    }
+                });
+            }
+            for r in 0..3u64 {
+                ex.spawn(async move {
+                    let mut rng = Rng::new(2000 * seed + r);
+                    for _ in 0..150 {
+                        tree.get(&key(rng.below(5000), 8)).await.unwrap();
+                    }
+                });
+            }
+            let (applied_ref, flushes_ref, dev_ref) = (&applied, &flushes, &dev);
+            ex.spawn(async move {
+                for _ in 0..6 {
+                    // one flusher, so the flush starts in this step: after exactly these batches
+                    let before = applied_ref.borrow().len();
+                    tree.checkpoint(&[]).await.unwrap();
+                    // what a crash right now would leave: a copy of the device
+                    flushes_ref.borrow_mut().push((Rc::new(dev_ref.restart()), before));
+                    for _ in 0..30 {
+                        tree.get(b"x").await.unwrap();
+                    }
+                }
+            });
+            ex.run();
+            drop(ex);
+
+            let state_after = |n: usize| {
+                let mut m = model.clone();
+                for b in &applied.borrow()[..n] {
+                    for op in b.ops() {
+                        match op {
+                            crate::tree::Op::Put { key, val } => m.insert(key.to_vec(), val.to_vec()),
+                            crate::tree::Op::Del { key } => m.remove(key),
+                            crate::tree::Op::DelRange { .. } => unreachable!(),
+                        };
+                    }
+                }
+                m
+            };
+            let total = applied.borrow().len();
+            assert_eq!(total, 240);
+            block_on(tree.checkpoint(&[])).unwrap();
+            assert_same(&mut open(dev.clone()), &state_after(total));
+            for (snapshot, n) in flushes.borrow().iter() {
+                assert_same(&mut open(snapshot.clone()), &state_after(*n));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- checkpoints
+
+    /// Pages of 8 KiB on blocks of 4 KiB: a page is two blocks, so a crash can tear a page and a root slot.
+    const CFG8: Config = Config {
+        page_size: 8192,
+        ..Config::DEFAULT
+    };
+
+    /// A tree with one checkpoint (meta "one") and changes on top of it. Returns the model at the checkpoint and
+    /// the model with the changes.
+    fn two_states(seed: u64) -> (Tree<Rc<SimDevice>>, Model, Model) {
+        let dev = Rc::new(SimDevice::new(4096, 4096, seed));
+        let t = block_on(Tree::create(dev, CFG8)).unwrap();
+        let mut rng = Rng::new(40);
+        let mut model = Model::new();
+        let change = |t: &Tree<_>, model: &mut Model, rng: &mut Rng, n: u64| {
+            for _ in 0..n {
+                let k = key(rng.below(900), 8);
+                if rng.below(4) == 0 {
+                    block_on(t.del(&k)).unwrap();
+                    model.remove(&k);
+                } else {
+                    let v = rng.bytes_below(1500);
+                    block_on(t.put(&k, &v)).unwrap();
+                    model.insert(k, v);
+                }
+            }
+        };
+        change(&t, &mut model, &mut rng, 1200);
+        block_on(t.checkpoint(b"one")).unwrap();
+        let old = model.clone();
+        change(&t, &mut model, &mut rng, 300);
+        (t, old, model)
+    }
+
+    #[test]
+    fn a_crash_at_any_write_of_a_checkpoint_leaves_the_old_or_the_new_tree() {
+        // with requests that end in order, and with requests that end in any order: then a crash finds any subset of
+        // the writes in flight done
+        for delay in [1, 9] {
+            crash_at_any_write_of_a_checkpoint(delay);
+        }
+    }
+
+    fn crash_at_any_write_of_a_checkpoint(delay: u64) {
+        let (mut olds, mut news) = (0, 0);
+        for nth in 1.. {
+            let (t, old, new) = two_states(nth);
+            t.dev.delay_up_to(delay);
+            t.dev.crash_at_write(nth);
+            if block_on(t.checkpoint(b"two")).is_ok() {
+                assert!(nth > 10, "the checkpoint has many writes");
+                break;
+            }
+            assert_eq!(
+                block_on(t.get(b"k")),
+                Err(Error::Poisoned),
+                "after a failed write the tree is unusable"
+            );
+
+            let mut after = T(block_on(Tree::open(Rc::new(t.dev.restart()), CFG8)).unwrap());
+            let want = match after.0.meta().as_slice() {
+                b"one" => {
+                    olds += 1;
+                    &old
+                }
+                b"two" => {
+                    news += 1;
+                    &new
+                }
+                other => panic!("meta {other:?}"),
+            };
+            assert_same(&mut after, want);
+            // and the tree works on from there
+            after.put(b"after", b"crash").unwrap();
+            block_on(after.0.checkpoint(b"three")).unwrap();
+            let mut again = T(block_on(Tree::open(after.dev(), CFG8)).unwrap());
+            assert_eq!(again.get(b"after").as_deref(), Some(&b"crash"[..]));
+            assert_eq!(again.check(), Ok(want.len() + 1));
+        }
+        assert!(olds > 10, "crashes before the root slot: {olds}");
+        // the new tree shows only when the torn root slot happens to land whole
+        assert!(news <= 1, "at most the crash in the root slot write: {news}");
+    }
+
+    #[test]
+    fn a_damaged_root_slot_falls_back_to_the_other_slot() {
+        let (t, old, _) = two_states(1);
+        block_on(t.checkpoint(b"two")).unwrap();
+        // checkpoints so far: create (1), "one" (2), "two" (3). A checkpoint writes slot (number & 1): "two" is in
+        // page 1, which is blocks 2 and 3
+        t.dev.flip_byte(2, 50);
+        let mut back = T(block_on(Tree::open(t.dev.clone(), CFG8)).unwrap());
+        assert_eq!(back.0.meta(), b"one");
+        assert_same(&mut back, &old);
+    }
+
+    #[test]
+    fn pages_of_old_checkpoints_are_used_again() {
+        let dev = Rc::new(SimDevice::new(4096, 400, 0));
+        let mut t = on(dev);
+        let mut rng = Rng::new(50);
+        let mut model = Model::new();
+        let mut low = u64::MAX;
+        for round in 0..300 {
+            for _ in 0..20 {
+                let (k, v) = (key(rng.below(150), 8), rng.bytes_below(600));
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            t.flush();
+            if round > 20 {
+                low = low.min(t.0.free_pages());
+            }
+        }
+        // thousands of changed pages went through a device of 400: they were freed and used again
+        assert!(low > 100, "free pages fell to {low}");
+        assert_same(&mut t, &model);
+        assert_same(&mut t.reopen(), &model);
+    }
+
+    #[test]
+    fn meta_comes_back_after_open_and_a_long_meta_is_refused() {
+        let mut t = tree();
+        assert_eq!(t.0.meta(), b"");
+        block_on(t.0.checkpoint(b"hello")).unwrap();
+        assert_eq!(t.0.meta(), b"hello");
+        assert_eq!(open(t.dev()).0.meta(), b"hello");
+        let long = [0; meta::MAX_META + 1];
+        assert!(matches!(block_on(t.0.checkpoint(&long)), Err(Error::BadConfig(_))));
+        t.put(b"k", b"v").unwrap();
+        assert_eq!(t.reopen().get(b"k").as_deref(), Some(&b"v"[..]), "the tree still works");
+    }
+
+    #[test]
+    fn open_refuses_a_device_without_a_tree_and_another_page_size() {
+        let empty = Rc::new(SimDevice::new(4096, 64, 0));
+        assert!(matches!(block_on(Tree::open(empty, CFG)), Err(Error::Corrupt(_))));
+        let t = tree();
+        assert!(matches!(block_on(Tree::open(t.dev(), CFG8)), Err(Error::Corrupt(_))));
+    }
+
+    // ---------------------------------------------------------------- checkpoints beside changes
+
+    use crate::io::sim::yield_now;
+
+    #[test]
+    fn a_change_made_during_a_checkpoint_is_applied_at_once_and_is_not_part_of_it() {
+        for seed in 0..8 {
+            let (t, model) = filled(2000, &mut Rng::new(60));
+            let dev = t.dev();
+            let tree = &t.0;
+            let (k, old) = model.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
+            let frozen = Cell::new(false);
+            let done = Cell::new(false);
+            let mut ex = Executor::new(seed);
+            ex.spawn(async {
+                tree.checkpoint_begin(|| frozen.set(true)).await.unwrap();
+                tree.checkpoint_end(b"frozen").await.unwrap();
+                done.set(true);
+            });
+            ex.spawn(async {
+                while !frozen.get() {
+                    yield_now().await;
+                }
+                tree.put(&k, b"changed during the checkpoint").await.unwrap();
+                tree.put(b"new key", b"1").await.unwrap();
+                tree.del(&key(1, 8)).await.unwrap();
+                let now = tree.get(&k).await.unwrap();
+                assert_eq!(now.as_deref(), Some(&b"changed during the checkpoint"[..]));
+            });
+            ex.run();
+            drop(ex);
+            assert!(done.get());
+            let mut then = open(Rc::new(dev.restart()));
+            assert_eq!(then.0.meta(), b"frozen");
+            assert_eq!(then.get(&k), Some(old));
+            assert_same(&mut then, &model);
+            // the next checkpoint has the changes
+            block_on(tree.checkpoint(&[])).unwrap();
+            let mut next = open(dev);
+            assert_eq!(next.get(b"new key").as_deref(), Some(&b"1"[..]));
+            assert_eq!(next.get(&k).as_deref(), Some(&b"changed during the checkpoint"[..]));
+            assert!(next.check().is_ok());
+        }
+    }
+
+    #[test]
+    fn heavy_changes_during_checkpoints_keep_every_checkpoint_whole_and_leak_no_page() {
+        for seed in 0..6 {
+            let dev = Rc::new(SimDevice::new(4096, 3000, seed));
+            let t = on(dev.clone());
+            let tree = &t.0;
+            let model = RefCell::new(Model::new());
+            // a copy of the device after each checkpoint, with the model at its freeze
+            let snapshots = RefCell::new(Vec::new());
+            let stop = Cell::new(false);
+            let mut ex = Executor::new(seed);
+            ex.spawn(async {
+                for round in 0..40u8 {
+                    let at_freeze = RefCell::new(None);
+                    tree.checkpoint_begin(|| *at_freeze.borrow_mut() = Some(model.borrow().clone()))
+                        .await
+                        .unwrap();
+                    tree.checkpoint_end(&[round]).await.unwrap();
+                    snapshots
+                        .borrow_mut()
+                        .push((Rc::new(dev.restart()), at_freeze.into_inner().unwrap()));
+                }
+                stop.set(true);
+            });
+            for w in 0..3 {
+                let (model, stop) = (&model, &stop);
+                ex.spawn(async move {
+                    let mut rng = Rng::new(70 + 10 * seed + w);
+                    while !stop.get() {
+                        let k = key(rng.below(400), 8);
+                        if rng.below(3) == 0 {
+                            tree.del(&k).await.unwrap();
+                            // no await since the change was applied: the model is in step with the tree
+                            model.borrow_mut().remove(&k);
+                        } else {
+                            let v = rng.bytes_below(900);
+                            tree.put(&k, &v).await.unwrap();
+                            model.borrow_mut().insert(k, v);
+                        }
+                        yield_now().await;
+                    }
+                });
+            }
+            ex.run();
+            drop(ex);
+            let snapshots = snapshots.into_inner();
+            assert_eq!(snapshots.len(), 40);
+            for (i, (snapshot, at_freeze)) in snapshots.into_iter().enumerate().skip(25) {
+                let mut then = open(snapshot);
+                assert_eq!(then.0.meta(), [i as u8]);
+                assert_same(&mut then, &at_freeze);
+            }
+            let mut t = t;
+            assert_same(&mut t, &model.borrow());
+            // nothing leaked: most of the 3000 pages are still free
+            assert!(t.0.free_pages() > 1500, "free pages: {}", t.0.free_pages());
+        }
+    }
+
+    // ---------------------------------------------------------------- a bounded cache
+
+    const SMALL: Config = Config {
+        page_size: PSZ,
+        cache_pages: 64,
+        ..Config::DEFAULT
+    };
+
+    #[test]
+    fn a_small_cache_evicts_and_the_tree_stays_correct() {
+        for seed in 0..4 {
+            let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));
+            let mut t = T(block_on(Tree::create(dev, SMALL)).unwrap());
+            let mut rng = Rng::new(80 + seed);
+            let mut model = Model::new();
+            let mut most = 0;
+            for round in 0..60 {
+                for _ in 0..150 {
+                    let k = key(rng.below(4000), 8);
+                    match rng.below(4) {
+                        0 => {
+                            block_on(t.0.del(&k)).unwrap();
+                            model.remove(&k);
+                        }
+                        1 => assert_eq!(t.get(&k), model.get(&k).cloned()),
+                        _ => {
+                            let v = rng.bytes_below(700);
+                            t.put(&k, &v).unwrap();
+                            model.insert(k, v);
+                        }
+                    }
+                }
+                t.flush();
+                // clean again: reads bring pages in and must push others out
+                for _ in 0..200 {
+                    let k = key(rng.below(4000), 8);
+                    assert_eq!(t.get(&k), model.get(&k).cloned());
+                    most = most.max(t.0.pages_in_memory());
+                }
+                assert_eq!(t.0.dirty_pages(), 0, "round {round}: dirty pages after a checkpoint");
+                assert!(
+                    t.0.pages_in_memory() <= 64,
+                    "{} pages after reads",
+                    t.0.pages_in_memory()
+                );
+                if round % 20 == 19 {
+                    assert_same(&mut t, &model);
+                }
+            }
+            assert!(
+                most <= 64,
+                "{most} pages in memory after a checkpoint, with a cache of 64"
+            );
+            assert!(t.0.evictions() > 1000, "{} evictions", t.0.evictions());
+            assert!(model.len() > 1000 && t.height() >= 3);
+        }
+    }
+
+    #[test]
+    fn a_long_scan_does_not_push_out_the_pages_of_point_reads() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = T(block_on(Tree::create(dev.clone(), SMALL)).unwrap());
+        for n in 0..6000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = T(block_on(Tree::open(t.reopen().dev(), SMALL)).unwrap());
+        // a small hot set, read often
+        let hot: Vec<_> = (0..8).map(|i| key(700 * i, 8)).collect();
+        let read_hot = |t: &mut T| hot.iter().for_each(|k| assert!(t.get(k).is_some()));
+        for _ in 0..5 {
+            read_hot(&mut t);
+        }
+        // a scan of the whole tree: far more leaves than the cache holds
+        let before = t.0.evictions();
+        let mut cur = Cursor::new(b"", None);
+        let mut n = 0;
+        while !cur.is_done() {
+            n += collect(&mut t, &mut cur, 500).len();
+            read_hot(&mut t);
+        }
+        assert_eq!(n, 6000);
+        assert!(t.0.evictions() - before > 300, "the scan went through the cache");
+        // the hot pages are still there
+        let reads = dev.stats().reads;
+        read_hot(&mut t);
+        assert_eq!(dev.stats().reads, reads, "no hot page was evicted");
+    }
+
+    #[test]
+    fn a_batch_that_the_cache_cannot_hold_is_refused() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = T(block_on(Tree::create(dev, SMALL)).unwrap());
+        for n in 0..6000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = T(block_on(Tree::open(t.reopen().dev(), SMALL)).unwrap());
+        // one key in each of hundreds of leaves
+        let mut b = Batch::new();
+        for n in (0..6000).step_by(10) {
+            b.put(&key(n, 8), b"x");
+        }
+        let reads = t.dev().stats().reads;
+        assert_eq!(t.apply(&b), Err(Error::BatchTooLarge));
+        // it is refused once it missed more different pages than half the cache, not after many rounds
+        let read = t.dev().stats().reads - reads;
+        assert!(read <= 64 / 2 + 1, "{read} pages read before the batch was refused");
+        assert_eq!(t.get(&key(0, 8)), Some(vec![0; 300]), "nothing was applied");
+        // a batch that misses fewer pages than that goes through, even if it is far larger than a "small" one
+        let mut b = Batch::new();
+        for n in (0..6000).step_by(250) {
+            b.put(&key(n, 8), b"x");
+        }
+        assert_eq!(t.apply(&b), Ok(()));
+        assert_eq!(t.get(&key(5750, 8)), Some(b"x".to_vec()));
+        let mut small = Batch::new();
+        small.put(&key(0, 8), b"x").put(&key(5000, 8), b"y");
+        assert_eq!(t.apply(&small), Ok(()));
+    }
+
+    #[test]
+    fn a_cache_under_64_pages_is_refused() {
+        let cfg = Config {
+            cache_pages: 63,
+            ..Config::DEFAULT
+        };
+        let r = block_on(Tree::create(Rc::new(SimDevice::new(4096, 1 << 10, 0)), cfg));
+        assert!(matches!(r, Err(Error::BadConfig(_))));
+    }
+
+    // ---------------------------------------------------------------- range delete
+
+    fn del_range(t: &mut T, model: &mut Model, a: &[u8], b: &[u8]) {
+        block_on(t.0.del_range(a, b)).unwrap();
+        model.retain(|k, _| !(a <= k.as_slice() && k.as_slice() < b));
+    }
+
+    #[test]
+    fn a_range_delete_removes_exactly_its_range() {
+        let (mut t, mut model) = filled(3000, &mut Rng::new(90));
+        del_range(&mut t, &mut model, &key(1000, 8), &key(1010, 8));
+        del_range(&mut t, &mut model, &key(2000, 8), &key(4000, 8));
+        del_range(&mut t, &mut model, &key(500, 8), &key(500, 8));
+        del_range(&mut t, &mut model, &key(700, 8), &key(600, 8));
+        assert_same(&mut t, &model);
+        del_range(&mut t, &mut model, b"", b"zzzz");
+        assert_same(&mut t, &model);
+        assert_eq!((model.len(), t.height(), t.0.pages_in_memory()), (0, 1, 1));
+    }
+
+    #[test]
+    fn random_range_deletes_match_a_model() {
+        for seed in 0..5 {
+            let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));
+            let mut t = T(block_on(Tree::create(dev, SMALL)).unwrap());
+            let mut rng = Rng::new(100 + seed);
+            let mut model = Model::new();
+            for round in 0..200 {
+                let mut b = Batch::new();
+                for _ in 0..40 {
+                    let k = key(rng.below(3000), 8);
+                    let v = rng.bytes_below(500);
+                    b.put(&k, &v);
+                    model.insert(k, v);
+                }
+                assert_eq!(t.apply(&b), Ok(()));
+                // a range of any width: a few keys, or most of the tree
+                let from = rng.below(3000);
+                let width = if rng.below(5) == 0 {
+                    rng.below(2500)
+                } else {
+                    rng.below(60)
+                };
+                del_range(&mut t, &mut model, &key(from, 8), &key(from + width, 8));
+                if round % 10 == 9 {
+                    t.flush();
+                }
+                if round % 40 == 39 {
+                    assert_same(&mut t, &model);
+                    assert_same(&mut t.reopen_with(SMALL), &model);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_mixes_range_deletes_with_other_operations_in_order() {
+        let (mut t, mut model) = filled(3000, &mut Rng::new(91));
+        let mut b = Batch::new();
+        // a put that the range delete after it removes again; a put and a delete outside; a delete inside
+        b.put(&key(1500, 8), b"gone");
+        b.del_range(&key(1000, 8), &key(2000, 8));
+        b.put(&key(2500, 8), b"stays");
+        b.del(&key(1700, 8));
+        b.del(&key(300, 8));
+        b.del_range(&key(2000, 8), &key(2100, 8));
+        assert_eq!(t.apply(&b), Ok(()));
+        model.retain(|k, _| !(key(1000, 8) <= *k && *k < key(2100, 8)));
+        model.insert(key(2500, 8), b"stays".to_vec());
+        model.remove(&key(300, 8));
+        assert_same(&mut t, &model);
+
+        let mut bad = Batch::new();
+        bad.del_range(&key(100, 8), &key(200, 8)).put(&key(150, 8), b"inside");
+        assert!(matches!(t.apply(&bad), Err(Error::BadBatch(_))));
+        let mut bad = Batch::new();
+        bad.del_range(&key(100, 8), &key(200, 8))
+            .del_range(&key(150, 8), &key(250, 8));
+        assert!(matches!(t.apply(&bad), Err(Error::BadBatch(_))));
+        assert_same(&mut t, &model);
+    }
+
+    #[test]
+    fn a_range_delete_reads_the_two_edges_and_no_leaf_in_between() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        for n in 0..9000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        let free_before = t.0.free_pages();
+        let reads = dev.stats().reads;
+        block_on(t.0.del_range(&key(500, 8), &key(8500, 8))).unwrap();
+        let for_the_delete = dev.stats().reads - reads;
+        assert!(
+            for_the_delete <= 2 * u64::from(t.height()),
+            "{for_the_delete} reads for the delete itself"
+        );
+
+        // the pages come back with the next checkpoint: it reads the interior pages of the range, not its leaves
+        t.flush();
+        let freed = t.0.free_pages() - free_before;
+        let all = dev.stats().reads - reads;
+        assert!(freed > 600, "{freed} pages freed");
+        assert!(all < freed / 20, "{all} reads to free {freed} pages");
+        assert_eq!(t.0.leaked(), 0);
+        assert_eq!(t.check(), Ok(1000));
+        assert_eq!(t.reopen().check(), Ok(1000));
+    }
+
+    #[test]
+    fn a_dead_page_that_cannot_be_read_leaks_and_the_tree_goes_on() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        for n in 0..9000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        assert!(t.height() >= 3);
+        // bring the pages of the keys used below into memory
+        assert!(t.get(&key(100, 8)).is_some() && t.get(b"still").is_none());
+        block_on(t.0.del_range(&key(500, 8), &key(8500, 8))).unwrap();
+        // damage every page that is not in memory: the dead interior pages are among them
+        let loaded = t.0.core.borrow().loaded_addrs();
+        for addr in 2..dev.geometry().blocks {
+            if !loaded.contains(&addr) {
+                dev.flip_byte(addr, 200);
+            }
+        }
+        block_on(t.0.reap()).unwrap();
+        assert!(t.0.leaked() > 0);
+        t.put(b"still", b"works").unwrap();
+        assert_eq!(t.get(b"still").as_deref(), Some(&b"works"[..]));
+        assert_eq!(t.get(&key(100, 8)), Some(vec![0; 300]));
+        assert_eq!(t.get(&key(5000, 8)), None);
+    }
+
+    // ---------------------------------------------------------------- leaf merge
+
+    #[test]
+    fn deleting_most_keys_gives_most_pages_back() {
+        let mut t = tree();
+        for n in 0..8000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let before = t.0.pages_in_memory();
+        // four of every five keys go, spread evenly: no leaf becomes empty by itself
+        for n in (0..8000).filter(|n| n % 5 != 0) {
+            assert!(t.del(&key(n, 8)));
+        }
+        let after = t.0.pages_in_memory();
+        // the keys came in rising order, so the leaves were full before: a fifth of the keys cannot need half of them
+        assert!(after * 2 < before, "{before} pages before, {after} after");
+        assert_eq!(t.check(), Ok(1600));
+        for n in (0..8000).step_by(5) {
+            assert_eq!(t.get(&key(n, 8)), Some(vec![0; 300]));
+        }
+        assert_eq!(t.reopen().check(), Ok(1600));
+    }
+
+    #[test]
+    fn a_merge_never_reads_a_page() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        for n in 0..4000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        // only the path of each deleted key is in memory: its neighbours are not, so nothing merges and nothing is read
+        for n in (0..4000).step_by(40) {
+            let paths = dev.stats().reads;
+            for m in n..n + 9 {
+                assert!(t.del(&key(m, 8)));
+            }
+            assert!(
+                dev.stats().reads - paths <= 2 * u64::from(t.height()),
+                "only paths are read"
+            );
+        }
+        assert_eq!(t.check(), Ok(4000 - 900));
+    }
+
+    // ---------------------------------------------------------------- key prefixes
+
+    /// Keys of families with long shared beginnings, and now and then a key of its own.
+    fn family_key(rng: &mut Rng, keys: u64) -> Vec<u8> {
+        let n = rng.below(keys);
+        match rng.below(100) {
+            0 => format!("{n}").into_bytes(),
+            1..=40 => format!("pool/0007/object-{n:06}").into_bytes(),
+            41..=70 => format!("pool/0007/object-{:06}/attr-{}", n / 8, n % 8).into_bytes(),
+            _ => format!("pool/0012/snapshot/{n:06}").into_bytes(),
+        }
+    }
+
+    #[test]
+    fn keys_with_shared_beginnings_match_a_model_through_splits_merges_deltas_and_restarts() {
+        for (seed, cfg) in [(1, CFG), (2, SMALL)] {
+            let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));
+            let mut t = T(block_on(Tree::create(dev.clone(), cfg)).unwrap());
+            let (mut rng, mut model) = (Rng::new(seed), Model::new());
+            for round in 0..60 {
+                // rounds that mostly put, and rounds that mostly delete, so that leaves split and merge
+                let deletes = if round % 6 >= 4 { 80 } else { 15 };
+                for _ in 0..400 {
+                    let k = family_key(&mut rng, 3000);
+                    if rng.below(100) < deletes {
+                        block_on(t.0.del(&k)).unwrap();
+                        model.remove(&k);
+                    } else {
+                        let v = rng.bytes_below(120);
+                        t.put(&k, &v).unwrap();
+                        model.insert(k, v);
+                    }
+                }
+                if round % 3 == 2 {
+                    t.flush();
+                }
+                if round % 12 == 11 {
+                    assert_same(&mut t, &model);
+                    let mut got = Vec::new();
+                    t.scan(
+                        &mut Cursor::new(b"pool/0007/object-0010", Some(b"pool/0012")),
+                        |k, v| {
+                            got.push((k.to_vec(), v.to_vec()));
+                            ControlFlow::Continue(())
+                        },
+                    );
+                    let want: Vec<_> = model
+                        .range(b"pool/0007/object-0010".to_vec()..b"pool/0012".to_vec())
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    assert_eq!(got, want, "a scan delivers whole keys");
+                    t.flush();
+                    assert_same(
+                        &mut T(block_on(Tree::open(Rc::new(dev.restart()), cfg)).unwrap()),
+                        &model,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_beginning_is_stored_once_per_leaf() {
+        // 2000 keys of 70 bytes that share 64 of them, with values of 30 bytes: 104 bytes each without a prefix
+        let mut t = tree();
+        let before = t.0.free_pages();
+        for n in 0..2000 {
+            t.put(format!("{:/<64}{n:06}", "bucket/with/a/long/name").as_bytes(), &[1; 30])
+                .unwrap();
+        }
+        t.flush();
+        let pages = before - t.0.free_pages();
+        // without prefixes the keys alone would fill 2000 * 104 / 4096 = 51 leaves that are full to the last byte
+        assert!(pages < 40, "{pages} pages");
+        assert_eq!(t.check(), Ok(2000));
+    }
+
+    // ---------------------------------------------------------------- leaf deltas
+
+    #[test]
+    fn an_entry_built_ahead_is_dropped_when_its_leaf_changes_again() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        let mut model = Model::new();
+        for n in 0..3000 {
+            let (k, v) = (key(n, 8), vec![1; 200]);
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        t.flush();
+        for n in (0..3000).step_by(30) {
+            t.put(&key(n, 8), &[2; 200]).unwrap();
+            model.insert(key(n, 8), vec![2; 200]);
+        }
+        // the slices before a freeze, as a checkpoint runs them
+        while t.0.core.borrow_mut().draft(7) {}
+        let built = t.0.core.borrow().drafts();
+        assert!(built > 50, "an entry is ready for every changed leaf: {built}");
+        // one leaf changes again, in a key the entry holds and in one it does not; another loses a key
+        for (n, v) in [(0, 3), (1, 3)] {
+            t.put(&key(n, 8), &[v; 100]).unwrap();
+            model.insert(key(n, 8), vec![v; 100]);
+        }
+        assert!(t.del(&key(1500, 8)));
+        model.remove(&key(1500, 8));
+        assert!(t.0.core.borrow().drafts() < built, "their entries are dropped");
+        let before = dev.stats().write_bytes;
+        t.flush();
+        assert!(
+            dev.stats().write_bytes - before < 100 * 4096 / 2,
+            "still written as entries"
+        );
+        assert_eq!(t.0.core.borrow().drafts(), 0);
+        assert_same(&mut t, &model);
+        assert_same(&mut open(Rc::new(dev.restart())), &model);
+    }
+
+    #[test]
+    fn small_changes_are_written_as_delta_entries_and_come_back_after_reload() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = on(dev.clone());
+        let mut model = Model::new();
+        for n in 0..3000 {
+            let (k, v) = (key(n, 8), vec![n as u8; 200]);
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        t.flush();
+        let mut rng = Rng::new(110);
+        for round in 0..30 {
+            let before = dev.stats().write_bytes;
+            for _ in 0..100 {
+                let k = key(rng.below(3000), 8);
+                if rng.below(5) == 0 {
+                    block_on(t.0.del(&k)).unwrap();
+                    model.remove(&k);
+                } else {
+                    let v = vec![round as u8; 150 + rng.below(100) as usize];
+                    t.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+            }
+            t.flush();
+            // a hundred changes of about 200 bytes: far less than a hundred leaves of 4 KiB
+            let written = dev.stats().write_bytes - before;
+            assert!(
+                written < 100 * 4096 / 2,
+                "round {round}: {written} bytes for 100 small changes"
+            );
+            if round % 10 == 9 {
+                // from memory, after eviction (base plus chain), and after a restart
+                assert_same(&mut t, &model);
+                t.0.evict_clean();
+                assert_same(&mut t, &model);
+                assert_same(&mut open(Rc::new(dev.restart())), &model);
+            }
+        }
+    }
+
+    #[test]
+    fn with_deltas_off_every_changed_leaf_is_written_whole() {
+        let cfg = Config {
+            page_size: PSZ,
+            delta_cap: 0,
+            ..Config::DEFAULT
+        };
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = T(block_on(Tree::create(dev.clone(), cfg)).unwrap());
+        for n in 0..3000 {
+            t.put(&key(n, 8), &[0; 200]).unwrap();
+        }
+        t.flush();
+        let writes = dev.stats().writes;
+        t.put(&key(77, 8), b"new").unwrap();
+        t.flush();
+        let bitmap_pages = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64);
+        assert_eq!(dev.stats().writes - writes, u64::from(t.height()) + bitmap_pages + 1);
+    }
+
+    #[test]
+    fn delta_pages_are_cleaned_and_old_chains_folded_so_both_stay_in_their_budget() {
+        // a small budget: 64 KiB of chains, so at most 64 delta pages
+        let cfg = Config {
+            page_size: PSZ,
+            delta_cap: 64 << 10,
+            ..Config::DEFAULT
+        };
+        let dev = Rc::new(SimDevice::new(4096, 3000, 0));
+        let mut t = T(block_on(Tree::create(dev.clone(), cfg)).unwrap());
+        let mut model = Model::new();
+        for n in 0..4000 {
+            let (k, v) = (key(n, 8), vec![n as u8; 150]);
+            t.put(&k, &v).unwrap();
+            model.insert(k, v);
+        }
+        t.flush();
+        let mut rng = Rng::new(120);
+        let (mut most_pages, mut most_bytes, mut low) = (0, 0, u64::MAX);
+        for round in 0..400 {
+            for _ in 0..40 {
+                let k = key(rng.below(4000), 8);
+                let v = vec![round as u8; 100 + rng.below(100) as usize];
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            t.flush();
+            let (pages, bytes) = t.0.delta_stats();
+            (most_pages, most_bytes) = (most_pages.max(pages), most_bytes.max(bytes));
+            low = low.min(t.0.free_pages());
+            if round % 100 == 99 {
+                assert_same(&mut t, &model);
+                assert_same(&mut open_with(Rc::new(dev.restart()), cfg), &model);
+            }
+        }
+        assert!(most_pages <= 64 && most_pages > 8, "{most_pages} delta pages");
+        assert!(most_bytes <= 64 << 10, "{most_bytes} bytes of chains");
+        assert!(low > 1500, "free pages fell to {low}");
+    }
+
+    #[test]
+    fn the_longest_chain_is_folded_first_when_the_chains_near_the_cap() {
+        let cfg = Config {
+            page_size: PSZ,
+            delta_cap: 64 << 10,
+            ..Config::DEFAULT
+        };
+        let dev = Rc::new(SimDevice::new(4096, 1 << 14, 0));
+        let mut t = T(block_on(Tree::create(dev.clone(), cfg)).unwrap());
+        for n in 0..16000 {
+            t.put(&key(n, 8), &[0; 150]).unwrap();
+        }
+        t.flush();
+        let chain = |t: &T, n: u64| t.0.core.borrow().chain_of(&key(n, 8));
+        // one leaf gets a long chain: an entry at each of six checkpoints
+        for round in 1..=6 {
+            t.put(&key(10, 8), &[round; 150]).unwrap();
+            t.flush();
+        }
+        let long = chain(&t, 10);
+        assert!(long > 6 * 150);
+        // many leaves get one entry each, until the chains hold more than three quarters of the cap
+        let mut n = 100;
+        while t.0.delta_stats().1 <= (64 << 10) / 4 * 3 {
+            for _ in 0..40 {
+                t.put(&key(n, 8), &[9; 150]).unwrap();
+                n += 30;
+            }
+            assert!(n < 4000 * 4);
+            t.flush();
+        }
+        assert_eq!(chain(&t, 10), long, "no fold below the mark");
+        let short = chain(&t, 100);
+        assert!(short > 0 && short < long / 3);
+        // the next checkpoint folds: the leaf with the longest chain is written whole, a short chain stays
+        let writes = dev.stats().write_bytes;
+        t.put(&key(15990, 8), &[9; 150]).unwrap();
+        t.flush();
+        assert_eq!(chain(&t, 10), 0, "the longest chain is gone");
+        assert_eq!(chain(&t, 100), short, "a short chain is kept");
+        // what is left is under the mark again, but for the entry this checkpoint added
+        let left = t.0.delta_stats().1;
+        assert!(left <= (64 << 10) / 4 * 3 + 256, "{left} bytes of chains");
+        // it took a few whole leaves, not one for each chain
+        assert!(dev.stats().write_bytes - writes < 40 * PSZ as u64);
+        assert_eq!(t.get(&key(10, 8)), Some(vec![6; 150]));
+        assert_eq!(t.reopen().get(&key(10, 8)), Some(vec![6; 150]));
+    }
+
+    #[test]
+    fn a_check_of_a_tree_on_the_device_reads_each_page_once_and_walks_few_times() {
+        let dev = Rc::new(SimDevice::new(4096, 1 << 16, 0));
+        let mut t = on(dev.clone());
+        for n in 0..40_000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let pages = t.0.pages_in_memory() as u64;
+        assert!(pages > 3000 && t.height() >= 3);
+        let mut t = t.reopen();
+        let reads = dev.stats().reads;
+        let start = std::time::Instant::now();
+        assert_eq!(t.check(), Ok(40_000));
+        assert_eq!(dev.stats().reads - reads, pages);
+        // 0.2 s in a debug build; with a walk from the root for every missing page it was 11 s
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn keys_in_rising_order_leave_full_leaves() {
+        // 8000 entries of 314 bytes are 615 full pages of 4 KiB
+        let mut t = tree();
+        for n in 0..8000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        assert!(t.0.pages_in_memory() < 680, "{} pages", t.0.pages_in_memory());
+        // three runs that rise side by side, as the records of three kinds for each new object: the leaf at the
+        // end of a run holds the start of the next run too
+        let mut t = tree();
+        for n in 0..2700u64 {
+            for kind in *b"aeo" {
+                t.put(&[&[kind][..], &key(n, 8)].concat(), &[0; 300]).unwrap();
+            }
+        }
+        // 8100 entries of 315 bytes are 623 full pages; a split in the middle gives twice as many
+        assert!(t.0.pages_in_memory() < 760, "{} pages", t.0.pages_in_memory());
+        assert_eq!(t.check(), Ok(8100));
+        // random order still gives leaves that are two thirds full or more
+        let (mut t, mut rng) = (tree(), Rng::new(140));
+        let mut ids: Vec<u64> = (0..8000).collect();
+        for i in (1..ids.len()).rev() {
+            ids.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        for n in ids {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        assert!(t.0.pages_in_memory() < 1000, "{} pages", t.0.pages_in_memory());
+        assert_eq!(t.check(), Ok(8000));
+    }
+
+    #[test]
+    fn a_value_of_the_same_length_is_written_in_place() {
+        let mut t = tree();
+        for n in 0..8000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let pages = t.0.pages_in_memory();
+        // the leaves are full: an overwrite must not need room, a split or a new page
+        for n in 0..8000 {
+            t.put(&key(n, 8), &[1; 300]).unwrap();
+        }
+        assert_eq!(t.0.pages_in_memory(), pages);
+        assert_eq!(t.get(&key(4321, 8)), Some(vec![1; 300]));
+        t.flush();
+        assert_eq!(t.reopen().get(&key(4321, 8)), Some(vec![1; 300]));
+        assert_eq!(t.check(), Ok(8000));
+    }
+
+    #[test]
+    fn a_page_that_arrives_after_the_tree_gave_it_up_is_not_installed() {
+        let (mut t, _) = filled(3000, &mut Rng::new(130));
+        let t = t.reopen();
+        let tree = &t.0;
+        // find the leaf of a key without loading it: load only what the way to it needs above the leaf
+        let k = key(2500, 8);
+        let want = loop {
+            let want = tree.core.borrow().find(&k).unwrap_err();
+            if want.level == 0 {
+                break want;
+            }
+            block_on(tree.make_available(want)).unwrap();
+        };
+        // its read is "in flight": the bytes are on their way
+        let block = tree.core.borrow().block_of(want.child.addr);
+        let (r, buf) = block_on(tree.dev.read_at(block, tree.dev.alloc(PSZ)));
+        r.unwrap();
+        // meanwhile a range delete drops that leaf, unread: it lies between the two ends of the range
+        block_on(tree.del_range(&key(1000, 8), &key(4000, 8))).unwrap();
+        tree.core.borrow_mut().install(want, buf).unwrap();
+        assert_eq!(
+            tree.core.borrow().state_of(want.child.addr),
+            PageState::Absent,
+            "the stale leaf stays out"
+        );
+        assert_eq!(block_on(tree.get(&k)), Ok(None));
+        assert!(block_on(tree.check()).is_ok());
+    }
+}

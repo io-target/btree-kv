@@ -54,19 +54,22 @@ store.get_with(b"fruit/apple", |v| v.len()).await?;   // zero copy
 
 ## Architecture at a glance
 
-![Five layers: caller, bt-kv, bt-tree beside bt-wal, bt-io, backends](diagrams/framework.png)
+![Five layers: caller, kv, tree beside wal, io, backends](diagrams/framework.png)
 
-| Crate | Job | Depends on |
+The engine is one crate, `btree-kv`, with one module per layer:
+
+| Module | Job | Depends on |
 |---|---|---|
-| `bt-io` | `Device` and `Clock` traits, simulated device, file device | nothing |
-| `bt-wal` | A ring of opaque log records | `bt-io` |
-| `bt-tree` | Pages, page cache, tree operations, checkpoints | `bt-io` |
-| `bt-kv` | The store: commit, checkpoint, recovery, hooks | all three |
-| `bt-uring` | A `Device` on io_uring (Linux) | `bt-io` |
-| `bt-alloc-test` | Tests that count heap allocations | test only |
+| `io` | `Device` and `Clock` traits, simulated device, file device | nothing |
+| `wal` | A ring of opaque log records | `io` |
+| `tree` | Pages, page cache, tree operations, checkpoints | `io` |
+| `kv` | The store: commit, checkpoint, recovery, hooks | all three |
 
-The tree does not know the log exists. Only `bt-kv` knows the order in
-which the two are written.
+Two more crates sit beside it: `bt-uring`, a `Device` on io_uring
+(Linux), and `bt-alloc-test`, tests that count heap allocations.
+
+The tree does not know the log exists. Only `kv` knows the order in
+which the two are written. A test checks that no layer names one above it.
 
 ## Status
 

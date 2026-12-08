@@ -34,8 +34,8 @@ You need current stable Rust (2024 edition). `bt-uring` needs Linux.
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` |
 | All tests | `cargo test --workspace` |
 | The same with the feature `bytes` | `cargo test --workspace --all-features` |
-| One test, by part of its name | `cargo test -p bt-io a_crash_tears` |
-| Benchmark in memory | `cargo run --release -p bt-kv --example bench` |
+| One test, by part of its name | `cargo test -p btree-kv a_crash_tears` |
+| Benchmark in memory | `cargo run --release -p btree-kv --example bench` |
 | Benchmark on a file or drive | `cargo run --release -p bt-uring --example bench_uring -- <path> [mode]` |
 
 `bench_uring` **overwrites** `<path>`: 2 GiB from its start, or
@@ -51,12 +51,12 @@ how a write becomes durable; an unknown mode panics.
 
 ## 2. Add it to your project
 
-The crates are not on crates.io yet. Use a git or path dependency:
+The engine is one crate, `btree-kv`. It is not on crates.io yet. Use a git
+or path dependency:
 
 ```toml
 [dependencies]
-bt-kv    = { git = "https://github.com/io-target/btree" }
-bt-io    = { git = "https://github.com/io-target/btree" }
+btree-kv = { git = "https://github.com/io-target/btree" }
 bt-uring = { git = "https://github.com/io-target/btree" }   # Linux, for real drives
 ```
 
@@ -66,13 +66,13 @@ This runs on the simulated device, which is memory. Nothing else is
 needed: no runtime, no file.
 
 ```rust
-use bt_io::sim::{SimDevice, block_on};
-use bt_kv::{Config, ScanCursor, Store};
+use btree_kv::io::sim::{SimDevice, block_on};
+use btree_kv::kv::{Config, ScanCursor, Store};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::time::Duration;
 
-fn main() -> Result<(), bt_kv::Error> {
+fn main() -> Result<(), btree_kv::kv::Error> {
     // 64 MiB of 4 KiB blocks, in memory. Any `Device + Clone` works here.
     let dev = Rc::new(SimDevice::new(4096, 16384, 0));
     let cfg = Config {
@@ -117,7 +117,7 @@ fn main() -> Result<(), bt_kv::Error> {
             .await?;
 
         store.checkpoint().await?;
-        Ok::<_, bt_kv::Error>(())
+        Ok::<_, btree_kv::kv::Error>(())
     })?;
 
     // "restart": open again and recover
@@ -131,7 +131,7 @@ fn main() -> Result<(), bt_kv::Error> {
 
 ## 4. The API in one table
 
-The main calls of `bt_kv::Store<D>`. Every call takes `&self`, so many
+The main calls of `btree_kv::kv::Store<D>`. Every call takes `&self`, so many
 calls can be in flight on one thread.
 
 | Call | Meaning |
@@ -247,7 +247,7 @@ checkpoint itself, only later than `run` would.
 ### 7.1 Open a drive
 
 ```rust
-use bt_kv::{Error, Store};
+use btree_kv::kv::{Error, Store};
 use bt_uring::{Durability, Options, UringDevice};
 use std::rc::Rc;
 
@@ -286,7 +286,7 @@ has nothing to run; one that never sleeps calls `UringDevice::poll`.
 
 ## 8. Your own device
 
-Implement two traits from `bt-io` and the whole engine runs on it.
+Implement two traits from `io` and the whole engine runs on it.
 
 ```rust
 pub trait Device {
@@ -305,7 +305,7 @@ pub trait Clock {
 }
 ```
 
-The plain file device in `crates/bt-io/src/file.rs` is about 100 lines
+The plain file device in `crates/btree-kv/src/io/file.rs` is about 100 lines
 without its tests and is the reference to start from.
 
 ## 9. Benchmark knobs

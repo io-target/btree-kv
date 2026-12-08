@@ -1,0 +1,246 @@
+//! A batch: a list of changes that is applied in order, all or nothing.
+//!
+//! A batch is encoded once, as the caller adds operations, in the form that is also written to a log:
+//!
+//! ```text
+//! payload_len u32 | payload | op | op | ...
+//!
+//! put:  1 | klen u32 | vlen u32 | key | value
+//! del:  2 | klen u32 | key
+//! range: 3 | start len u32 | end len u32 | start | end
+//! ```
+//!
+//! The payload is opaque bytes of the caller. The tree is changed from this buffer and a log stores this buffer, so a
+//! key or value is copied into it exactly once.
+
+use crate::tree::{Error, Result};
+
+const PUT: u8 = 1;
+const DEL: u8 = 2;
+const DEL_RANGE: u8 = 3;
+
+/// One change of a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op<'a> {
+    Put {
+        key: &'a [u8],
+        val: &'a [u8],
+    },
+    Del {
+        key: &'a [u8],
+    },
+    /// Remove every key from `start` (included) to `end` (excluded).
+    DelRange {
+        start: &'a [u8],
+        end: &'a [u8],
+    },
+}
+
+/// A list of changes under construction.
+#[derive(Clone, Debug)]
+pub struct Batch {
+    buf: Vec<u8>,
+    ops_at: usize,
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Batch::new()
+    }
+}
+
+impl Batch {
+    pub fn new() -> Batch {
+        Batch::with_payload(&[])
+    }
+
+    /// A batch that carries `payload`, opaque bytes of the caller, in front of its operations.
+    pub fn with_payload(payload: &[u8]) -> Batch {
+        let mut buf = Vec::with_capacity(4 + payload.len() + 64);
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(payload);
+        Batch { ops_at: buf.len(), buf }
+    }
+
+    /// Set `key` to `val`.
+    pub fn put(&mut self, key: &[u8], val: &[u8]) -> &mut Self {
+        self.buf.push(PUT);
+        self.buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(&(val.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(key);
+        self.buf.extend_from_slice(val);
+        self
+    }
+
+    /// Remove `key`.
+    pub fn del(&mut self, key: &[u8]) -> &mut Self {
+        self.buf.push(DEL);
+        self.buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(key);
+        self
+    }
+
+    /// Remove every key from `start` (included) to `end` (excluded).
+    ///
+    /// In one batch, range deletes must not overlap, and no later put may lie inside an earlier range.
+    pub fn del_range(&mut self, start: &[u8], end: &[u8]) -> &mut Self {
+        self.buf.push(DEL_RANGE);
+        self.buf.extend_from_slice(&(start.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(&(end.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(start);
+        self.buf.extend_from_slice(end);
+        self
+    }
+
+    /// Forget the operations and keep the payload, so the buffer can be used again.
+    pub fn clear(&mut self) {
+        self.buf.truncate(self.ops_at);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.len() == self.ops_at
+    }
+
+    /// The whole batch as bytes: what a log stores, and what [`decode`] reads.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// The whole batch as its buffer, with no copy.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    /// The operations, in the order they were added.
+    pub fn ops(&self) -> Ops<'_> {
+        Ops(&self.buf[self.ops_at..])
+    }
+}
+
+/// The operations of a batch.
+#[derive(Clone, Debug)]
+pub struct Ops<'a>(&'a [u8]);
+
+fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (head, tail) = b.split_at_checked(n)?;
+    *b = tail;
+    Some(head)
+}
+
+fn take_len(b: &mut &[u8]) -> Option<usize> {
+    take(b, 4).map(|l| u32::from_le_bytes(l.try_into().unwrap()) as usize)
+}
+
+fn next_op<'a>(b: &mut &'a [u8]) -> Option<Op<'a>> {
+    match take(b, 1)?[0] {
+        PUT => {
+            let (klen, vlen) = (take_len(b)?, take_len(b)?);
+            Some(Op::Put {
+                key: take(b, klen)?,
+                val: take(b, vlen)?,
+            })
+        }
+        DEL => {
+            let klen = take_len(b)?;
+            Some(Op::Del { key: take(b, klen)? })
+        }
+        DEL_RANGE => {
+            let (slen, elen) = (take_len(b)?, take_len(b)?);
+            Some(Op::DelRange {
+                start: take(b, slen)?,
+                end: take(b, elen)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+impl<'a> Iterator for Ops<'a> {
+    type Item = Op<'a>;
+
+    fn next(&mut self) -> Option<Op<'a>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        // the bytes were written by `Batch` or checked by `decode`
+        let op = next_op(&mut self.0);
+        debug_assert!(op.is_some(), "a batch that was not checked");
+        op
+    }
+}
+
+/// Read a batch from the bytes [`Batch::as_bytes`] gave: its payload and its operations. The slices lie in `bytes`.
+pub fn decode(bytes: &[u8]) -> Result<(&[u8], Ops<'_>)> {
+    let bad = Error::BadBatch("the bytes are not a batch");
+    let mut b = bytes;
+    let Some(payload) = take_len(&mut b).and_then(|n| take(&mut b, n)) else {
+        return Err(bad);
+    };
+    let ops = Ops(b);
+    while !b.is_empty() {
+        if next_op(&mut b).is_none() {
+            return Err(bad);
+        }
+    }
+    Ok((payload, ops))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::sim::Rng;
+
+    #[test]
+    fn operations_come_back_in_order() {
+        let mut b = Batch::new();
+        assert!(b.is_empty());
+        b.put(b"k1", b"v1").del(b"k2").put(b"", b"");
+        let want = [
+            Op::Put { key: b"k1", val: b"v1" },
+            Op::Del { key: b"k2" },
+            Op::Put { key: b"", val: b"" },
+        ];
+        assert_eq!(b.ops().collect::<Vec<_>>(), want);
+        assert!(!b.is_empty());
+    }
+
+    #[test]
+    fn decode_gives_the_payload_and_the_same_operations() {
+        let mut b = Batch::with_payload(b"caller bytes");
+        b.put(b"a", b"1").del(b"b");
+        let (payload, ops) = decode(b.as_bytes()).unwrap();
+        assert_eq!(payload, b"caller bytes");
+        assert_eq!(ops.collect::<Vec<_>>(), b.ops().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn clear_keeps_the_payload() {
+        let mut b = Batch::with_payload(b"p");
+        b.put(b"a", b"1");
+        b.clear();
+        assert!(b.is_empty());
+        assert_eq!(decode(b.as_bytes()).unwrap().0, b"p");
+    }
+
+    #[test]
+    fn decode_refuses_damaged_bytes_without_a_panic() {
+        let mut b = Batch::with_payload(b"pp");
+        b.put(b"key", b"value").del(b"other").put(b"k", &[7; 300]);
+        let good = b.as_bytes().to_vec();
+        for cut in 0..good.len() {
+            // a batch cut short is refused, unless the cut falls exactly between two operations
+            if let Ok((_, ops)) = decode(&good[..cut]) {
+                assert!(ops.count() < 3);
+            }
+        }
+        let mut rng = Rng::new(1);
+        for _ in 0..5000 {
+            let mut bytes = good.clone();
+            let at = rng.below(bytes.len() as u64) as usize;
+            bytes[at] = rng.u64() as u8;
+            if let Ok((_, ops)) = decode(&bytes) {
+                let _ = ops.count();
+            }
+        }
+    }
+}

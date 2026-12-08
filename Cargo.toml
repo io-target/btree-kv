@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bt-io", "crates/bt-tree", "crates/bt-wal", "crates/bt-kv", "crates/bt-alloc-test", "crates/bt-uring"]
+members = ["crates/btree-kv", "crates/bt-alloc-test", "crates/bt-uring"]
 
 [workspace.package]
 version = "0.1.0"

@@ -20,8 +20,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings   # with the feature `bytes`; CI runs both
 cargo test --workspace --all-features
-cargo test -p bt-io a_crash_tears        # one test, by a part of its name
-cargo run --release -p bt-kv --example bench
+cargo test -p btree-kv a_crash_tears        # one test, by a part of its name
+cargo run --release -p btree-kv --example bench
 cargo run --release -p bt-uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
@@ -30,23 +30,27 @@ before a commit.
 
 ## Architecture
 
-One Cargo workspace, four crates. The split is the main design constraint:
+One Cargo workspace. The engine is one crate, `btree-kv` (the one to
+publish on crates.io), with one module per layer. The layering is the main
+design constraint:
 
-| Crate | Job | May depend on |
+| Module | Job | May name |
 |---|---|---|
-| `bt-io` | `Device` and `Clock` traits, the buffer trait, device-slice adapter, simulated device | nothing |
-| `bt-wal` | A ring of opaque records on a device region | `bt-io` |
-| `bt-tree` | Pages, page cache, the seven operations, checkpoint images | `bt-io` |
-| `bt-kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
+| `io` | `Device` and `Clock` traits, the buffer trait, device-slice adapter, simulated device | nothing |
+| `wal` | A ring of opaque records on a device region | `io` |
+| `tree` | Pages, page cache, the seven operations, checkpoint images | `io` |
+| `kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
 
-Two more crates sit outside that split and do not use the workspace lints,
+`crates/btree-kv/tests/layers.rs` fails if a layer names one above it.
+
+Two more crates sit outside the engine and do not use the workspace lints,
 because each needs `unsafe`: `bt-uring` (the io_uring device) and
 `bt-alloc-test` (tests with a counting global allocator).
 
-Inside `bt-tree`, `core.rs` holds every step that does not wait and
+Inside `tree`, `core.rs` holds every step that does not wait and
 `tree.rs` is the async layer that loads pages and runs a step again.
 
-`bt-tree` must not know that `bt-wal` exists. Only `bt-kv` knows the order
+`tree` must not know that `wal` exists. Only `kv` knows the order
 in which the tree and the log are written.
 
 ## Rules that span the whole code base

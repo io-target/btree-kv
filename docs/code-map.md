@@ -9,11 +9,11 @@ against the source.
 - [1. The tree of files](#1-the-tree-of-files)
 - [2. Layers](#2-layers)
 - [3. File by file](#3-file-by-file)
-  - [3.1 `bt-io`](#31-bt-io)
-  - [3.2 `bt-tree`](#32-bt-tree)
-  - [3.3 `bt-wal`](#33-bt-wal)
-  - [3.4 `bt-kv`](#34-bt-kv)
-  - [3.5 Outside the split](#35-outside-the-split)
+  - [3.1 `io`](#31-io)
+  - [3.2 `tree`](#32-tree)
+  - [3.3 `wal`](#33-wal)
+  - [3.4 `kv`](#34-kv)
+  - [3.5 Outside the engine crate](#35-outside-the-engine-crate)
 - [4. A reading tour](#4-a-reading-tour)
   - [4.1 The stops](#41-the-stops)
   - [4.2 The path](#42-the-path)
@@ -23,40 +23,39 @@ against the source.
 ## 1. The tree of files
 
 ```
- Cargo.toml                    the workspace: six crates, lints, edition 2024
+ Cargo.toml                    the workspace: three crates, lints, edition 2024
  crates/
-   bt-io/src/                  I/O foundation: depends on nothing
-     lib.rs                      re-exports
-     device.rs                   Device, IoBuf, Geometry, Error
-     clock.rs                    Clock
-     slice.rs                    Slice: a block range as a device
-     event.rs                    Event: "something changed, look again"
-     crc.rs                      crc32c
-     file.rs                     FileDevice: a plain file, blocking; fill
-     sim.rs                      SimDevice, SimClock, Executor, Rng: the test harness
-   bt-wal/src/
-     lib.rs                      Wal: the log ring
-     tests.rs
-   bt-tree/src/
-     lib.rs                      re-exports
-     page.rs                     the slotted page
-     core.rs                     Core: every step that does not wait
-     core/scan.rs                Cursor, one scan step, predecessor
-     tree.rs                     Tree: the async layer
-     batch.rs                    Batch and its byte format
-     delta.rs                    leaf delta formats
-     meta.rs                     root slot and bitmap page formats
-     alloc.rs                    the page bitmap in memory
-     addr.rs                     hash map and set keyed by page address
-     error.rs                    Error
-   bt-kv/src/
-     lib.rs                      Store: commit, checkpoint, recovery, run
-     tests.rs
-   bt-kv/examples/               the benchmark, on the simulated device
-   bt-uring/src/lib.rs           UringDevice, AlignedBuf, Options, Durability
-   bt-uring/examples/            the benchmark, on a file or drive
-   bt-alloc-test/src/lib.rs      empty: the crate is its tests
-   bt-alloc-test/tests/budget.rs allocation counts
+   btree-kv/                   the engine: one crate, one module per layer
+     src/lib.rs                  the layers and what each may name
+     src/io.rs                   I/O foundation, depends on nothing: re-exports
+     src/io/device.rs            Device, IoBuf, Geometry, Error
+     src/io/clock.rs             Clock
+     src/io/slice.rs             Slice: a block range as a device
+     src/io/event.rs             Event: "something changed, look again"
+     src/io/crc.rs               crc32c
+     src/io/file.rs              FileDevice: a plain file, blocking; fill
+     src/io/sim.rs               SimDevice, SimClock, Executor, Rng: the test harness
+     src/wal.rs                  Wal: the log ring
+     src/wal/tests.rs
+     src/tree.rs                 re-exports
+     src/tree/page.rs            the slotted page
+     src/tree/core.rs            Core: every step that does not wait
+     src/tree/core/scan.rs       Cursor, one scan step, predecessor
+     src/tree/tree.rs            Tree: the async layer
+     src/tree/batch.rs           Batch and its byte format
+     src/tree/delta.rs           leaf delta formats
+     src/tree/meta.rs            root slot and bitmap page formats
+     src/tree/alloc.rs           the page bitmap in memory
+     src/tree/addr.rs            hash map and set keyed by page address
+     src/tree/error.rs           Error
+     src/kv.rs                   Store: commit, checkpoint, recovery, run
+     src/kv/tests.rs
+     tests/layers.rs             fails if a layer names one above it
+     examples/                   the benchmark, on the simulated device
+   bt-uring/src/lib.rs         UringDevice, AlignedBuf, Options, Durability
+   bt-uring/examples/          the benchmark, on a file or drive
+   bt-alloc-test/src/lib.rs    empty: the crate is its tests
+   bt-alloc-test/tests/budget.rs  allocation counts
  bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the workspace)
  docs/                         plan, design, and these guides
  .github/workflows/ci.yml      fmt, clippy, test; with and without the feature `bytes`
@@ -64,17 +63,17 @@ against the source.
 
 ## 2. Layers
 
-A layer uses only the layers below it. What each crate is for and what
-it may depend on: [`architecture.md`](architecture.md) section 1.
+A layer uses only the layers below it. What each module is for and what
+it may name: [`architecture.md`](architecture.md) section 1.
 
 ```
  +---------------------------------------------------------------+
- | Key-value engine        bt-kv/src/lib.rs                      |   knows the tree AND the log
+ | Key-value engine        src/kv.rs                             |   knows the tree AND the log
  +-------------------------------+-------------------------------+
  | B+tree and page cache         | Write-ahead log               |   do not know each other
- | bt-tree/src/*  (11 files)     | bt-wal/src/lib.rs             |
+ | src/tree/*  (11 files)        | src/wal.rs                    |
  +-------------------------------+-------------------------------+
- | I/O foundation          bt-io/src/*  (8 files)                |   traits, simulator, file device
+ | I/O foundation          src/io/*  (8 files)                   |   traits, simulator, file device
  +---------------------------------------------------------------+
  | io_uring backend        bt-uring/src/lib.rs                   |   one more Device, for real drives
  +---------------------------------------------------------------+
@@ -84,12 +83,12 @@ it may depend on: [`architecture.md`](architecture.md) section 1.
                docs/, CLAUDE.md                                     documentation
 ```
 
-Unit tests of `bt-io` and `bt-tree` sit in a `mod tests` at the end of
+Unit tests of `io` and `tree` sit in a `mod tests` at the end of
 most files. The tests of `core.rs` are in `tree.rs`.
 
 ## 3. File by file
 
-### 3.1 `bt-io`
+### 3.1 `io`
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
@@ -101,7 +100,7 @@ most files. The tests of `core.rs` are in `tree.rs`.
 | `file.rs` | 155 | `FileDevice`, `fill` | The reference `Device`; `sync` is `fdatasync`. `fill` writes a new file once, in full |
 | `sim.rs` | 645 | `SimDevice`, `SimClock`, `Executor`, `Rng`, `block_on` | `crash_at_write`, `lose_write`, `flip_byte`, `restart`, `stats` |
 
-### 3.2 `bt-tree`
+### 3.2 `tree`
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
@@ -142,23 +141,23 @@ And in `tree.rs`:
 | Waiting for pages | `make_available`, `in_flight` |
 | Checking | `check`, `load_and_check` |
 
-### 3.3 `bt-wal`
+### 3.3 `wal`
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `lib.rs` | 505 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
-| `tests.rs` | 240 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
+| `wal.rs` | 505 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
+| `wal/tests.rs` | 240 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
 
-### 3.4 `bt-kv`
+### 3.4 `kv`
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `lib.rs` | 675 | `Store`, `Config`, `Stats`, `Error` | `create`, `open`, `commit_with`, `checkpoint_now`, `run`, the reads |
-| `tests.rs` | 780 | | Model tests, a crash at every write, back-pressure, the checkpoint hook |
+| `kv.rs` | 675 | `Store`, `Config`, `Stats`, `Error` | `create`, `open`, `commit_with`, `checkpoint_now`, `run`, the reads |
+| `kv/tests.rs` | 780 | | Model tests, a crash at every write, back-pressure, the checkpoint hook |
 | `examples/common/mod.rs` | 310 | `bench`, `Runner` | The benchmark, for any device and executor |
 | `examples/bench.rs` | 45 | | Runs it on the simulated device |
 
-### 3.5 Outside the split
+### 3.5 Outside the engine crate
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
@@ -175,20 +174,20 @@ the ones before.
 
 | # | Stop | Files | What to look for |
 |---|---|---|---|
-| 1 | The agreed design | `CLAUDE.md`, `docs/plan.md` | The crate split and the rules. Every later stop is one of them in code |
-| 2 | The layers | `Cargo.toml`, `docs/diagrams/framework.png` | Six crates; `unsafe` forbidden by the workspace lints |
-| 3 | The entry point | `bt-kv/src/lib.rs`, `bt-kv/examples/bench.rs` | `Store`: what a user sees. Skim it now, come back at stop 12 |
-| 4 | Device and clock | `bt-io/src/device.rs`, `clock.rs` | Buffers go in by value and come back with the result |
-| 5 | Small blocks | `bt-io/src/slice.rs`, `crc.rs`, `event.rs` | Three tools everything above uses |
-| 6 | The simulated device | `bt-io/src/sim.rs` | Planned faults, a seeded executor: the base of all crash tests |
-| 7 | The page | `bt-tree/src/page.rs` | One layout for memory and device; `validate` |
-| 8 | The core that never waits | `bt-tree/src/core.rs`, `core/scan.rs` | `Want`, `touch`, `apply`, `freeze`. No function awaits |
-| 9 | The async tree | `bt-tree/src/tree.rs` | The loop: step, load on `Want`, step again |
-| 10 | Formats | `bt-tree/src/batch.rs`, `delta.rs`, `meta.rs`, `alloc.rs`, `docs/disk-format.md` | What a batch, a delta page and a root slot look like in bytes |
-| 11 | The log | `bt-wal/src/lib.rs` | Units, the chain of checksums, `durable` |
-| 12 | Commit, checkpoint, recovery | `bt-kv/src/lib.rs` again | `commit_with`, `checkpoint_now`, `open`: the order of writes |
-| 13 | Proof | `bt-kv/src/tests.rs`, `bt-alloc-test/tests/budget.rs` | Model tests, a crash at every write, allocation counts |
-| 14 | Real devices | `bt-io/src/file.rs`, `bt-uring/src/lib.rs` | The same engine on a file and on io_uring |
+| 1 | The agreed design | `CLAUDE.md`, `docs/plan.md` | The layers and the rules. Every later stop is one of them in code |
+| 2 | The layers | `crates/btree-kv/src/lib.rs`, `docs/diagrams/framework.png` | One engine crate, one module per layer; `unsafe` forbidden by the workspace lints |
+| 3 | The entry point | `kv.rs`, `btree-kv/examples/bench.rs` | `Store`: what a user sees. Skim it now, come back at stop 12 |
+| 4 | Device and clock | `io/device.rs`, `clock.rs` | Buffers go in by value and come back with the result |
+| 5 | Small blocks | `io/slice.rs`, `crc.rs`, `event.rs` | Three tools everything above uses |
+| 6 | The simulated device | `io/sim.rs` | Planned faults, a seeded executor: the base of all crash tests |
+| 7 | The page | `tree/page.rs` | One layout for memory and device; `validate` |
+| 8 | The core that never waits | `tree/core.rs`, `core/scan.rs` | `Want`, `touch`, `apply`, `freeze`. No function awaits |
+| 9 | The async tree | `tree/tree.rs` | The loop: step, load on `Want`, step again |
+| 10 | Formats | `tree/batch.rs`, `delta.rs`, `meta.rs`, `alloc.rs`, `docs/disk-format.md` | What a batch, a delta page and a root slot look like in bytes |
+| 11 | The log | `wal.rs` | Units, the chain of checksums, `durable` |
+| 12 | Commit, checkpoint, recovery | `kv.rs` again | `commit_with`, `checkpoint_now`, `open`: the order of writes |
+| 13 | Proof | `kv/tests.rs`, `bt-alloc-test/tests/budget.rs` | Model tests, a crash at every write, allocation counts |
+| 14 | Real devices | `io/file.rs`, `bt-uring/src/lib.rs` | The same engine on a file and on io_uring |
 | 15 | CI and what is next | `.github/workflows/ci.yml`, `docs/plan-next.md` | |
 
 ### 4.2 The path
@@ -200,16 +199,16 @@ A short path for someone in a hurry: stops 3, 8, 9 and 12.
                               |
        +----------------------+
        v
-  4 device, clock -> 5 small blocks -> 6 simulator          bt-io
+  4 device, clock -> 5 small blocks -> 6 simulator          io
        |
        v
-  7 page -> 8 core -> 9 async tree -> 10 formats            bt-tree
+  7 page -> 8 core -> 9 async tree -> 10 formats            tree
        |
        v
-  11 log                                                    bt-wal
+  11 log                                                    wal
        |
        v
-  12 Store again: commit, checkpoint, recovery              bt-kv
+  12 Store again: commit, checkpoint, recovery              kv
        |
        v
   13 proof -> 14 real devices -> 15 CI, what is next
@@ -234,7 +233,7 @@ A short path for someone in a hurry: stops 3, 8, 9 and 12.
 | How does eviction choose a page? | `Core::evict_one` |
 | Where are checkpoint triggers? | `Store::wants_checkpoint`, `Store::run`, `Config::check` |
 | What makes a commit wait? | The loop in `Store::commit_with` |
-| Where is a new file written in full? | `bt_io::file::fill` |
+| Where is a new file written in full? | `btree_kv::io::file::fill` |
 | How is a crash injected in a test? | `SimDevice::crash_at_write` |
 | How do I check a whole tree? | `Store::check`, `Core::check` |
 

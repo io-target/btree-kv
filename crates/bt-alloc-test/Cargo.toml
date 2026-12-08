@@ -11,6 +11,4 @@ publish = false
 all = { level = "warn", priority = -1 }
 
 [dev-dependencies]
-bt-io = { path = "../bt-io" }
-bt-tree = { path = "../bt-tree" }
-bt-kv = { path = "../bt-kv" }
+btree-kv = { path = "../btree-kv" }
