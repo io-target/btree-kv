@@ -142,6 +142,9 @@ This file describes what is built. It grows with each commit.
   - [39.1 The paths](#391-the-paths)
   - [39.2 One error type](#392-one-error-type)
   - [39.3 Room to grow](#393-room-to-grow)
+- [40. Two errors at open](#40-two-errors-at-open)
+  - [40.1 A store formatted again with the same id](#401-a-store-formatted-again-with-the-same-id)
+  - [40.2 A log that a smaller cache cannot replay](#402-a-log-that-a-smaller-cache-cannot-replay)
 
 ## 1. `io`: the device and the clock
 
@@ -632,7 +635,7 @@ record means.
 | `position_after(lsn)` | No | Where replay must start to deliver every record after `lsn` |
 | `release(position)` | No | Give the units before that position back to the ring |
 | `open(dev, id, start, f).await` | Yes | Replay from `start`: `f(lsn, bytes)` for each record, in order |
-| `create(dev, id)` | No | An empty log on a device region. Nothing is written |
+| `create(dev, id).await` | Yes | An empty log on a device region. Its first block is written with zeroes and made durable (section 40) |
 | `check_room(len)` | No | Would a record of `len` bytes fit? `Full` or `TooLarge` if not. A commit asks this before it changes the tree |
 
 An LSN is the number of a record: 1, 2, 3, ...
@@ -796,7 +799,8 @@ way.
 
 The **store id** in the configuration must be new for every format. It
 is the log id, so the log of an earlier store on the same device is never
-replayed.
+replayed. `create` also clears the first block of the log, which guards
+against an earlier store with the same id (section 40).
 
 ### 10.5 Tests
 
@@ -3091,6 +3095,7 @@ flat enum, with a variant for each thing a caller can act on:
 | tree: `KeyTooLong`, `EntryTooLarge`, `BatchTooLarge`, `NoSpace`, `Corrupt`, `Io`, `BadConfig`, `Poisoned` | The same name |
 | tree: `BadBatch` at a commit | `BadBatch`: a put inside an earlier range delete of the batch, or two range deletes that overlap |
 | tree: `BadBatch` in replay | `Corrupt`: the record was a good batch when it was logged |
+| tree: `BatchTooLarge` in replay | `BadConfig`: the cache is smaller than when the batch was committed (section 40) |
 | log: `Full` | `LogFull`: the batch does not fit even after a checkpoint |
 | log: `TooLarge` | `BatchTooLarge` |
 | log: `BadDevice` | `BadConfig` |
@@ -3123,3 +3128,42 @@ Test: a batch that breaks a rule of batches fails with `BadBatch`,
 changes nothing and is not logged; each error inside maps as in the
 table of 39.2; `tests/uring.rs` and `bt-alloc-test` use only the paths
 at the root.
+
+## 40. Two errors at open
+
+Both were found by a review of section 39.
+
+### 40.1 A store formatted again with the same id
+
+Replay of a new store starts at `Position::START`: block 0 of the ring,
+LSN 1, previous checksum 0. `Wal::create` wrote nothing. So when a store
+was formatted again with the same `id` and opened before its first
+commit, the first unit of the old log matched, and its records came
+back. With `Config::default()` every store has `id` 1, which made this
+likely.
+
+| Step of `Store::create` | Now |
+|---|---|
+| 1. The log | `Wal::create` writes block 0 of the ring with zeroes and syncs |
+| 2. The tree | Its first checkpoint, then the store's: "nothing to replay" |
+| 3. The superblock | Its copy, then block 0, each with a sync |
+
+Block 0 is the only one to clear. Every later unit must carry the
+checksum of the unit before it, and a unit of the old log does not
+carry the checksum of a unit of the new one. The `id` stays: it is a
+second guard, and the one that tells logs apart in the middle of the
+ring.
+
+### 40.2 A log that a smaller cache cannot replay
+
+`cache_pages` may change from one open to the next. A batch that touched
+more pages than half of a smaller cache was committed with the larger
+one; replay with the smaller one is refused with `BatchTooLarge`, whose
+advice ("make it smaller") the caller cannot follow for a batch already
+in the log. In replay it is now `BadConfig`, saying the cache is too
+small to replay the log. Opening with the earlier cache works.
+
+Test: a store created again with the same id has none of the old
+store's records, both in the log alone and in the store; a log written
+with a large cache and opened with 64 pages is `BadConfig`, and opens
+with the cache it was written with.

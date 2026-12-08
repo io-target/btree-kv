@@ -186,7 +186,7 @@ before `commit` returns.
 | `NoSpace` | The device is full | |
 | `LogFull` | The batch does not fit in the log even after a checkpoint | A smaller batch, or a larger `log_blocks` |
 | `NotAStore(..)` | The device holds no store, or one of another `id`, page size or log size | Check the device and the `Config` |
-| `BadConfig(..)` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small | Fix the `Config` |
+| `BadConfig(..)` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small; at `open`, also a cache too small to replay a batch of the log | Fix the `Config`; at `open`, the `cache_pages` the store was written with |
 | `Io(..)` | The device failed a call | |
 
 `Error` is one flat enum, and new variants may come in a minor release:
@@ -210,7 +210,7 @@ change from one open to the next.
 |---|---|---|---|---|
 | `page_size` | Yes | Bytes per tree page: a power of two, 4 to 32 KiB, whole device blocks | 8192 | |
 | `log_blocks` | Yes | Device blocks of the log ring | 1024 | Bounds recovery time |
-| `id` | Yes | A number that is new for every format of the device | 1 | Set your own, so an old log is never replayed |
+| `id` | Yes | A number that is new for every format of the device | 1 | Set your own: it tells the log of this store from the log of an earlier one |
 | `cache_pages` | No | Most pages kept in memory, at least 64 | 1024 | Size it to your memory |
 | `delta_cap` | No | Most bytes of leaf delta chains in memory; 0 turns leaf deltas off | 16 MiB | 16 MiB and up |
 | `checkpoint_interval` | No | `run` makes a checkpoint after this time if something changed | 5 s | |

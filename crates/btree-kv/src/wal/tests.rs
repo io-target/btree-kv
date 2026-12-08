@@ -27,7 +27,7 @@ fn replay(d: &Rc<SimDevice>, start: Position) -> (Wal<Rc<SimDevice>>, Records) {
 #[test]
 fn records_come_back_in_order_with_their_lsn() {
     let d = dev(1024, 1);
-    let wal = Wal::create(d.clone(), ID).unwrap();
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
     let recs: Vec<_> = (1..=50).map(|n| rec(n, 10 + 37 * n as usize % 900)).collect();
     for (i, r) in recs.iter().enumerate() {
         assert_eq!(wal.append(r.clone()), Ok(i as u64 + 1));
@@ -52,7 +52,7 @@ fn records_come_back_in_order_with_their_lsn() {
 fn an_empty_log_replays_nothing_and_a_record_that_is_not_durable_is_not_there() {
     let d = dev(1024, 1);
     assert!(replay(&d, Position::START).1.is_empty());
-    let wal = Wal::create(d.clone(), ID).unwrap();
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
     wal.append(rec(1, 100)).unwrap();
     assert_eq!(wal.durable_lsn(), 0);
     assert!(replay(&d, Position::START).1.is_empty(), "appended, but never written");
@@ -62,7 +62,7 @@ fn an_empty_log_replays_nothing_and_a_record_that_is_not_durable_is_not_there() 
 fn records_appended_during_a_write_go_out_together() {
     for seed in 0..10 {
         let d = dev(4096, seed);
-        let wal = Wal::create(d.clone(), ID).unwrap();
+        let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
         let done = Cell::new(0);
         let mut ex = Executor::new(seed);
         for n in 1..=40u64 {
@@ -86,7 +86,7 @@ fn records_appended_during_a_write_go_out_together() {
 fn a_crash_keeps_every_durable_record_and_only_whole_records() {
     for nth in 1..60 {
         let d = dev(1024, nth);
-        let wal = Wal::create(d.clone(), ID).unwrap();
+        let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
         d.crash_at_write(nth);
         let mut rng = Rng::new(nth);
         let (mut appended, mut durable) = (Vec::new(), 0);
@@ -118,7 +118,7 @@ fn a_crash_keeps_every_durable_record_and_only_whole_records() {
 #[test]
 fn the_ring_wraps_and_released_space_is_used_again() {
     let d = dev(300, 1);
-    let mut wal = Wal::create(d.clone(), ID).unwrap();
+    let mut wal = block_on(Wal::create(d.clone(), ID)).unwrap();
     let mut rng = Rng::new(5);
     let mut live = Records::new();
     let mut tail = Position::START;
@@ -157,7 +157,7 @@ fn the_ring_wraps_and_released_space_is_used_again() {
 #[test]
 fn a_full_ring_refuses_and_a_release_makes_room() {
     let d = dev(256, 1);
-    let wal = Wal::create(d, ID).unwrap();
+    let wal = block_on(Wal::create(d, ID)).unwrap();
     let mut n = 0;
     while wal.append(rec(n, 3000)).is_ok() {
         n += 1;
@@ -173,7 +173,7 @@ fn a_full_ring_refuses_and_a_release_makes_room() {
 
 #[test]
 fn a_record_larger_than_a_unit_is_refused() {
-    let wal = Wal::create(dev(1024, 1), ID).unwrap();
+    let wal = block_on(Wal::create(dev(1024, 1), ID)).unwrap();
     let max = wal.max_record();
     assert_eq!(wal.append(vec![0; max]), Ok(1));
     assert!(matches!(wal.append(vec![0; max + 1]), Err(Error::TooLarge { .. })));
@@ -183,7 +183,7 @@ fn a_record_larger_than_a_unit_is_refused() {
 #[test]
 fn units_of_another_log_are_not_replayed() {
     let d = dev(1024, 1);
-    let old = Wal::create(d.clone(), 1).unwrap();
+    let old = block_on(Wal::create(d.clone(), 1)).unwrap();
     old.append(rec(1, 100)).unwrap();
     block_on(old.durable(1)).unwrap();
     // a new log on the same device, with a new id, starts empty
@@ -195,9 +195,24 @@ fn units_of_another_log_are_not_replayed() {
 }
 
 #[test]
+fn a_new_log_with_the_same_id_replays_nothing_of_the_old_one() {
+    let d = dev(1024, 1);
+    let old = block_on(Wal::create(d.clone(), ID)).unwrap();
+    for n in 1..=20 {
+        old.append(rec(n, 300)).unwrap();
+    }
+    block_on(old.durable(20)).unwrap();
+    assert_eq!(replay(&d, Position::START).1.len(), 20);
+    drop(block_on(Wal::create(d.clone(), ID)).unwrap());
+    // the units of the old log are still on the device after the first block, but nothing chains to them
+    let d = Rc::new(d.restart());
+    assert!(replay(&d, Position::START).1.is_empty());
+}
+
+#[test]
 fn a_position_taken_during_a_write_does_not_skip_that_unit() {
     let d = dev(1024, 1);
-    let wal = Wal::create(d.clone(), ID).unwrap();
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
     wal.append(rec(1, 100)).unwrap();
     block_on(wal.durable(1)).unwrap();
     wal.append(rec(2, 100)).unwrap();
@@ -214,7 +229,7 @@ fn a_position_taken_during_a_write_does_not_skip_that_unit() {
 #[test]
 fn damaged_bytes_end_the_replay_without_a_panic() {
     let d = dev(1024, 1);
-    let wal = Wal::create(d.clone(), ID).unwrap();
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
     for n in 1..=30 {
         wal.append(rec(n, 700)).unwrap();
         block_on(wal.durable(n)).unwrap();
@@ -234,5 +249,8 @@ fn damaged_bytes_end_the_replay_without_a_panic() {
 
 #[test]
 fn a_device_too_small_for_a_ring_is_refused() {
-    assert!(matches!(Wal::create(dev(64, 1), ID), Err(Error::BadDevice(_))));
+    assert!(matches!(
+        block_on(Wal::create(dev(64, 1), ID)),
+        Err(Error::BadDevice(_))
+    ));
 }

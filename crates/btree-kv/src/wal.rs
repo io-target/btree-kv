@@ -188,9 +188,17 @@ impl<D: Device> Wal<D> {
     }
 
     /// A new, empty log on `dev`. `id` tells this log from any older log on the same device: units with another id
-    /// are not part of it. Nothing is written.
-    pub fn create(dev: D, id: u64) -> Result<Self> {
-        Wal::with(dev, id)
+    /// are not part of it.
+    ///
+    /// The first block is written with zeroes, and made durable before this returns. A unit of an older log with the
+    /// same id that started there would be read as the first unit of this one; every later unit must chain to the
+    /// checksum of the one before it, so the first block is the only one to clear.
+    pub async fn create(dev: D, id: u64) -> Result<Self> {
+        let wal = Wal::with(dev, id)?;
+        let (r, _) = wal.dev.write_at(0, wal.dev.alloc(wal.bs)).await;
+        r.map_err(Error::Io)?;
+        wal.dev.sync().await.map_err(Error::Io)?;
+        Ok(wal)
     }
 
     /// Open the log `id` and replay it from `start`: `f` gets every record from there on, in order, with its LSN.

@@ -122,11 +122,15 @@ impl From<crate::wal::Error> for Error {
     }
 }
 
-/// An error of the tree while it replays a log record. A record that is not a batch, or a batch the tree refuses,
-/// is damage: it was a good batch when it was logged.
+/// An error of the tree while it replays a log record. Each batch in the log was applied once already, so what
+/// the tree refuses now is not the batch's fault: a record that is not a batch is damage, and a batch too large for
+/// the cache means the cache is smaller than when it was committed.
 fn in_log(e: crate::tree::Error) -> Error {
     match e {
         crate::tree::Error::BadBatch(m) => Error::Corrupt(format!("a log record is not a batch: {m}")),
+        crate::tree::Error::BatchTooLarge => {
+            Error::BadConfig("cache_pages is too small to replay the log: open with the cache it was written with")
+        }
         e => e.into(),
     }
 }
@@ -153,7 +157,8 @@ pub struct Config {
     pub delta_cap: usize,
     /// Device blocks of the log ring.
     pub log_blocks: u64,
-    /// A number that is new for every format of the device. It keeps a log of an earlier store from being replayed.
+    /// A number that is new for every format of the device. The log's units carry it, so units of an earlier store
+    /// are not read as this one's.
     pub id: u64,
     /// [`Store::run`] makes a checkpoint when this much time passed since the last one and something changed.
     pub checkpoint_interval: Duration,
@@ -379,10 +384,12 @@ impl<D: Device + Clone> Store<D> {
             cache_pages: cfg.cache_pages,
             delta_cap: cfg.delta_cap,
         };
+        // the log first: until its first block is cleared, an older log of the same id could be replayed
         let wal = Wal::create(
             Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?,
             cfg.id,
-        )?;
+        )
+        .await?;
         let tree = Tree::create(
             Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?,
             tcfg,

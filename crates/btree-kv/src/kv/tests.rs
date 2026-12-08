@@ -288,6 +288,51 @@ fn a_batch_that_breaks_a_rule_is_refused_and_not_logged() {
 }
 
 #[test]
+fn a_store_created_again_with_the_same_id_has_nothing_of_the_old_one() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"old", b"1");
+    block_on(s.commit(b)).unwrap();
+    drop(s);
+    // formatted again with the same configuration, and opened before its first commit
+    drop(create(&d));
+    let s = open(&Rc::new(d.restart()));
+    assert_eq!((s.last_lsn(), block_on(s.get(b"old"))), (0, Ok(None)));
+}
+
+#[test]
+fn a_log_that_a_smaller_cache_cannot_replay_is_a_bad_configuration() {
+    let d = dev(1);
+    let s = create(&d);
+    // 200 puts of 100 bytes fit in one unit of this log
+    for part in 0..100 {
+        let mut b = s.batch(&[]);
+        for n in part * 200..(part + 1) * 200 {
+            b.put(&key(n), &[1; 100]);
+        }
+        block_on(s.commit(b)).unwrap();
+    }
+    block_on(s.checkpoint()).unwrap();
+    // one batch over many leaves, in the log only
+    let mut b = s.batch(&[]);
+    for n in (0..20_000).step_by(100) {
+        b.put(&key(n), &[2; 100]);
+    }
+    block_on(s.commit(b)).unwrap();
+    drop(s);
+    let d = Rc::new(d.restart());
+    let small = Config { cache_pages: 64, ..CFG };
+    let r = block_on(Store::open(d.clone(), small, |_, _| {}));
+    assert!(matches!(r, Err(Error::BadConfig(_))), "{:?}", r.err());
+    assert_eq!(
+        block_on(open(&d).get(&key(100))),
+        Ok(Some(vec![2; 100])),
+        "the cache it was written with"
+    );
+}
+
+#[test]
 fn errors_inside_map_to_what_a_caller_can_act_on() {
     use crate::{tree, wal};
     let cases = [
@@ -311,6 +356,7 @@ fn errors_inside_map_to_what_a_caller_can_act_on() {
     // in replay, a record the tree refuses was a good batch when it was logged: the log is damaged
     assert!(matches!(super::in_log(tree::Error::BadBatch("x")), Error::Corrupt(_)));
     assert_eq!(super::in_log(tree::Error::NoSpace), Error::NoSpace);
+    assert!(matches!(super::in_log(tree::Error::BatchTooLarge), Error::BadConfig(_)));
 }
 
 #[test]

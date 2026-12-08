@@ -331,6 +331,7 @@ There is no checksum and no magic: the unit's checksum covers it.
 | One commit, in the log | `append` takes the record; `durable` writes one unit with it, then `sync` |
 | 40 commits at once | Records that arrive while a unit is being written go out together in the next unit: group commit |
 | Checkpoint done | `release(position)`: units before it are free. Nothing is written |
+| `Store::create` | Block 0 of the ring is written with zeroes and `sync`, before the tree and the superblock. A unit of an earlier store with the same id can then never be read as the first one; every later unit must carry the checksum of the one before |
 | Restart | Read the unit at the stored position; check magic, id, `first lsn`, `prev crc`, checksum; deliver its records; go to the next unit; stop at the first mismatch |
 | Crash in the middle of a unit write | Its checksum fails. Replay ends at the unit before: a prefix of what was appended |
 | Recovery | Each record with an LSN above the checkpoint's is decoded as a batch and applied through the same `apply` as a live commit |
@@ -988,4 +989,5 @@ It is `BT` now, like the start of every other magic. Those first stores
 are not read: a tree page with the old magic is `Corrupt`.
 
 A new store id at every format keeps a log of an earlier store on the
-same device from being replayed.
+same device from being replayed. `Store::create` also clears block 0 of
+the ring, so a format with the same id is safe too.
