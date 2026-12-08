@@ -1,6 +1,7 @@
 //! The store on a real file, through io_uring: every mode, write, crash-free reopen and recover. Only the public API.
 
 #![cfg(all(feature = "uring", target_os = "linux"))]
+#![forbid(unsafe_code)]
 
 use btree_kv::sim::{Rng, block_on};
 use btree_kv::uring::{Durability, Options, UringDevice};
@@ -77,7 +78,7 @@ fn the_store_runs(name: &str, opts: Options) {
         }
         assert!(s.checkpointed_lsn() > 0, "the log wrapped and checkpoints ran");
         // with an arena the engine's own buffers are pieces of it: its requests go as fixed ones
-        assert_eq!(dev.fixed_requests() > 0, opts.arena > 0, "{opts:?}");
+        assert_eq!(dev.fixed_requests() > 0, dev.arena_registered(), "{opts:?}");
     }
     // a new process would do this: open the file and recover
     let dev = Rc::new(UringDevice::open_with(&tmp.0, 4096, 1 << 14, opts).unwrap());

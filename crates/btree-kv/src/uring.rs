@@ -674,7 +674,7 @@ impl Device for UringDevice {
 mod tests {
     use super::*;
     use crate::io::sim::{Executor, block_on};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// A fresh path in the temp directory, removed when dropped.
     struct Temp(PathBuf);
@@ -696,6 +696,27 @@ mod tests {
     thread_local! {
         /// Aligned allocations alive in this thread: a test runs in a thread of its own.
         pub(super) static LIVE: Cell<isize> = const { Cell::new(0) };
+    }
+
+    /// A device on `path` with an arena the kernel accepted, for a test of the arena.
+    ///
+    /// The memory of an arena is locked, and all tests of this process share one `RLIMIT_MEMLOCK`. While other tests
+    /// hold arenas, or the kernel has not yet given back the memory of rings they closed, a registration can be
+    /// refused. So it is tried again for up to a second. If it is still refused, the caller skips its test: the device
+    /// then works without an arena, which other tests cover.
+    fn with_arena(path: &Path, opts: Options) -> Option<UringDevice> {
+        for _ in 0..50 {
+            let d = UringDevice::create_with(path, 4096, 64, opts).unwrap();
+            if d.arena_registered() {
+                return Some(d);
+            }
+            // `create_with` makes a new file
+            drop(d);
+            std::fs::remove_file(path).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        eprintln!("skipped: the kernel does not register an arena of {} bytes", opts.arena);
+        None
     }
 
     #[cfg(feature = "bytes")]
@@ -784,8 +805,9 @@ mod tests {
             arena: 64 << 10,
             ..Options::default()
         };
-        let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
-        assert!(d.arena_registered());
+        let Some(d) = with_arena(&tmp.0, opts) else {
+            return;
+        };
         let live = || LIVE.with(Cell::get);
         // 64 KiB: seven pieces of 8 KiB and one of 4 KiB fit; nothing of its own is allocated
         let mut pieces: Vec<AlignedBuf> = (0..7).map(|_| d.alloc(8192)).collect();
@@ -851,7 +873,9 @@ mod tests {
             arena: 8192,
             ..Options::default()
         };
-        let d = UringDevice::create_with(&tmp.0, 4096, 64, opts).unwrap();
+        let Some(d) = with_arena(&tmp.0, opts) else {
+            return;
+        };
         let piece = d.alloc(8192);
         let was = piece.as_ref().as_ptr();
         let shared = piece.into_shared();

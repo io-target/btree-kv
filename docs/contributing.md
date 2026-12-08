@@ -56,7 +56,7 @@ should fail; if none does, add the test.
 | **No runtime dependency** | No spawn, no thread, no `dyn` device, no tokio types in public APIs | Review |
 | **Nothing read from the device may panic** | Validate first; return `Corrupt` | Fuzz tests of pages, deltas, batches, root slots, log units |
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
-| **No `unsafe` in the engine** | Only the `uring` module and `bt-alloc-test` may use it | `lib.rs` forbids it without the feature `uring`; the workspace lints deny it everywhere else |
+| **No `unsafe` in the engine** | Only the `uring` module and `bt-alloc-test` may use it | `lib.rs` forbids it without the feature `uring`, and so does each example and integration test; the workspace lints deny it everywhere else |
 | **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `crates/btree-kv/tests/layers.rs` |
 | **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature | Review |
 

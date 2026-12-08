@@ -7,6 +7,8 @@
 //!
 //! `cargo run --release -p btree-kv --example bench`
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use btree_kv::sim::{Executor, SimClock, SimDevice};

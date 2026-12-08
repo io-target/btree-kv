@@ -1786,7 +1786,7 @@ is not in it (`crates/nvme/src/kdev.rs`).
 | A view of shared bytes (section 26) | Plain request |
 | `into_shared` of a piece | No copy; the piece goes back to the arena when the last owner drops the bytes |
 | A buffer that lives longer than its device | Fine: every piece holds the arena |
-| The kernel refuses to register (`RLIMIT_MEMLOCK`) | The device works without an arena; `arena_registered()` says so |
+| The kernel refuses to register (`RLIMIT_MEMLOCK`) | The device works without an arena; `arena_registered()` says so. All tests of one process share the limit, and the memory of a closed ring may come back a little later, so a test of the arena tries again for up to a second and is skipped if the kernel still refuses |
 | Across threads | A ring is used by one thread, and each device has its own arena. The arena's bookkeeping is behind a mutex only so that shared bytes of a piece may be dropped on another thread |
 
 `fixed_requests()` counts the requests that went the fixed way.

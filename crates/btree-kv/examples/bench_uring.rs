@@ -8,6 +8,8 @@
 //! says how writes become durable (see `btree_kv::uring::Durability`); all but `buffered` use direct I/O. The default is
 //! `sync`: direct I/O with an `fdatasync` at every durability point, which is right for any drive.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use btree_kv::io::Clock;

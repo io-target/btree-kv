@@ -92,8 +92,8 @@ These come from `docs/plan.md` and must hold in every commit:
   reached through a handle, and no thread-bound types (`Rc`, ...) appear in
   public signatures.
 - `#![forbid(unsafe_code)]` in `btree-kv` without the feature `uring`, and
-  `unsafe` only in the `uring` module with it; Rust 2024 on current stable;
-  few, small dependencies.
+  `unsafe` only in the `uring` module with it; its examples and integration
+  tests forbid it too. Rust 2024 on current stable; few, small dependencies.
 
 ## How work is done here
 
