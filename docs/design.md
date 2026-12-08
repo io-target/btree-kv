@@ -3084,6 +3084,13 @@ Methods of the tree and the log that only tests call are
 `#[cfg(test)]`. `WriteBatch` keeps `as_bytes`, whose length is the size
 of the batch; `into_bytes` and `ops` are for the store only.
 
+A re-export at the root is one more way for a lower layer to name a
+higher one: `crate::Error` in `tree` is `kv::Error`, and it compiles.
+`tests/layers.rs` reads the re-exports of `lib.rs`, and counts a path
+from the crate root as naming the layer its item comes from. A chain of
+`super::` that climbs to the root counts as `crate::`, and a `use` over
+several lines is read as one.
+
 ### 39.2 One error type
 
 `Error` was `Tree(tree::Error)`, `Log(wal::Error)` and four variants of

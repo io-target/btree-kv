@@ -42,7 +42,8 @@ design constraint:
 | `kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
 | `uring` | A `Device` on io_uring; only with the feature `uring` (Linux) | `io`; no layer names it |
 
-`crates/btree-kv/tests/layers.rs` fails if a layer names one above it.
+`crates/btree-kv/tests/layers.rs` fails if a layer names one above it,
+also through a re-export at the crate root: `crate::Error` is `kv`'s.
 
 Public: the store's types at the crate root (`Store`, `Config`, `Error`,
 ...), and the modules `io`, `sim` and `uring`. `kv`, `tree` and `wal` are
