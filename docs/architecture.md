@@ -6,9 +6,9 @@ says why each decision was made.
 
 ## Contents
 
-- [1. The crates](#1-the-crates)
+- [1. The layers](#1-the-layers)
   - [1.1 Who depends on whom](#11-who-depends-on-whom)
-  - [1.2 What each crate does](#12-what-each-crate-does)
+  - [1.2 What each part does](#12-what-each-part-does)
   - [1.3 What the split forbids](#13-what-the-split-forbids)
 - [2. On the device](#2-on-the-device)
   - [2.1 The layout](#21-the-layout)
@@ -33,47 +33,55 @@ says why each decision was made.
 - [9. Failure model](#9-failure-model)
 - [10. Rules that hold in every commit](#10-rules-that-hold-in-every-commit)
 
-## 1. The crates
+## 1. The layers
 
 ### 1.1 Who depends on whom
 
 ```mermaid
 graph TD
     caller["your code + your executor"] --> kv
-    kv["bt-kv<br/>Store: commit, checkpoint, recovery"] --> tree
-    kv --> wal
-    kv --> io
-    tree["bt-tree<br/>pages, cache, B+tree, checkpoint images"] --> io
-    wal["bt-wal<br/>ring of opaque records"] --> io
-    subgraph io_crate["bt-io"]
-        io["Device, Clock, Slice, Event, crc32c"]
-        sim["sim::SimDevice (tests)"] -.implements.-> io
-        file["file::FileDevice"] -.implements.-> io
+    subgraph engine["crate btree-kv"]
+        kv["kv<br/>Store: commit, checkpoint, recovery"] --> tree
+        kv --> wal
+        kv --> io
+        tree["tree<br/>pages, cache, B+tree, checkpoint images"] --> io
+        wal["wal<br/>ring of opaque records"] --> io
+        subgraph io_mod["io"]
+            io["Device, Clock, Slice, Event, crc32c"]
+            sim["sim::SimDevice (tests)"] -.implements.-> io
+            file["file::FileDevice"] -.implements.-> io
+        end
+        uring["uring (feature)<br/>UringDevice"] -.implements.-> io
     end
-    uring["bt-uring<br/>UringDevice"] -.implements.-> io
-    alloc["bt-alloc-test<br/>counting allocator"] -.tests.-> kv
+    alloc["tests/budget.rs<br/>counting allocator"] -.tests.-> kv
 ```
 
-A solid arrow is a dependency in `Cargo.toml`. There is none between
-`bt-tree` and `bt-wal`.
+The engine is one crate, `btree-kv`, with one module per layer. A solid
+arrow is a `use` from one module to another. There is none between `tree`
+and `wal`: `tests/layers.rs` fails if a layer names one
+above it.
 
-### 1.2 What each crate does
+A caller sees the store's types at the crate root (`btree_kv::Store`,
+`Config`, `Error`, `WriteBatch`, `ScanCursor`, `Stats`, `Lsn`), and the
+modules `io`, `sim` and `uring`. `tree` and `wal` are private.
 
-| Crate | Job | Lines | `unsafe` |
+### 1.2 What each part does
+
+| Module or file | Job | Lines | `unsafe` |
 |---|---|---|---|
-| `bt-io` | The `Device` and `Clock` traits, `Slice`, `Event`, CRC-32C, simulated and file devices | 1,200 | forbidden |
-| `bt-wal` | A ring of checksummed units of opaque records, group commit, replay | 750 | forbidden |
-| `bt-tree` | Slotted pages, page cache, tree operations, leaf deltas, checkpoint images | 7,700 | forbidden |
-| `bt-kv` | The store: joins tree and log | 1,450 | forbidden |
-| `bt-uring` | A device on io_uring | 1,100 | needed |
-| `bt-alloc-test` | A counting global allocator for the zero-copy tests | 140 | needed |
+| `io` | The `Device` and `Clock` traits, `Slice`, `Event`, CRC-32C, simulated and file devices | 1,200 | forbidden |
+| `wal` | A ring of checksummed units of opaque records, group commit, replay | 750 | forbidden |
+| `tree` | Slotted pages, page cache, tree operations, leaf deltas, checkpoint images | 7,700 | forbidden |
+| `kv` | The store: joins tree and log | 1,450 | forbidden |
+| `uring` (feature) | A device on io_uring | 1,100 | only here |
+| `tests/budget.rs` | A counting global allocator for the zero-copy tests | 140 | needed |
 
 ### 1.3 What the split forbids
 
-**The split is the main design constraint.**
+**The layering is the main design constraint.**
 
-- `bt-tree` does not know that `bt-wal` exists, and the other way round.
-- Only `bt-kv` knows the order in which the tree and the log are written.
+- `tree` does not know that `wal` exists, and the other way round.
+- Only `kv` knows the order in which the tree and the log are written.
 - Nothing knows a runtime. The engine is generic over `Device` and
   `Clock`, with no `dyn Device` and no `dyn Clock`.
 
@@ -136,7 +144,7 @@ thread. What keeps the tree correct is one rule.
 
 ### 3.1 Two layers keep the rule
 
-The code is built around it. `bt-tree` has two layers:
+The code is built around it. `tree` has two layers:
 
 | Layer | File | May it await? | Its job |
 |---|---|---|---|
@@ -176,7 +184,7 @@ Details: [`design.md`](design.md) sections 6 and 7.
 ```mermaid
 sequenceDiagram
     participant C as caller
-    participant S as Store (bt-kv)
+    participant S as Store (kv)
     participant T as Tree
     participant W as Wal
     participant D as Device
@@ -201,11 +209,11 @@ sequenceDiagram
     S-->>C: Ok(lsn)
 ```
 
-`commit` is `Store::commit_with` in `crates/bt-kv/src/lib.rs`. The gate
+`commit` is `Store::commit_with` in `src/kv.rs`. The gate
 is asked at the start of every try, so the first time before any page
 is loaded, and the last time in the very step that applies. A
-batch that the log can never hold fails with `Log(Full)` or
-`Log(TooLarge)`.
+batch that the log can never hold fails with `LogFull` or
+`BatchTooLarge`.
 
 ### 4.2 The rules a commit keeps
 
@@ -233,7 +241,7 @@ log (38.1): it grows with the number of dirty leaves.
 
 ```mermaid
 sequenceDiagram
-    participant S as Store (bt-kv)
+    participant S as Store (kv)
     participant T as Tree
     participant W as Wal
     participant D as Device
@@ -359,7 +367,7 @@ a while, so a batch cannot lose a page it loaded a moment ago.
 | `checkpoint_log_percent` of the log ring is in use (50, as a rule) | `run` | Starts a checkpoint |
 | `checkpoint_interval` has passed | `run` | Starts a checkpoint |
 | Half the cache is dirty | `commit` | Makes a checkpoint, or waits for the one that runs |
-| The log ring has no room for the record | `commit` | The same; it fails with `Log(Full)` only when a checkpoint could release nothing |
+| The log ring has no room for the record | `commit` | The same; it fails with `LogFull` only when a checkpoint could release nothing |
 | A batch misses more than half of `cache_pages` pages | `commit` | `BatchTooLarge`; nothing changed |
 
 `run` starts a checkpoint only when something was committed since the

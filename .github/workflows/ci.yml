@@ -17,3 +17,5 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # what crates.io would get: the package is built from its own files; nothing is uploaded
+      - run: cargo publish --dry-run

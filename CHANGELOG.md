@@ -1,0 +1,25 @@
+# Changelog
+
+Each release names the on-disk format it writes and reads, in a
+`Format:` line. A release with a new format is a breaking release, and
+`Store::open` refuses a store of another format.
+
+## 0.1.0 (not released yet)
+
+Format: 2
+
+The first release on crates.io.
+
+- `Store`: create and open on any `io::Device`; atomic batches of puts,
+  deletes and range deletes; `commit` returns when the batch is durable.
+- Reads: `get`, `get_with` and `get_le_with` without a copy, and `scan`
+  with a `ScanCursor` that can stop and go on.
+- Checkpoints beside commits, and recovery from the last checkpoint plus
+  the log. Back-pressure instead of a `Busy` error.
+- Hooks: an opaque payload per batch, a replay hook at open, a
+  checkpoint hook.
+- Devices: `io::file::FileDevice`, `sim::SimDevice` with faults and crashes
+  for tests, and `uring::UringDevice` with the feature `uring` (Linux).
+- One flat `Error`; `Error`, `io::Error`, `Config` and `Stats` are
+  `#[non_exhaustive]`, and `Config::default()` is the place to start.
+- Rust 1.88 or newer.

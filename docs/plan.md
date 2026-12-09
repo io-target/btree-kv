@@ -55,19 +55,52 @@ Not required: any compatibility with ceph-rust, on disk or in the API.
 
 ## 2. The layers
 
-![Five layers: caller, bt-kv, bt-tree beside bt-wal, bt-io, backends](diagrams/framework.png)
+![Five layers: caller, kv, tree beside wal, io, backends](diagrams/framework.png)
 
-One Cargo workspace, four crates.
+The engine is one crate, `btree-kv`, at the root of the repository, with
+one module per layer.
 
-| Crate | Job | Knows about |
+| Module | Job | Knows about |
 |---|---|---|
-| `bt-io` | The `Device` and `Clock` traits, the buffer trait, a "slice of a device" adapter, the simulated device | Nothing else |
-| `bt-wal` | A ring of opaque records on a device region | `bt-io` |
-| `bt-tree` | Pages, the page cache, the seven operations, checkpoint images | `bt-io` |
-| `bt-kv` | Batches, commit, recovery, checkpoint driver, hooks | All three |
+| `io` | The `Device` and `Clock` traits, the buffer trait, a "slice of a device" adapter, the simulated device | Nothing else |
+| `wal` | A ring of opaque records on a device region | `io` |
+| `tree` | Pages, the page cache, the seven operations, checkpoint images | `io` |
+| `kv` | Batches, commit, recovery, checkpoint driver, hooks | All three |
 
-The tree does not know the WAL exists. Only `bt-kv` knows the order in
-which the two are written.
+The tree does not know the WAL exists. Only `kv` knows the order in
+which the two are written. A test, `tests/layers.rs`,
+fails if a layer names one above it.
+
+**Changed on 2026-12-08.** The layers were four crates (`bt-io`,
+`bt-wal`, `bt-tree`, `bt-kv`), so Cargo kept them apart. They became
+modules of one crate to publish the engine on crates.io:
+
+- **Less to promise.** Across crates, every item `kv` uses from `tree`
+  (the checkpoint steps, `apply_if`, `decode`) has to be `pub`. Once
+  published, that makes each one a semver promise. Inside one crate they
+  are `pub(crate)`.
+- **One name and one version.** One docs page, and no publish order or
+  version bumps across five crates.
+- **What it costs.** Cargo no longer stops `tree` from naming `wal`. The
+  layers test does that now.
+
+**Changed on 2026-12-09.** The crate moved from `crates/btree-kv/` to the
+root of the repository, as redb, fjall and sled keep theirs. With one
+crate, `crates/` was a level with nothing beside it, and a package takes
+only the files in its own directory: the licenses at the root were left
+out. `include` in `Cargo.toml` keeps `docs/` and `bench/` out of the
+package.
+
+The io_uring device is the module `uring`, behind a feature of the same
+name, and the one module with `unsafe`. Without the feature the crate
+forbids `unsafe`. The allocation budget is a test of the crate,
+`tests/budget.rs`, and the one test that allows `unsafe`: a counting
+global allocator needs it.
+
+A caller sees the store's types at the crate root (`btree_kv::Store`,
+`Config`, `Error`, ...), and the modules `io`, `sim` and `uring`. `tree`
+and `wal` are private. `Error` is one flat enum, and it and `Config` are
+`#[non_exhaustive]` (`design.md` section 39).
 
 ## 3. The API a caller sees
 
@@ -233,7 +266,7 @@ pub trait Clock {
 | A buffer goes in by value and comes back with the result | The only shape that works for completion-based and direct I/O |
 | `sync()` is in the trait from the first commit | The engine calls it at its two durability points: a WAL unit and the root slot. A write-through backend returns at once. A cached drive or a buffered file needs no engine change later |
 | Generic (`Store<D: Device>`), no `dyn` | `async fn` in a trait needs no boxing this way |
-| `bt-wal` and `bt-tree` each take a device handle | One device sliced into regions, or two devices (a WAL on a faster drive) |
+| `wal` and `tree` each take a device handle | One device sliced into regions, or two devices (a WAL on a faster drive) |
 | `Clock` is a trait | The engine depends on no runtime; the simulator uses virtual time |
 
 Backends: a simulated device (commit 1), a plain file with ordinary
@@ -332,7 +365,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 |---|---|---|
 | 1-16 | Everything from the workspace to the io_uring backend | Done, each with its tests |
 | 17+ | Allocation-count tests | Done |
-| 17+ | Benchmark with write-cost counters | Done (`cargo run --release -p bt-kv --example bench`) |
+| 17+ | Benchmark with write-cost counters | Done (`cargo run --release --example bench`) |
 | 18 | Checkpoint hook for caller state | Done. See `design.md` section 23 |
 | 17a-17e | Leaf deltas: formats, settling at the freeze, cleaning and folding, the cap as a setting, entries built ahead of the freeze | Done. See `design.md` sections 19 to 22 |
 | 17f | The freeze step under 10 ms | Partly: a usual freeze takes 8 to 9 ms, the longest 20 ms. What is left is settling each dirty leaf (`design.md` 34) |
@@ -347,12 +380,13 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | - | A profile on NVMe: one descent for each operation, one kernel call for a round of requests, and three smaller things | Done. 8% to 30% more transactions a second. See `design.md` section 35 |
 | - | Format 2: the bitmap written as change lists; feature bits, room and a second copy for the superblock; feature bits and room in the root slot | Done. On a device of 256 GiB the tree bytes for each update fall by half with a small cache. Older stores are not read. See `design.md` section 36 |
 | - | `Tree::check` on a cold tree is quadratic | Done: the tree is loaded level by level first (`design.md` 33) |
+| 23 | Publish on crates.io as one crate, `btree-kv` (section 2) | Ready to publish. Done: the layers are modules, checked by a test; io_uring is the feature `uring`; `tree` and `wal` private, one flat `Error`. The crate is at the root of the repository; `README.md` is the crate docs, `CHANGELOG.md` names the format of each release, and the package metadata is set (`design.md` 41); CI runs a publish dry run. Left to the owner: tag `v0.1.0`, `cargo publish`, add the `io-target` team as an owner |
 
 ## 8. Conventions
 
 | Item | Choice |
 |---|---|
-| Rust | 2024 edition, current stable |
+| Rust | 2024 edition; 1.88 or newer (`rust-version`), which a minor release may raise |
 | Unsafe | `#![forbid(unsafe_code)]` in the base crates |
 | Dependencies | Few and small: a crc32c crate; `proptest` for tests |
 | License | MIT OR Apache-2.0, as the ioutgt project |

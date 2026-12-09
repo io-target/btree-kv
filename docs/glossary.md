@@ -17,7 +17,7 @@ section of [`design.md`](design.md).
 
 | Term | Meaning | Design |
 |---|---|---|
-| Device | Anything with blocks that can be read, written and synced. A trait in `bt-io` | 1 |
+| Device | Anything with blocks that can be read, written and synced. A trait in `io` | 1 |
 | Block | The unit of a device transfer. 4 KiB in the benchmarks | 1 |
 | Geometry | Block size, block count, largest transfer of a device | 1.1 |
 | `Buf` | The device's own buffer type. It goes into a call by value and comes back | 1.1 |
@@ -77,7 +77,7 @@ section of [`design.md`](design.md).
 
 | Term | Meaning | Design |
 |---|---|---|
-| WAL | Write-ahead log: `bt-wal` | 9 |
+| WAL | Write-ahead log: `wal` | 9 |
 | Record | Opaque bytes with an LSN. In the store, one encoded batch | 9 |
 | LSN | The number of a record: 1, 2, 3, ... | 9.1 |
 | Unit | One device write of the log: a header, records, padding to a whole block | 9 |
@@ -95,7 +95,7 @@ section of [`design.md`](design.md).
 | Term | Meaning | Design |
 |---|---|---|
 | Checkpoint | Make the tree as it is now the durable one | 8 |
-| Store | `bt_kv::Store`: one tree and one log on one device | 10 |
+| Store | `btree_kv::Store`: one tree and one log on one device | 10 |
 | Checkpoint shares | `checkpoint_log_percent` and `checkpoint_dirty_percent`: how much of the log or of the cache may fill before `run` starts a checkpoint | 38 |
 | Root slot | One of two pages (A, B) that name the root of a checkpoint. The valid one with the greater number wins | 8.1 |
 | Bitmap | One bit per page: in use or free. On the device: the whole bitmap of some checkpoint, plus a change list for each one since | 8.1, 36.1 |

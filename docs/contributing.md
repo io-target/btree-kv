@@ -50,15 +50,15 @@ should fail; if none does, add the test.
 | Rule | In practice | Guarded by |
 |---|---|---|
 | **No change spans an `.await`** | Load every page first, then change the tree in one step. Never hold a `RefCell` borrow across an `.await`. New tree logic goes in `core.rs`, which has no `async fn` | Interleaving tests with a seeded executor |
-| **Visible before durable** | Apply, then log. Apply order = LSN order = log order = replay order | Crash tests in `bt-kv` |
+| **Visible before durable** | Apply, then log. Apply order = LSN order = log order = replay order | Crash tests in `kv` |
 | **The device owns its buffers** | Buffers go into `read_at` / `write_at` by value. The cache holds `D::Buf` directly | The type system |
-| **Zero-copy budget** | Reads and device traffic copy nothing. No new allocation on a cached read | `bt-alloc-test` |
+| **Zero-copy budget** | Reads and device traffic copy nothing. No new allocation on a cached read | `tests/budget.rs` |
 | **No runtime dependency** | No spawn, no thread, no `dyn` device, no tokio types in public APIs | Review |
 | **Nothing read from the device may panic** | Validate first; return `Corrupt` | Fuzz tests of pages, deltas, batches, root slots, log units |
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
-| **No `unsafe` in the base crates** | Only `bt-uring` and `bt-alloc-test` may use it | Workspace lints |
-| **The crate split** | `bt-tree` and `bt-wal` must not know each other | `Cargo.toml` of each crate |
-| **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` in `bt-uring`; `bytes` behind a feature | Review |
+| **No `unsafe` in the engine** | Only the `uring` module and the counting allocator of `tests/budget.rs` may use it | `lib.rs` forbids it without the feature `uring`, and so does each example and integration test but `budget.rs`; the lints in `Cargo.toml` deny it everywhere else |
+| **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `tests/layers.rs` |
+| **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature | Review |
 
 ### A common mistake
 
@@ -87,13 +87,13 @@ loop {
 
 | Tool | Where | What it checks |
 |---|---|---|
-| Simulated device | `bt_io::sim::SimDevice` | Every write can be a crash point: `crash_at_write(n)`, `lose_write(n)`, `flip_byte` |
+| Simulated device | `btree_kv::sim::SimDevice` | Every write can be a crash point: `crash_at_write(n)`, `lose_write(n)`, `flip_byte` |
 | Model test | Against `std::collections::BTreeMap` | Every operation gives the model's answer |
-| Seeded executor | `bt_io::sim::Executor` | Interleavings of calls in flight; a seed repeats a run exactly |
-| Simulated clock | `bt_io::sim::SimClock` | Timers and triggers without real time |
+| Seeded executor | `btree_kv::sim::Executor` | Interleavings of calls in flight; a seed repeats a run exactly |
+| Simulated clock | `btree_kv::sim::SimClock` | Timers and triggers without real time |
 | Whole-tree checker | `Tree::check`, `Store::check` | Key order, every page reached once, the bitmap equals what is reachable |
-| Counting allocator | `crates/bt-alloc-test` | The allocation budget |
-| Fuzz-style tests | In `page.rs`, `delta.rs`, `batch.rs`, `meta.rs`, `bt-wal/src/tests.rs` | Damaged bytes never panic |
+| Counting allocator | `tests/budget.rs` | The allocation budget |
+| Fuzz-style tests | In `page.rs`, `delta.rs`, `batch.rs`, `meta.rs`, `wal/tests.rs` | Damaged bytes never panic |
 
 ### 4.2 What a change should bring
 
@@ -104,7 +104,7 @@ What a new feature should bring:
 | A tree operation | A model test; a run with a small cache so pages are loaded and evicted |
 | Anything written to the device | A crash at every write: after a restart the store is the old or the new state, and passes `check` |
 | A new byte format | Random damage: an error, never a panic. An older version still opens |
-| Something on the read path | Check the allocation count in `bt-alloc-test` |
+| Something on the read path | Check the allocation count in `tests/budget.rs` |
 | A performance change | The benchmark before and after, in `design.md` |
 
 ### 4.3 The usual crash test
@@ -122,7 +122,7 @@ The usual crash test, in words:
 ### 4.4 Names
 
 Test names are sentences: `a_committed_batch_survives_a_restart_without_a_checkpoint`.
-Run one by a part of its name: `cargo test -p bt-kv survives_a_restart`.
+Run one by a part of its name: `cargo test survives_a_restart`.
 
 ## 5. Writing docs
 
@@ -141,6 +141,6 @@ exported from them and committed next to the source.
 | Want to | Start with |
 |---|---|
 | Learn the code | The reading tour in [`code-map.md`](code-map.md) section 4 |
-| See the engine run | `cargo run --release -p bt-kv --example bench` |
-| Add a backend | Implement `Device`; `crates/bt-io/src/file.rs` is the model. The store's tests can then run on it, as they do in `bt-uring` |
+| See the engine run | `cargo run --release --example bench` |
+| Add a backend | Implement `Device`; `src/io/file.rs` is the model. The store's tests can then run on it, as `tests/uring.rs` does for io_uring |
 | Pick up open work | [`plan-next.md`](plan-next.md), and "partly" or "put off" rows in `plan.md` section 7a |

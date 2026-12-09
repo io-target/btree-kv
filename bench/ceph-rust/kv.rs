@@ -1,4 +1,4 @@
-// The benchmark of bt-kv's workload on the key-value interface of one ceph-rust shard (design.md 31.4).
+// The benchmark of btree-kv's workload on the key-value interface of one ceph-rust shard (design.md 31.4).
 //
 // This is not part of this workspace. To use it, in a ceph-rust tree:
 //   1. append this file to tools/croit-flashstore-tool/src/bench.rs
@@ -56,7 +56,7 @@ fn kv_log_key(group: u64, seq: u64) -> [u8; 34] {
 
 const KV_GROUPS: u64 = 32;
 
-/// One phase: `n` txns, `qd` in flight, then a checkpoint (inside the measured time, as in the bt-kv benchmark).
+/// One phase: `n` txns, `qd` in flight, then a checkpoint (inside the measured time, as in the btree-kv benchmark).
 #[expect(clippy::too_many_arguments)]
 fn kv_phase(
     sh: &mut KvShard,
@@ -155,7 +155,7 @@ fn kv_phase(
     Ok(())
 }
 
-/// `bench --kv`: the workload of the bt-kv benchmark on ONE shard's key-value interface (`Shard::submit` of `Op::Put` /
+/// `bench --kv`: the workload of the btree-kv benchmark on ONE shard's key-value interface (`Shard::submit` of `Op::Put` /
 /// `Op::Del`, `Shard::get`, `Shard::poll`): tree, WAL and checkpoints, no object layer. `--nobj` (200000) objects are
 /// created (3 puts of 200 B values per txn), then `--updates` (200000) txns hit uniform objects, then as many skewed
 /// ones; `--qd` (64) in flight; then the same with a cache of a quarter of the tree. `--kv-osd`: a txn shaped like a

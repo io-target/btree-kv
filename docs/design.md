@@ -5,12 +5,12 @@ This file describes what is built. It grows with each commit.
 
 ## Contents
 
-- [1. `bt-io`: the device and the clock](#1-bt-io-the-device-and-the-clock)
+- [1. `io`: the device and the clock](#1-io-the-device-and-the-clock)
   - [1.1 The traits](#11-the-traits)
   - [1.2 `Slice`: one device, several regions](#12-slice-one-device-several-regions)
   - [1.3 The simulated device](#13-the-simulated-device)
-- [2. `bt-tree`: the page](#2-bt-tree-the-page)
-- [3. `bt-tree`: the tree in memory](#3-bt-tree-the-tree-in-memory)
+- [2. `tree`: the page](#2-tree-the-page)
+- [3. `tree`: the tree in memory](#3-tree-the-tree-in-memory)
 - [4. Ordered reads: scan and predecessor](#4-ordered-reads-scan-and-predecessor)
   - [4.1 Scan](#41-scan)
   - [4.2 Predecessor](#42-predecessor)
@@ -27,13 +27,13 @@ This file describes what is built. It grows with each commit.
   - [8.3 When a page may be used again](#83-when-a-page-may-be-used-again)
   - [8.4 Failure](#84-failure)
   - [8.5 Tests](#85-tests)
-- [9. `bt-wal`: the log](#9-bt-wal-the-log)
+- [9. `wal`: the log](#9-wal-the-log)
   - [9.1 The API](#91-the-api)
   - [9.2 Rules](#92-rules)
   - [9.3 Group commit](#93-group-commit)
   - [9.4 Copies](#94-copies)
   - [9.5 Tests](#95-tests)
-- [10. `bt-kv`: the store](#10-bt-kv-the-store)
+- [10. `kv`: the store](#10-kv-the-store)
   - [10.1 Commit](#101-commit)
   - [10.2 Visible before durable](#102-visible-before-durable)
   - [10.3 Checkpoint](#103-checkpoint)
@@ -61,7 +61,7 @@ This file describes what is built. It grows with each commit.
   - [15.4 Group commit](#154-group-commit)
   - [15.5 Tests](#155-tests)
 - [16. The allocation budget, counted](#16-the-allocation-budget-counted)
-- [17. `bt-uring`: a device on io_uring](#17-bt-uring-a-device-on-io_uring)
+- [17. `uring`: a device on io_uring](#17-uring-a-device-on-io_uring)
 - [18. Write cost, measured](#18-write-cost-measured)
 - [19. Leaf deltas: the formats (17a)](#19-leaf-deltas-the-formats-17a)
 - [20. Leaf deltas: settling at the freeze (17b)](#20-leaf-deltas-settling-at-the-freeze-17b)
@@ -89,10 +89,10 @@ This file describes what is built. It grows with each commit.
   - [24.2 A key outside the prefix](#242-a-key-outside-the-prefix)
   - [24.3 Reading keys](#243-reading-keys)
   - [24.4 Tests and numbers](#244-tests-and-numbers)
-- [25. Direct I/O in `bt-uring` (20a)](#25-direct-io-in-bt-uring-20a)
+- [25. Direct I/O in `uring` (20a)](#25-direct-io-in-uring-20a)
 - [26. Buffers to and from `bytes` (21)](#26-buffers-to-and-from-bytes-21)
 - [27. The benchmark on a real device (22)](#27-the-benchmark-on-a-real-device-22)
-- [28. A registered arena in `bt-uring` (20b)](#28-a-registered-arena-in-bt-uring-20b)
+- [28. A registered arena in `uring` (20b)](#28-a-registered-arena-in-uring-20b)
 - [29. A checkpoint writes many pages at once](#29-a-checkpoint-writes-many-pages-at-once)
 - [30. First numbers from a disk](#30-first-numbers-from-a-disk)
   - [30.1 What the first runs found](#301-what-the-first-runs-found)
@@ -138,15 +138,23 @@ This file describes what is built. It grows with each commit.
 - [38. The shares that start a checkpoint are settings](#38-the-shares-that-start-a-checkpoint-are-settings)
   - [38.1 What the two shares do](#381-what-the-two-shares-do)
   - [38.2 The usual values](#382-the-usual-values)
+- [39. One crate, and what it makes public](#39-one-crate-and-what-it-makes-public)
+  - [39.1 The paths](#391-the-paths)
+  - [39.2 One error type](#392-one-error-type)
+  - [39.3 Room to grow](#393-room-to-grow)
+- [40. Two errors at open](#40-two-errors-at-open)
+  - [40.1 A store formatted again with the same id](#401-a-store-formatted-again-with-the-same-id)
+  - [40.2 A log that a smaller cache cannot replay](#402-a-log-that-a-smaller-cache-cannot-replay)
+- [41. What goes to crates.io](#41-what-goes-to-cratesio)
 
-## 1. `bt-io`: the device and the clock
+## 1. `io`: the device and the clock
 
 The engine never opens a file or a drive. It is given a `Device` and a
 `Clock`, and the caller decides what stands behind them.
 
 ```
- engine code                bt-io                       behind the trait
- -----------                -----                       ----------------
+ engine code                io                          behind the trait
+ -----------                --                          ----------------
  read_at / write_at  --->   trait Device   <--- impl    SimDevice (tests)
  sync                                                   FileDevice      (section 6.4)
                                                         UringDevice     (section 17)
@@ -172,7 +180,7 @@ Rules:
 - Offsets and lengths are whole blocks. `Geometry::check` is the one
   place that decides whether a transfer is allowed.
 - Every method takes `&self`, so many calls can be in flight.
-- The futures need not be `Send`. Nothing in `bt-io` spawns a task.
+- The futures need not be `Send`. Nothing in `io` spawns a task.
 - `&D` and `Rc<D>` are devices too, so a device can be shared.
 
 ### 1.2 `Slice`: one device, several regions
@@ -215,7 +223,7 @@ on, a sleep jumps time to its own end.
 never completes. `sim::Executor` runs several tasks in a seeded order
 (section 7).
 
-## 2. `bt-tree`: the page
+## 2. `tree`: the page
 
 A page is one block-aligned image. The bytes in memory are the bytes on
 the device. The default size is 8 KiB; 4 to 32 KiB is allowed.
@@ -258,10 +266,10 @@ returns `Ok`, no accessor can panic on that page. A fuzz test damages
 pages at random, fixes the checksum, and reads every page that still
 passes.
 
-The checksum is CRC-32C. `bt-io` takes it from the `crc32c` crate, which
+The checksum is CRC-32C. `io` takes it from the `crc32c` crate, which
 uses the CRC instructions of the CPU (section 31.1).
 
-## 3. `bt-tree`: the tree in memory
+## 3. `tree`: the tree in memory
 
 ```
  Tree
@@ -439,14 +447,14 @@ whole on the device (section 8).
 
 ### 6.4 A plain file as a device
 
-`bt_io::file::FileDevice` implements `Device` with ordinary positional
+`btree_kv::io::file::FileDevice` implements `Device` with ordinary positional
 reads and writes. Its `sync` is `fdatasync`, which is where a write that
 sits in the page cache reaches the media. Its calls block, so it is for
 tests, tools and small stores.
 
 **A new file is written once, all of it.** `FileDevice::create` and
 `UringDevice::create` give the file its length and then write zeroes to
-every block (`bt_io::file::fill`). A file that only has a length has no
+every block (`io::file::fill`). A file that only has a length has no
 blocks on the drive. The file system then gives it blocks at the first
 write to each part, and a sync after such a write waits for the journal
 of the file system. The store pays that at every commit, until each part
@@ -471,7 +479,7 @@ write-through, `sync` mode, 64 tasks, arena), transactions a second:
 | A block device | Not touched: `create` is for files |
 | Not a method of `Device` | It is a step of making a file, done once before there is a device. A drive, SPDK or the simulator has nothing to do for it |
 
-On such a file the three direct-I/O modes of `bt-uring` (section 25) give, two runs
+On such a file the three direct-I/O modes of `uring` (section 25) give, two runs
 each: create 435 K with `sync`, 488 K with `fua`, 477 K with
 `write-through`; uniform overwrites 80 K, 93 K and 93 K. So for a file,
 `Fua` is the mode to take: it is correct on any drive, since each write
@@ -511,7 +519,7 @@ that found the condition false).
 **Checkpoints and changes.** A checkpoint writes the tree of one moment
 while changes go on: section 11.
 
-**Testing interleavings.** `bt_io::sim::Executor` polls several tasks one
+**Testing interleavings.** `btree_kv::sim::Executor` polls several tasks one
 at a time, in an order a seed decides; the simulated device makes every
 I/O call pending once. A test with writers, readers and a flusher in
 flight records the order in which batches were applied and checks, for
@@ -604,7 +612,7 @@ checkpoint.
 - With writers, readers and a checkpointer in flight, a copy of the
   device taken after each checkpoint opens to the model of that moment.
 
-## 9. `bt-wal`: the log
+## 9. `wal`: the log
 
 A ring of opaque records on a device. The log does not know what a
 record means.
@@ -628,7 +636,7 @@ record means.
 | `position_after(lsn)` | No | Where replay must start to deliver every record after `lsn` |
 | `release(position)` | No | Give the units before that position back to the ring |
 | `open(dev, id, start, f).await` | Yes | Replay from `start`: `f(lsn, bytes)` for each record, in order |
-| `create(dev, id)` | No | An empty log on a device region. Nothing is written |
+| `create(dev, id).await` | Yes | An empty log on a device region. Its first block is written with zeroes and made durable (section 40) |
 | `check_room(len)` | No | Would a record of `len` bytes fit? `Full` or `TooLarge` if not. A commit asks this before it changes the tree |
 
 An LSN is the number of a record: 1, 2, 3, ...
@@ -674,9 +682,9 @@ once, into the device buffer of its unit, when the unit is written.
 - Any flipped byte in the ring ends the replay early, with no panic and no
   wrong record.
 
-## 10. `bt-kv`: the store
+## 10. `kv`: the store
 
-`bt-kv` joins the tree and the log. Neither knows the other.
+`kv` joins the tree and the log. Neither knows the other.
 
 ```
  block:   0            1          2 ... 2+log_blocks-1      2+log_blocks ... the end
@@ -713,7 +721,7 @@ flowchart TD
     apply --> durable["wal.durable(lsn).await: DURABLE"]
     durable --> ok(["Ok(lsn)"])
     gate -- "no, and a checkpoint<br/>can release log" --> ckpt
-    gate -- "no, and it cannot:<br/>the batch is too large" --> full(["Log(Full) or Log(TooLarge)"])
+    gate -- "no, and it cannot:<br/>the batch is too large" --> full(["LogFull or BatchTooLarge"])
 ```
 
 | Rule | How it is kept |
@@ -792,7 +800,8 @@ way.
 
 The **store id** in the configuration must be new for every format. It
 is the log id, so the log of an earlier store on the same device is never
-replayed.
+replayed. `create` also clears the first block of the log, which guards
+against an earlier store with the same id (section 40).
 
 ### 10.5 Tests
 
@@ -1073,9 +1082,12 @@ time jumps: without that, a loop of sleeps would never let them run.
 
 ## 16. The allocation budget, counted
 
-`crates/bt-alloc-test` installs a counting global allocator and measures
-the store. It is a crate of its own because a global allocator needs
-`unsafe`, which the engine crates forbid.
+`tests/budget.rs` installs a counting global allocator
+and measures the store. A global allocator needs `unsafe`, so this one
+test allows it; the library, the examples and the other tests forbid
+it. Each file in `tests/` is a program of its own, so the allocator
+counts nothing else, and the file has one test function, so nothing
+runs beside the measurement.
 
 | Path | Allocations |
 |---|---|
@@ -1087,10 +1099,11 @@ A written key or value is encoded once into the batch, and then copied
 twice: from the batch into its page, and from the batch into the device
 buffer of its log unit. Reads copy nothing: the closure gets slices that lie in the page.
 
-## 17. `bt-uring`: a device on io_uring
+## 17. `uring`: a device on io_uring
 
-`bt_uring::UringDevice` puts a file or a block device behind an
-io_uring. It is the backend for real use on Linux.
+`btree_kv::uring::UringDevice` puts a file or a block device behind an
+io_uring. It is the backend for real use on Linux, behind the feature
+`uring`.
 
 ```
  read_at / write_at / sync
@@ -1107,19 +1120,21 @@ io_uring. It is the backend for real use on Linux.
 | Driving the ring | Every poll of a call after its first submits and takes completions, so an executor that polls in a loop needs nothing more. An executor that sleeps until a waker fires calls `UringDevice::wait` when it has nothing to run; one that never sleeps may call `UringDevice::poll` |
 | Durability | By default the file is opened without `O_DIRECT` and `sync` is an `fdatasync` through the ring. The engine calls it at its durability points. Direct I/O and the other modes: section 25 |
 
-This is the one engine crate with `unsafe`: where the request that points
-into the buffer is put in the ring, in the aligned buffer of section 25,
-in the arena of section 28 and where it is registered, and in the
-`posix_fadvise` call of `create_with`. It does not use the workspace
-lints.
+This is the one module of the engine with `unsafe`: where the request
+that points into the buffer is put in the ring, in the aligned buffer of
+section 25, in the arena of section 28 and where it is registered, and in
+the `posix_fadvise` call of `create_with`. Without the feature `uring`,
+`lib.rs` forbids `unsafe` in the whole crate. With it, `unsafe` is denied
+everywhere but in this module, which also denies an unsafe operation
+outside an `unsafe` block, even inside an `unsafe fn`.
 
 Tests: read back and reopen; 600 tasks in flight on a ring of 256
 entries; a dropped call; and the store itself, run and recovered on a
-file through io_uring.
+file through io_uring (`tests/uring.rs`, with only the public API).
 
 ## 18. Write cost, measured
 
-`cargo run --release -p bt-kv --example bench` runs the shape of the
+`cargo run --release --example bench` runs the shape of the
 requirement note's runs: 200,000 objects of three records each (one per
 "kind", so they sit in three parts of the tree), 8 KiB pages, eight tasks
 committing, the background task making checkpoints. One commit changes
@@ -1350,8 +1365,8 @@ The benchmark now reports "chains not folded": 0 in every run.
 
 ## 22. Leaf deltas: the cap as a setting, and what it buys (17d)
 
-`delta_cap` is now a field of `bt_kv::Config` too, and the store hands it
-to its tree. 0 turns leaf deltas off. `bt_tree::Config::DEFAULT` and the
+`delta_cap` is now a field of `btree_kv::Config` too, and the store hands it
+to its tree. 0 turns leaf deltas off. The tree's `Config::DEFAULT` and the
 benchmark keep 16 MiB, the value ceph-rust uses per tree.
 
 ### 22.1 The benchmark with three caps
@@ -1639,7 +1654,7 @@ cap 64 MiB): create 1339 to 1317, uniform overwrite in the cache 3127 to
 2960, with a quarter cache 4054 to 3780. Prefixes pay with long keys, not
 with these.
 
-## 25. Direct I/O in `bt-uring` (20a)
+## 25. Direct I/O in `uring` (20a)
 
 ```
  buffered (default)                      direct (Options::direct)
@@ -1688,8 +1703,8 @@ whole sectors, are refused.
 ## 26. Buffers to and from `bytes` (21)
 
 A caller between a network and the device wants to pass data on without
-copying it. Behind the feature `bytes` (off by default, in `bt-io` and
-`bt-uring`), as in ceph-rust:
+copying it. Behind the feature `bytes` (off by default, in `io` and
+`uring`), as in ceph-rust:
 
 | Call | Meaning |
 |---|---|
@@ -1699,7 +1714,7 @@ copying it. Behind the feature `bytes` (off by default, in `bt-io` and
 | Buffer | `into_shared` | `view` |
 |---|---|---|
 | `Vec<u8>` (simulated device, file device) | No copy | `None`: a `Vec` must own its memory |
-| `AlignedBuf` (`bt-uring`) | No copy: the bytes own the buffer | No copy, if the bytes are whole blocks at an aligned address. Bytes that came from `into_shared` of an `AlignedBuf` are |
+| `AlignedBuf` (`uring`) | No copy: the bytes own the buffer | No copy, if the bytes are whole blocks at an aligned address. Bytes that came from `into_shared` of an `AlignedBuf` are |
 | Any other buffer type | The default: one copy | The default: `None` |
 
 **A view is never written.** Shared bytes have other readers. So a view
@@ -1719,12 +1734,12 @@ blocks give `None`. CI runs lints and tests with the feature on and off.
 ## 27. The benchmark on a real device (22)
 
 The benchmark of section 18 is now one piece of code for any device and
-any executor (`crates/bt-kv/examples/common`), with two front ends:
+any executor (`examples/common`), with two front ends:
 
 | Example | Device | Executor | Updates per second mean |
 |---|---|---|---|
-| `cargo run --release -p bt-kv --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
-| `cargo run --release -p bt-uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB, or `BT_STORE_GB`) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
+| `cargo run --release --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
+| `cargo run --release --features uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB, or `BT_STORE_GB`) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
 
 Two things the real front end needed:
 
@@ -1749,7 +1764,7 @@ its cost grows with the square of the tree. It is a tool for tests, and
 the benchmark no longer calls it. (Section 33 made it load pages as it
 goes.)
 
-## 28. A registered arena in `bt-uring` (20b)
+## 28. A registered arena in `uring` (20b)
 
 With direct I/O the kernel must hold the pages of a buffer while a
 request uses it. For a plain buffer it looks them up and pins them at
@@ -1779,7 +1794,7 @@ is not in it (`crates/nvme/src/kdev.rs`).
 | A view of shared bytes (section 26) | Plain request |
 | `into_shared` of a piece | No copy; the piece goes back to the arena when the last owner drops the bytes |
 | A buffer that lives longer than its device | Fine: every piece holds the arena |
-| The kernel refuses to register (`RLIMIT_MEMLOCK`) | The device works without an arena; `arena_registered()` says so |
+| The kernel refuses to register (`RLIMIT_MEMLOCK`) | The device works without an arena; `arena_registered()` says so. All tests of one process share the limit, and the memory of a closed ring may come back a little later, so a test of the arena tries again for up to a second and is skipped if the kernel still refuses |
 | Across threads | A ring is used by one thread, and each device has its own arena. The arena's bookkeeping is behind a mutex only so that shared bytes of a piece may be dropped on another thread |
 
 `fixed_requests()` counts the requests that went the fixed way.
@@ -1997,7 +2012,7 @@ the checkpoints) costs 16.7 µs of CPU. The profile is flat:
 | 1.2 | 7% | `memcpy`, `memset`, `memcmp` |
 | 1.1 | 7% | `malloc` and `free` |
 | 0.5 | 3% | The log |
-| 0.5 | 3% | `bt-uring` in user space |
+| 0.5 | 3% | `uring` in user space |
 | 0.4 | 2% | Hashing that is left (`std`) |
 | 1.4 | 8% | The rest |
 
@@ -2023,10 +2038,10 @@ It creates 200 000 small objects and then sends transactions to random
 objects, 64 at a time. One transaction writes 4 KiB of data, two
 attributes, a log key and a trim. The cache holds the whole tree. The
 store wants 4 KiB sectors, so it ran on a loop device with direct I/O
-over the drive; the `bt-kv` profile of 31.2 was taken on the same loop
+over the drive; the `kv` profile of 31.2 was taken on the same loop
 device.
 
-| | `bt-kv` (`bench_uring`) | ceph-rust store (`cold4k:64`) |
+| | `kv` (`bench_uring`) | ceph-rust store (`cold4k:64`) |
 |---|---|---|
 | What one operation is | 3 puts of 200 B values | A 4 KiB data write, 2 attributes, a log key, a trim |
 | Operations per second, cache holds the tree | 49 K uniform, 115 K skewed | 37 K to 40 K uniform |
@@ -2069,7 +2084,7 @@ allocations in the commit path, and the freeze.
 
 The table in 31.3 compares two different operations. For a fair
 comparison both engines must do the same calls. The part of ceph-rust
-that matches `bt-kv` is one **shard**: a tree, a log and checkpoints
+that matches `kv` is one **shard**: a tree, a log and checkpoints
 behind `Shard::submit` (puts and deletes), `Shard::get` and
 `Shard::poll`, with no object layer above. `bench/ceph-rust/kv.rs` adds
 a mode to ceph-rust's tool that drives one shard with the workload of
@@ -2088,7 +2103,7 @@ on the drive set to write-through.
 
 **Three puts of 200-byte values** (our usual benchmark):
 
-| Run | Cache | `bt-kv` txn/s | ceph-rust txn/s | `bt-kv` B written / txn | ceph-rust B written / txn |
+| Run | Cache | `kv` txn/s | ceph-rust txn/s | `kv` B written / txn | ceph-rust B written / txn |
 |---|---|---|---|---|---|
 | Create | larger than the tree | 206 K | 399 K to 532 K | 2 040 | 1 504 |
 | Overwrite, uniform | larger than the tree | 47 K | 74 K | 9 646 | 5 178 |
@@ -2103,7 +2118,7 @@ shape was traced with `bpftrace` from ceph-rust's store benchmark with
 its data write turned off: keys of 88, 11, 17, 10 and 34 bytes, values of
 251, 33 and 181 bytes, a log of changes for each of 32 groups.
 
-| Run | Cache | `bt-kv` txn/s | ceph-rust txn/s | `bt-kv` B written / txn | ceph-rust B written / txn |
+| Run | Cache | `kv` txn/s | ceph-rust txn/s | `kv` B written / txn | ceph-rust B written / txn |
 |---|---|---|---|---|---|
 | Create | larger than the tree | 138 K | 193 K to 222 K | 1 510 | 1 496 |
 | Overwrite, uniform | larger than the tree | 66 K | 72 K | 4 760 | 2 919 |
@@ -2279,7 +2294,7 @@ A create run of a million objects on each engine
 (`BT_CREATE_ONLY=1 BT_OBJECTS=1000000`, `--kv --nobj 1000000`): one
 transaction cost us 4.6 µs of CPU and ceph-rust 2.4 µs.
 
-| µs per transaction | `bt-kv` | ceph-rust |
+| µs per transaction | `kv` | ceph-rust |
 |---|---|---|
 | Kernel | 1.72 | 0.53 |
 | Tree: search and insert in pages | 0.86 | 0.57 |
@@ -2525,7 +2540,7 @@ changed.
 | Every request called the kernel in the poll that started it | 18% to 25% was the kernel | That poll no longer calls the kernel. The requests of all tasks that run before the executor waits go to it in one call |
 | A delta entry was built in a vector that grew as it was filled | 5% in `malloc` and `realloc` | It is built in a buffer the core keeps, and copied once at its size |
 | The queue of chains to fold asked for the age of every chain, a look-up the order by length does not use | 12% with a small cache, where there are a hundred freezes a second | The order by length looks at each chain and at nothing else |
-| A buffer was cleared and then filled by a read | 4% with a small cache | `Device::alloc_for_read`: a buffer whose content is not defined. `bt-uring` hands a piece of its arena out again without clearing it |
+| A buffer was cleared and then filled by a read | 4% with a small cache | `Device::alloc_for_read`: a buffer whose content is not defined. `uring` hands a piece of its arena out again without clearing it |
 
 ### 35.1 The way of the prepare phase is used again
 
@@ -2743,7 +2758,7 @@ will be a bit here, and old code will refuse the store instead of
 reading it wrong.
 
 The tree keeps its own word because it does not know the superblock:
-that belongs to `bt-kv` (section 36.3).
+that belongs to `kv` (section 36.3).
 
 Tests: slots of versions 1, 2 and 4 and slots with a feature bit are
 refused; the room after the header is not looked at.
@@ -3051,3 +3066,140 @@ open.
 
 The benchmark takes `BT_LOG_MB`, `BT_CKPT_SECS`, `BT_CKPT_LOG_PCT` and
 `BT_CKPT_DIRTY_PCT`.
+
+## 39. One crate, and what it makes public
+
+The four layers are modules of one crate, `btree-kv` (section 1, and
+`plan.md` section 2). Inside one crate, an item that `kv` needs from
+`tree` can be `pub(crate)`. So the public API is only what a caller of
+the store uses, and only that is a promise once the crate is published.
+
+### 39.1 The paths
+
+| Path | Public | What is there |
+|---|---|---|
+| `btree_kv::{Store, Config, Error, Result, WriteBatch, ScanCursor, Stats, Lsn}` | Yes | The store and the types of its calls |
+| `btree_kv::io` | Yes | `Device`, `Clock`, `IoBuf`, `Geometry`, `IoResult`, `Error`, `Result`, `file::FileDevice` |
+| `btree_kv::sim` | Yes | The simulated device, clock and executor: the module `io::sim` |
+| `btree_kv::uring` | With the feature `uring` | `UringDevice` |
+| `kv`, `tree`, `wal` | No | |
+
+`Slice`, `Event`, `crc32c` and `file::fill` of `io` are for the layers
+above, so they are `pub(crate)`. Methods of the tree and the log that
+only tests call are `#[cfg(test)]`. `WriteBatch` keeps `as_bytes`, whose length is the size
+of the batch; `into_bytes` and `ops` are for the store only.
+
+A re-export at the root is one more way for a lower layer to name a
+higher one: `crate::Error` in `tree` is `kv::Error`, and it compiles.
+`tests/layers.rs` reads the re-exports of `lib.rs`, and counts a path
+from the crate root as naming the layer its item comes from. A chain of
+`super::` that climbs to the root counts as `crate::`, and a `use` over
+several lines is read as one.
+
+### 39.2 One error type
+
+`Error` was `Tree(tree::Error)`, `Log(wal::Error)` and four variants of
+its own, so a caller had to know the layers to match it. It is now one
+flat enum, with a variant for each thing a caller can act on:
+
+| Inside | `Error` |
+|---|---|
+| tree: `KeyTooLong`, `EntryTooLarge`, `BatchTooLarge`, `NoSpace`, `Corrupt`, `Io`, `BadConfig`, `Poisoned` | The same name |
+| tree: `BadBatch` at a commit | `BadBatch`: a put inside an earlier range delete of the batch, or two range deletes that overlap |
+| tree: `BadBatch` in replay | `Corrupt`: the record was a good batch when it was logged |
+| tree: `BatchTooLarge` in replay | `BadConfig`: the cache is smaller than when the batch was committed (section 40) |
+| log: `Full` | `LogFull`: the batch does not fit even after a checkpoint |
+| log: `TooLarge` | `BatchTooLarge` |
+| log: `BadDevice` | `BadConfig` |
+| log: `Io` | `Io` |
+
+The enums inside stay. Each layer reports in its own words, and only
+`kv` turns them into `Error`.
+
+### 39.3 Room to grow
+
+`Error`, `io::Error`, `Config` and `Stats` are `#[non_exhaustive]`: a
+minor release may add a variant or a field. Outside the crate, a `match`
+on an error needs a `_` arm, and a `Config` starts from
+`Config::default()`:
+
+| Field | Default |
+|---|---|
+| `page_size` | 8192 |
+| `cache_pages` | 1024 |
+| `delta_cap` | 16 MiB |
+| `log_blocks` | 1024 |
+| `id` | 1; set your own for each format of a device |
+| `checkpoint_interval` | 5 s |
+| `checkpoint_log_percent` | `Config::LOG_SHARE`, 50 |
+| `checkpoint_dirty_percent` | `Config::DIRTY_SHARE`, 25 |
+
+These are the values of the first program in `getting-started.md`.
+
+Test: a batch that breaks a rule of batches fails with `BadBatch`,
+changes nothing and is not logged; each error inside maps as in the
+table of 39.2; `tests/uring.rs` and `tests/budget.rs` use only the paths
+at the root.
+
+## 40. Two errors at open
+
+Both were found by a review of section 39.
+
+### 40.1 A store formatted again with the same id
+
+Replay of a new store starts at `Position::START`: block 0 of the ring,
+LSN 1, previous checksum 0. `Wal::create` wrote nothing. So when a store
+was formatted again with the same `id` and opened before its first
+commit, the first unit of the old log matched, and its records came
+back. With `Config::default()` every store has `id` 1, which made this
+likely.
+
+| Step of `Store::create` | Now |
+|---|---|
+| 1. The log | `Wal::create` writes block 0 of the ring with zeroes and syncs |
+| 2. The tree | Its first checkpoint, then the store's: "nothing to replay" |
+| 3. The superblock | Its copy, then block 0, each with a sync |
+
+Block 0 is the only one to clear. Every later unit must carry the
+checksum of the unit before it, and a unit of the old log does not
+carry the checksum of a unit of the new one. The `id` stays: it is a
+second guard, and the one that tells logs apart in the middle of the
+ring.
+
+### 40.2 A log that a smaller cache cannot replay
+
+`cache_pages` may change from one open to the next. A batch that touched
+more pages than half of a smaller cache was committed with the larger
+one; replay with the smaller one is refused with `BatchTooLarge`, whose
+advice ("make it smaller") the caller cannot follow for a batch already
+in the log. In replay it is now `BadConfig`, saying the cache is too
+small to replay the log. Opening with the earlier cache works.
+
+Test: a store created again with the same id has none of the old
+store's records, both in the log alone and in the store; a log written
+with a large cache and opened with 64 pages is `BadConfig`, and opens
+with the cache it was written with.
+
+## 41. What goes to crates.io
+
+The crate sits at the root of the repository (`plan.md` section 2).
+What a release uploads, and what tells a user about it:
+
+| Item | Where | Why |
+|---|---|---|
+| The package | `include` in `Cargo.toml`: `src/`, `tests/`, `examples/`, `README.md`, `CHANGELOG.md`, the licenses | `docs/` holds diagrams and plans; nothing builds from them |
+| Crate docs | `README.md`, which `lib.rs` includes with `include_str!`, then a table of paths and one of the layers | One text for GitHub, crates.io and docs.rs. Its example is a doctest, so `cargo test` keeps it compiling. Its links are absolute: relative ones break on docs.rs |
+| docs.rs | `all-features = true`, one Linux target | It documents `uring` too |
+| Versions | `CHANGELOG.md`, with a `Format:` line for each release | The on-disk format has its own version (`SB_VERSION`, now 2). A new format is a breaking release, and `Store::open` refuses a store of another format |
+| Oldest Rust | `rust-version = "1.88"` | `if let` chains (1.88), `get_disjoint_mut` (1.86), `is_multiple_of` (1.87). The plan said 1.85, the first with edition 2024; the code already needed more |
+| Search | Keywords `btree`, `key-value`, `storage`, `async`, `io-uring`; categories database implementations, data structures, asynchronous | |
+
+Clippy's `incompatible_msrv` lint reads `rust-version` and flags a call
+into the standard library that is newer. A newer language feature shows
+only in a build with 1.88 itself.
+
+Test: the README example runs as a doctest in every `cargo test`;
+`cargo doc` has no warnings with and without features; 1.88 builds
+every target with every feature. CI runs `cargo publish --dry-run`,
+which builds the package from its own files, so a file that `include`
+leaves out fails there and not at the release.

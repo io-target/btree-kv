@@ -18,35 +18,52 @@ the rest, with open questions for the project owner.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings   # with the feature `bytes`; CI runs both
+cargo clippy --workspace --all-targets --all-features -- -D warnings   # with the features `bytes` and `uring`; CI runs both
 cargo test --workspace --all-features
-cargo test -p bt-io a_crash_tears        # one test, by a part of its name
-cargo run --release -p bt-kv --example bench
-cargo run --release -p bt-uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
+cargo publish --dry-run                     # packages the crate and builds it from the package; uploads nothing
+cargo test a_crash_tears        # one test, by a part of its name
+cargo run --release --example bench
+cargo run --release --features uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
-CI (`.github/workflows/ci.yml`) runs the first five. All must pass
-before a commit.
+CI (`.github/workflows/ci.yml`) runs the first six. All must pass
+before a commit; until the change is committed, the dry run needs
+`--allow-dirty`.
 
 ## Architecture
 
-One Cargo workspace, four crates. The split is the main design constraint:
+The engine is one crate, `btree-kv` (the one to publish on crates.io), at
+the root of the repository, with one module per layer. The layering is
+the main design constraint:
 
-| Crate | Job | May depend on |
+| Module | Job | May name |
 |---|---|---|
-| `bt-io` | `Device` and `Clock` traits, the buffer trait, device-slice adapter, simulated device | nothing |
-| `bt-wal` | A ring of opaque records on a device region | `bt-io` |
-| `bt-tree` | Pages, page cache, the seven operations, checkpoint images | `bt-io` |
-| `bt-kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
+| `io` | `Device` and `Clock` traits, the buffer trait, device-slice adapter, simulated device | nothing |
+| `wal` | A ring of opaque records on a device region | `io` |
+| `tree` | Pages, page cache, the seven operations, checkpoint images | `io` |
+| `kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
+| `uring` | A `Device` on io_uring; only with the feature `uring` (Linux) | `io`; no layer names it |
 
-Two more crates sit outside that split and do not use the workspace lints,
-because each needs `unsafe`: `bt-uring` (the io_uring device) and
-`bt-alloc-test` (tests with a counting global allocator).
+`tests/layers.rs` fails if a layer names one above it,
+also through a re-export at the crate root: `crate::Error` is `kv`'s.
 
-Inside `bt-tree`, `core.rs` holds every step that does not wait and
+Public: the store's types at the crate root (`Store`, `Config`, `Error`,
+...), and the modules `io`, `sim` and `uring`. `kv`, `tree` and `wal` are
+private, so an item one layer needs from another is `pub(crate)` or `pub`
+inside a private module, never a promise to callers.
+
+`uring` is the one module with `unsafe`. Without the feature, `lib.rs`
+forbids `unsafe` in the whole crate; with it, `unsafe` is denied
+everywhere else. Its tests run only in the `--all-features` commands.
+
+One integration test allows `unsafe`: `tests/budget.rs`, the allocation
+budget, because a counting global allocator needs it. Each file in
+`tests/` is a program of its own, so the allocator counts only that test.
+
+Inside `tree`, `core.rs` holds every step that does not wait and
 `tree.rs` is the async layer that loads pages and runs a step again.
 
-`bt-tree` must not know that `bt-wal` exists. Only `bt-kv` knows the order
+`tree` must not know that `wal` exists. Only `kv` knows the order
 in which the tree and the log are written.
 
 ## Rules that span the whole code base
@@ -77,8 +94,10 @@ These come from `docs/plan.md` and must hold in every commit:
 - **Keep sharing possible later.** One tree per thread today. Pages are
   reached through a handle, and no thread-bound types (`Rc`, ...) appear in
   public signatures.
-- `#![forbid(unsafe_code)]` in the base crates; Rust 2024 on current stable;
-  few, small dependencies.
+- `#![forbid(unsafe_code)]` in `btree-kv` without the feature `uring`, and
+  `unsafe` only in the `uring` module with it; its examples and integration
+  tests forbid it too, all but `tests/budget.rs`. Rust 2024, and
+  `rust-version` (1.88) must still build it; few, small dependencies.
 
 ## How work is done here
 
@@ -91,6 +110,12 @@ These come from `docs/plan.md` and must hold in every commit:
   If a decision in `docs/plan.md` changes, change the plan too.
 - **Doc style:** simple English, short paragraphs, tables and diagrams
   before prose.
+- **`README.md` is the crate docs** (`lib.rs` includes it), on GitHub,
+  crates.io and docs.rs. Its example is a doctest, and its links are
+  absolute. **`CHANGELOG.md`** gets a line for each change a caller
+  sees. A change to the on-disk format bumps `SB_VERSION`, says so in
+  the changelog, and makes the next release a breaking one with a new
+  `Format:` line.
 - **Commit messages: no Claude tag.** Never add a `Co-Authored-By: Claude ...`
   trailer, a "Generated with Claude Code" line, or any other Claude or AI
   attribution to a commit message or pull request in this repository. This

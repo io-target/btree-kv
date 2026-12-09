@@ -113,14 +113,14 @@ start a checkpoint were in this table; they are settings now (3.1,
 
 | Constant | Now | In | What other engines do |
 |---|---|---|---|
-| A commit waits when this share is dirty | 1/2 | `bt-kv` | |
-| A leaf is thin below | 1/3 of a page | `bt-tree` | InnoDB merges below 50%; PostgreSQL never merges |
-| Two leaves merge if they fit in | 65% of a page | `bt-tree` | |
-| A delta entry is at most | 1/4 page | `bt-tree` | FAST'22: a byte cap of 25% to 50% of the page |
-| A chain is at most | 1/2 page | `bt-tree` | The same |
-| Chains are folded above | 75% of the cap | `bt-tree` | |
-| A log unit is at most | 64 blocks | `bt-wal` | |
-| A commit waits for other commits | Never | `bt-wal` | PostgreSQL `commit_delay`; Bf-tree waits 1 ms |
+| A commit waits when this share is dirty | 1/2 | `kv` | |
+| A leaf is thin below | 1/3 of a page | `tree` | InnoDB merges below 50%; PostgreSQL never merges |
+| Two leaves merge if they fit in | 65% of a page | `tree` | |
+| A delta entry is at most | 1/4 page | `tree` | FAST'22: a byte cap of 25% to 50% of the page |
+| A chain is at most | 1/2 page | `tree` | The same |
+| Chains are folded above | 75% of the cap | `tree` | |
+| A log unit is at most | 64 blocks | `wal` | |
+| A commit waits for other commits | Never | `wal` | PostgreSQL `commit_delay`; Bf-tree waits 1 ms |
 
 ## 4. A more generic on-disk format (format 2)
 

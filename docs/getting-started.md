@@ -1,6 +1,6 @@
 # Getting started
 
-How to build the workspace, run a first program, and use the API.
+How to build the crate, run a first program, and use the API.
 For the big picture see [`architecture.md`](architecture.md).
 
 ## Contents
@@ -16,7 +16,7 @@ For the big picture see [`architecture.md`](architecture.md).
 - [6. Configuration](#6-configuration)
   - [6.1 The fields](#61-the-fields)
   - [6.2 When a checkpoint happens](#62-when-a-checkpoint-happens)
-- [7. A real drive: `bt-uring`](#7-a-real-drive-bt-uring)
+- [7. A real drive: the feature `uring`](#7-a-real-drive-the-feature-uring)
   - [7.1 Open a drive](#71-open-a-drive)
   - [7.2 How a write becomes durable](#72-how-a-write-becomes-durable)
   - [7.3 A store in a file](#73-a-store-in-a-file)
@@ -26,17 +26,18 @@ For the big picture see [`architecture.md`](architecture.md).
 
 ## 1. Build and test
 
-You need current stable Rust (2024 edition). `bt-uring` needs Linux.
+You need Rust 1.88 or newer (2024 edition). The feature `uring` needs Linux.
 
 | Task | Command |
 |---|---|
 | Format check | `cargo fmt --all --check` |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` |
 | All tests | `cargo test --workspace` |
-| The same with the feature `bytes` | `cargo test --workspace --all-features` |
-| One test, by part of its name | `cargo test -p bt-io a_crash_tears` |
-| Benchmark in memory | `cargo run --release -p bt-kv --example bench` |
-| Benchmark on a file or drive | `cargo run --release -p bt-uring --example bench_uring -- <path> [mode]` |
+| The same with the features `bytes` and `uring` (Linux) | `cargo test --workspace --all-features` |
+| What crates.io would get, built from the package | `cargo publish --dry-run` |
+| One test, by part of its name | `cargo test a_crash_tears` |
+| Benchmark in memory | `cargo run --release --example bench` |
+| Benchmark on a file or drive | `cargo run --release --features uring --example bench_uring -- <path> [mode]` |
 
 `bench_uring` **overwrites** `<path>`: 2 GiB from its start, or
 `BT_STORE_GB` gibibytes. A path that is missing is created. `mode` says
@@ -51,13 +52,15 @@ how a write becomes durable; an unknown mode panics.
 
 ## 2. Add it to your project
 
-The crates are not on crates.io yet. Use a git or path dependency:
+The engine is one crate, `btree-kv`, on crates.io from 0.1.0 on:
 
 ```toml
 [dependencies]
-bt-kv    = { git = "https://github.com/io-target/btree" }
-bt-io    = { git = "https://github.com/io-target/btree" }
-bt-uring = { git = "https://github.com/io-target/btree" }   # Linux, for real drives
+btree-kv = "0.1"
+# or, with the io_uring device for real drives (Linux):
+# btree-kv = { version = "0.1", features = ["uring"] }
+# or what is on main now:
+# btree-kv = { git = "https://github.com/io-target/btree" }
 ```
 
 ## 3. A first program
@@ -66,25 +69,17 @@ This runs on the simulated device, which is memory. Nothing else is
 needed: no runtime, no file.
 
 ```rust
-use bt_io::sim::{SimDevice, block_on};
-use bt_kv::{Config, ScanCursor, Store};
+use btree_kv::sim::{SimDevice, block_on};
+use btree_kv::{Config, ScanCursor, Store};
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::time::Duration;
 
-fn main() -> Result<(), bt_kv::Error> {
+fn main() -> btree_kv::Result<()> {
     // 64 MiB of 4 KiB blocks, in memory. Any `Device + Clone` works here.
     let dev = Rc::new(SimDevice::new(4096, 16384, 0));
-    let cfg = Config {
-        page_size: 8192,
-        cache_pages: 1024,
-        delta_cap: 16 << 20,
-        log_blocks: 1024,
-        id: 1,
-        checkpoint_interval: Duration::from_secs(5),
-        checkpoint_log_percent: Config::LOG_SHARE,
-        checkpoint_dirty_percent: Config::DIRTY_SHARE,
-    };
+    // 8 KiB pages, 8 MiB of cache, a log of 1024 blocks; see section 6
+    let mut cfg = Config::default();
+    cfg.id = 1; // new for every format of a device
 
     block_on(async {
         let store = Store::create(dev.clone(), cfg).await?;
@@ -117,7 +112,7 @@ fn main() -> Result<(), bt_kv::Error> {
             .await?;
 
         store.checkpoint().await?;
-        Ok::<_, bt_kv::Error>(())
+        Ok::<_, btree_kv::Error>(())
     })?;
 
     // "restart": open again and recover
@@ -131,7 +126,7 @@ fn main() -> Result<(), bt_kv::Error> {
 
 ## 4. The API in one table
 
-The main calls of `bt_kv::Store<D>`. Every call takes `&self`, so many
+The main calls of `btree_kv::Store<D>`. Every call takes `&self`, so many
 calls can be in flight on one thread.
 
 | Call | Meaning |
@@ -185,15 +180,20 @@ before `commit` returns.
 
 | Error | Meaning | What to do |
 |---|---|---|
-| `Tree(Corrupt(..))` | A page failed its checks | That call fails; other pages keep working |
+| `Corrupt(..)` from a read | A page failed its checks | That call fails; other pages keep working |
+| `Corrupt(..)` from `open` | A checkpoint or the log is damaged; the store does not open | Restore the device from a copy |
 | `Poisoned` | A device write failed earlier | Open the store again |
-| `Tree(KeyTooLong { .. })`, `Tree(EntryTooLarge { .. })` | Over the limits above | Split the value |
-| `Tree(BatchTooLarge)`, `Tree(BadBatch(..))` | The batch was refused; nothing changed | Make it smaller or fix it |
-| `Tree(NoSpace)` | The device is full | |
-| `Log(Full)`, `Log(TooLarge { .. })` | One batch is larger than the log, or one log unit, can ever hold | A smaller batch, or a larger `log_blocks` |
+| `KeyTooLong { .. }`, `EntryTooLarge { .. }` | Over the limits above | Split the value |
+| `BatchTooLarge` | The batch touches too many pages, or is larger than one log unit; nothing changed | A smaller batch |
+| `BadBatch(..)` | A put inside an earlier range delete of the batch, or two range deletes that overlap; nothing changed | Fix the batch |
+| `NoSpace` | The device is full | |
+| `LogFull` | The batch does not fit in the log even after a checkpoint | A smaller batch, or a larger `log_blocks` |
 | `NotAStore(..)` | The device holds no store, or one of another `id`, page size or log size | Check the device and the `Config` |
-| `BadConfig(..)`, `Tree(BadConfig(..))`, `Log(BadDevice(..))` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small | Fix the `Config` |
-| `Io(..)` | The device failed a call | |
+| `BadConfig(..)` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small; at `open`, also a cache too small to replay a batch of the log | Fix the `Config`; at `open`, the `cache_pages` the store was written with |
+| `Io(..)` | The device failed a call. A failed write (of a commit, `durable`, `apply_unlogged` or a checkpoint) poisons the store; a failed read fails only its own call | After a write: open the store again. After a read: try again |
+
+`Error` is one flat enum, and new variants may come in a minor release:
+keep a `_` arm when you match it.
 
 Nothing read from the device can make the engine panic.
 
@@ -201,20 +201,24 @@ Nothing read from the device can make the engine panic.
 
 ### 6.1 The fields
 
+Start from `Config::default()` and set the fields that differ. `Config`
+may get new fields in a minor release, so it cannot be written as a
+struct literal outside the crate.
+
 `page_size`, `log_blocks` and `id` are fixed when the device is
 formatted: an open with other values is refused. The other fields may
 change from one open to the next.
 
-| Field | Fixed at format? | Meaning | Hint |
-|---|---|---|---|
-| `page_size` | Yes | Bytes per tree page: a power of two, 4 to 32 KiB, whole device blocks | 8192 |
-| `log_blocks` | Yes | Device blocks of the log ring | Bounds recovery time |
-| `id` | Yes | A number that is new for every format of the device | So an old log is never replayed |
-| `cache_pages` | No | Most pages kept in memory, at least 64 | Size it to your memory |
-| `delta_cap` | No | Most bytes of leaf delta chains in memory; 0 turns leaf deltas off | 16 MiB and up |
-| `checkpoint_interval` | No | `run` makes a checkpoint after this time if something changed | 5 s |
-| `checkpoint_log_percent` | No | `run` makes a checkpoint when this share of the log is in use, 1 to 100 | `Config::LOG_SHARE`, 50 |
-| `checkpoint_dirty_percent` | No | ... or when this share of the cache is dirty pages, 1 to 50 | `Config::DIRTY_SHARE`, 25 |
+| Field | Fixed at format? | Meaning | Default | Hint |
+|---|---|---|---|---|
+| `page_size` | Yes | Bytes per tree page: a power of two, 4 to 32 KiB, whole device blocks | 8192 | |
+| `log_blocks` | Yes | Device blocks of the log ring | 1024 | Bounds recovery time |
+| `id` | Yes | A number that is new for every format of the device | 1 | Set your own: it tells the log of this store from the log of an earlier one |
+| `cache_pages` | No | Most pages kept in memory, at least 64 | 1024 | Size it to your memory |
+| `delta_cap` | No | Most bytes of leaf delta chains in memory; 0 turns leaf deltas off | 16 MiB | 16 MiB and up |
+| `checkpoint_interval` | No | `run` makes a checkpoint after this time if something changed | 5 s | |
+| `checkpoint_log_percent` | No | `run` makes a checkpoint when this share of the log is in use, 1 to 100 | `Config::LOG_SHARE`, 50 | |
+| `checkpoint_dirty_percent` | No | ... or when this share of the cache is dirty pages, 1 to 50 | `Config::DIRTY_SHARE`, 25 | |
 
 ### 6.2 When a checkpoint happens
 
@@ -242,13 +246,13 @@ flowchart TD
 A store works without `run`: a commit that must wait makes the
 checkpoint itself, only later than `run` would.
 
-## 7. A real drive: `bt-uring`
+## 7. A real drive: the feature `uring`
 
 ### 7.1 Open a drive
 
 ```rust
-use bt_kv::{Error, Store};
-use bt_uring::{Durability, Options, UringDevice};
+use btree_kv::{Error, Store};
+use btree_kv::uring::{Durability, Options, UringDevice};
 use std::rc::Rc;
 
 let opts = Options { direct: true, durability: Durability::Sync, arena: 0 };
@@ -282,11 +286,11 @@ yourself must be written once too; `fallocate` is not enough.
 
 You bring the executor. One that sleeps calls `UringDevice::wait` when it
 has nothing to run; one that never sleeps calls `UringDevice::poll`.
-`crates/bt-uring/examples/bench_uring.rs` holds a small one to copy from.
+`examples/bench_uring.rs` holds a small one to copy from.
 
 ## 8. Your own device
 
-Implement two traits from `bt-io` and the whole engine runs on it.
+Implement two traits from `io` and the whole engine runs on it.
 
 ```rust
 pub trait Device {
@@ -305,7 +309,7 @@ pub trait Clock {
 }
 ```
 
-The plain file device in `crates/bt-io/src/file.rs` is about 100 lines
+The plain file device in `src/io/file.rs` is about 100 lines
 without its tests and is the reference to start from.
 
 ## 9. Benchmark knobs

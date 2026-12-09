@@ -36,7 +36,7 @@ store.get_with(b"fruit/apple", |v| v.len()).await?;   // zero copy
 | Zero-copy reads | A read hands you a slice that lies in the cached page |
 | Crash safety you can check | Every write point is a tested crash point, on a simulated device |
 | Low write cost | Logical log, group commit, leaf deltas, key prefix compression |
-| Code you can read | About 13,000 lines of Rust, `unsafe` forbidden in the engine crates |
+| Code you can read | About 13,000 lines of Rust; `unsafe` only in the io_uring device |
 
 ## Features
 
@@ -54,19 +54,23 @@ store.get_with(b"fruit/apple", |v| v.len()).await?;   // zero copy
 
 ## Architecture at a glance
 
-![Five layers: caller, bt-kv, bt-tree beside bt-wal, bt-io, backends](diagrams/framework.png)
+![Five layers: caller, kv, tree beside wal, io, backends](diagrams/framework.png)
 
-| Crate | Job | Depends on |
+The engine is one crate, `btree-kv`, with one module per layer:
+
+| Module | Job | Depends on |
 |---|---|---|
-| `bt-io` | `Device` and `Clock` traits, simulated device, file device | nothing |
-| `bt-wal` | A ring of opaque log records | `bt-io` |
-| `bt-tree` | Pages, page cache, tree operations, checkpoints | `bt-io` |
-| `bt-kv` | The store: commit, checkpoint, recovery, hooks | all three |
-| `bt-uring` | A `Device` on io_uring (Linux) | `bt-io` |
-| `bt-alloc-test` | Tests that count heap allocations | test only |
+| `io` | `Device` and `Clock` traits, simulated device, file device | nothing |
+| `wal` | A ring of opaque log records | `io` |
+| `tree` | Pages, page cache, tree operations, checkpoints | `io` |
+| `kv` | The store: commit, checkpoint, recovery, hooks | all three |
+| `uring` | A `Device` on io_uring; the feature `uring` (Linux) | `io` |
 
-The tree does not know the log exists. Only `bt-kv` knows the order in
-which the two are written.
+One of its tests counts heap allocations: `tests/budget.rs`, with a
+counting global allocator.
+
+The tree does not know the log exists. Only `kv` knows the order in
+which the two are written. A test checks that no layer names one above it.
 
 ## Status
 
@@ -105,6 +109,7 @@ single changes on top of these.
 | Read this | To learn | Time |
 |---|---|---|
 | [`getting-started.md`](getting-started.md) | Build, test, a first program, the API, configuration | 10 min |
+| [`../CHANGELOG.md`](../CHANGELOG.md) | What each release changed, and the on-disk format it reads | 2 min |
 | [`architecture.md`](architecture.md) | Crates, on-disk layout, how a commit, checkpoint and recovery flow | 15 min |
 | [`disk-format.md`](disk-format.md) | Every structure on the device, field by field, with a dumped store | 15 min |
 | [`code-map.md`](code-map.md) | Which file does what, and a reading order through the code | 15 min |

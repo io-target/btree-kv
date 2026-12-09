@@ -26,7 +26,7 @@ picture is in [`architecture.md`](architecture.md).
 - [5. The B+ tree](#5-the-b-tree)
   - [5.1 Root slot](#51-root-slot)
     - [5.1.1 Fields](#511-fields)
-    - [5.1.2 The meta that `bt-kv` stores](#512-the-meta-that-bt-kv-stores)
+    - [5.1.2 The meta that `kv` stores](#512-the-meta-that-kv-stores)
     - [5.1.3 Use cases](#513-use-cases)
   - [5.2 Tree page](#52-tree-page)
     - [5.2.1 Header (32 bytes)](#521-header-32-bytes)
@@ -66,9 +66,9 @@ picture is in [`architecture.md`](architecture.md).
 
 | Region | Where (blocks) | Unit | Owner |
 |---|---|---|---|
-| Superblock and its copy | 0 and 1 | 1 block each | `bt-kv` |
-| Log ring | `log_start` (2), `log_blocks` blocks | block | `bt-wal` |
-| Tree area | `tree_start` (`2 + log_blocks`) to the end | page | `bt-tree` |
+| Superblock and its copy | 0 and 1 | 1 block each | `kv` |
+| Log ring | `log_start` (2), `log_blocks` blocks | block | `wal` |
+| Tree area | `tree_start` (`2 + log_blocks`) to the end | page | `tree` |
 
 The superblock says where the log and the tree start. A new store puts
 them as shown.
@@ -90,19 +90,19 @@ log units and lies outside the tree area.
 
 | # | Structure | What it is | Region | Size | Magic | Code | Written |
 |---|---|---|---|---|---|---|---|
-| 2.2 | `ChildRef` | A reference: the address of a page and the checksum it must have | Inside pages and the root slot | 12 bytes | none | `bt-tree/src/page.rs` | With what holds it |
-| 3 | Superblock | Says that the device is a store, and how it was made | Blocks 0 and 1 | 128 bytes in 1 block, twice | `BTKV` | `bt-kv/src/lib.rs` | Once, at create |
-| 4 | Log unit | One write to the log ring: the batches that were committed together | Log ring | 1 to 64 blocks | `BTWU` | `bt-wal/src/lib.rs` | At each commit group |
-| 4.2 | Position | Where replay starts in the log | In the meta of the root slot | 20 bytes | none | `bt-wal/src/lib.rs` | With the root slot |
-| 4.3 | Batch | The operations of one commit | Inside a log record | Variable | none | `bt-tree/src/batch.rs` | With its unit |
-| 5.1 | Root slot | The entry point of a checkpoint. Two exist; the valid one with the greater number wins | Tree area, page 0 and 1 | 1 page | `BTRS` | `bt-tree/src/meta.rs` | Last write of a checkpoint |
-| 5.2 | Tree page: interior | Sorted keys, each with a reference to a child page. The root is one, unless the tree is a single leaf | Tree area, page 2 and up | 1 page | `0x5442`, the bytes `BT` | `bt-tree/src/page.rs` | At a checkpoint |
-| 5.2 | Tree page: leaf | The keys and values, sorted, with the shared start of the keys stored once | Tree area, page 2 and up | 1 page | `0x5442`, the bytes `BT` | `bt-tree/src/page.rs` | At a checkpoint |
-| 5.3 | Delta page | Small changes of many leaves, packed into one page in place of writing each leaf | Tree area, page 2 and up | 1 page | `BTDP` | `bt-tree/src/delta.rs` | At a checkpoint |
-| 5.3.2 | Delta entry | The changes of one leaf. It names the leaf version it applies to: its base | Inside a delta page | 24 bytes and its changes | none | `bt-tree/src/delta.rs` | With its delta page |
-| 5.3.4 | Delta directory page | A chain page. Each 20-byte entry names one delta page: the checkpoint that wrote it, its address, its checksum | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | When the set of delta pages changed |
-| 6.1 | Bitmap page | A chain page. One bit per page of the tree area: in use or free | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/meta.rs` | At the first checkpoint, and when the lists with the new one would be longer than the bitmap |
-| 6.2 | Change list page | A chain page. The bits that changed in each checkpoint since the whole bitmap was written | Tree area, page 2 and up | 1 page | `BTBM` | `bt-tree/src/core.rs` | At a checkpoint |
+| 2.2 | `ChildRef` | A reference: the address of a page and the checksum it must have | Inside pages and the root slot | 12 bytes | none | `tree/page.rs` | With what holds it |
+| 3 | Superblock | Says that the device is a store, and how it was made | Blocks 0 and 1 | 128 bytes in 1 block, twice | `BTKV` | `kv.rs` | Once, at create |
+| 4 | Log unit | One write to the log ring: the batches that were committed together | Log ring | 1 to 64 blocks | `BTWU` | `wal.rs` | At each commit group |
+| 4.2 | Position | Where replay starts in the log | In the meta of the root slot | 20 bytes | none | `wal.rs` | With the root slot |
+| 4.3 | Batch | The operations of one commit | Inside a log record | Variable | none | `tree/batch.rs` | With its unit |
+| 5.1 | Root slot | The entry point of a checkpoint. Two exist; the valid one with the greater number wins | Tree area, page 0 and 1 | 1 page | `BTRS` | `tree/meta.rs` | Last write of a checkpoint |
+| 5.2 | Tree page: interior | Sorted keys, each with a reference to a child page. The root is one, unless the tree is a single leaf | Tree area, page 2 and up | 1 page | `0x5442`, the bytes `BT` | `tree/page.rs` | At a checkpoint |
+| 5.2 | Tree page: leaf | The keys and values, sorted, with the shared start of the keys stored once | Tree area, page 2 and up | 1 page | `0x5442`, the bytes `BT` | `tree/page.rs` | At a checkpoint |
+| 5.3 | Delta page | Small changes of many leaves, packed into one page in place of writing each leaf | Tree area, page 2 and up | 1 page | `BTDP` | `tree/delta.rs` | At a checkpoint |
+| 5.3.2 | Delta entry | The changes of one leaf. It names the leaf version it applies to: its base | Inside a delta page | 24 bytes and its changes | none | `tree/delta.rs` | With its delta page |
+| 5.3.4 | Delta directory page | A chain page. Each 20-byte entry names one delta page: the checkpoint that wrote it, its address, its checksum | Tree area, page 2 and up | 1 page | `BTBM` | `tree/core.rs` | When the set of delta pages changed |
+| 6.1 | Bitmap page | A chain page. One bit per page of the tree area: in use or free | Tree area, page 2 and up | 1 page | `BTBM` | `tree/meta.rs` | At the first checkpoint, and when the lists with the new one would be longer than the bitmap |
+| 6.2 | Change list page | A chain page. The bits that changed in each checkpoint since the whole bitmap was written | Tree area, page 2 and up | 1 page | `BTBM` | `tree/core.rs` | At a checkpoint |
 
 The first column is the section of this file. A **chain page** names
 the next page of its chain: it holds what does not fit in one page
@@ -331,6 +331,7 @@ There is no checksum and no magic: the unit's checksum covers it.
 | One commit, in the log | `append` takes the record; `durable` writes one unit with it, then `sync` |
 | 40 commits at once | Records that arrive while a unit is being written go out together in the next unit: group commit |
 | Checkpoint done | `release(position)`: units before it are free. Nothing is written |
+| `Store::create` | Block 0 of the ring is written with zeroes and `sync`, before the tree and the superblock. A unit of an earlier store with the same id can then never be read as the first one; every later unit must carry the checksum of the one before |
 | Restart | Read the unit at the stored position; check magic, id, `first lsn`, `prev crc`, checksum; deliver its records; go to the next unit; stop at the first mismatch |
 | Crash in the middle of a unit write | Its checksum fails. Replay ends at the unit before: a prefix of what was appended |
 | Recovery | Each record with an LSN above the checkpoint's is decoded as a batch and applied through the same `apply` as a live commit |
@@ -420,9 +421,9 @@ Only version 3 is read. A slot of another version, or with a bit in
 **Feature bits.** A later change to the tree's format gets a bit in
 `incompat`. Code that does not know the bit refuses the store instead
 of reading it wrong. The superblock has such words too (section 3); the
-tree has its own because it can be used without `bt-kv`.
+tree has its own because it can be used without `kv`.
 
-#### 5.1.2 The meta that `bt-kv` stores
+#### 5.1.2 The meta that `kv` stores
 
 The tree does not look inside `meta`. The store keeps 28 bytes there:
 which log records the checkpoint already holds, and where replay starts.
@@ -655,7 +656,7 @@ What a caller sees on a full store:
 
 | Call | Result |
 |---|---|
-| `commit` | `Err(Tree(NoSpace))` |
+| `commit` | `Err(NoSpace)` |
 | Reads and scans | Work as before |
 | Deletes and range deletes | Need a few free pages too: a page that changes gets a new address first |
 | Delete data, then `checkpoint()`, then try again | The freed pages are usable, and commits go through |
@@ -882,7 +883,7 @@ applies LSN 42 again.
 ## 9. The same run, traced
 
 What the block layer sees. The run of section 8 was repeated on a
-block device (a loop device over a file in memory) through `bt-uring`
+block device (a loop device over a file in memory) through `uring`
 with direct I/O. Two things differ: there is one more checkpoint, which
 had nothing to write, and the last commit is a single put.
 Every request to the device was traced with `bpftrace` on
@@ -979,7 +980,7 @@ of a wrong read:
 
 | A later change | Where its bit goes |
 |---|---|
-| Something only `bt-kv` knows: the layout of the device, the log | A feature word of the superblock |
+| Something only `kv` knows: the layout of the device, the log | A feature word of the superblock |
 | Something of the tree: pages, references, chains | `incompat` of the root slot |
 | A longer superblock | `header_len`; the checksum covers that length |
 
@@ -988,4 +989,5 @@ It is `BT` now, like the start of every other magic. Those first stores
 are not read: a tree page with the old magic is `Corrupt`.
 
 A new store id at every format keeps a log of an earlier store on the
-same device from being replayed.
+same device from being replayed. `Store::create` also clears block 0 of
+the ring, so a format with the same id is safe too.
