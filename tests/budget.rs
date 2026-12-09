@@ -6,7 +6,7 @@
 //! The one file of the crate with `unsafe` outside `uring`: `GlobalAlloc` is an unsafe trait. The counting allocator
 //! counts only this test. Each file in `tests/` is a program of its own, and this one has one test function.
 
-// The workspace denies `unsafe`; a global allocator cannot be written without it.
+// `Cargo.toml` denies `unsafe`; a global allocator cannot be written without it.
 #![allow(unsafe_code)]
 
 use btree_kv::sim::{SimDevice, block_on};

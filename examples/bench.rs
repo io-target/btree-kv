@@ -5,7 +5,7 @@
 //! reads per update do not depend on the device. The same benchmark on a real drive: the example `bench_uring`, with
 //! the feature `uring`.
 //!
-//! `cargo run --release -p btree-kv --example bench`
+//! `cargo run --release --example bench`
 
 #![forbid(unsafe_code)]
 

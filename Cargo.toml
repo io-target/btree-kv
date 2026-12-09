@@ -1,17 +1,36 @@
-[workspace]
-resolver = "3"
-members = ["crates/btree-kv"]
-
-[workspace.package]
+[package]
+name = "btree-kv"
+description = "An embedded, async key-value store: a copy-on-write B+tree with a write-ahead log, generic over device and clock"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/io-target/btree"
+# What goes to crates.io: the code and the licenses. Not docs/ (diagrams), bench/ or the repo's tooling.
+include = ["/src/", "/tests/", "/examples/", "/LICENSE-*"]
 
-[workspace.lints.rust]
-# `deny`, not `forbid`: the `uring` module of btree-kv allows it. Its lib.rs forbids it when that feature is off.
+[lints.rust]
+# `deny`, not `forbid`: the `uring` module allows it, and so does tests/budget.rs. lib.rs forbids it when that
+# feature is off.
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
 
-[workspace.lints.clippy]
+[lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[features]
+# Conversions between device buffers and `bytes::Bytes` without a copy, for callers that pass data to and from a network.
+bytes = ["dep:bytes"]
+# `uring::UringDevice`, a device on io_uring (Linux only). The one part of the crate with `unsafe` code.
+uring = ["dep:io-uring", "dep:libc"]
+
+[dependencies]
+crc32c = "0.6.8"
+bytes = { version = "1.9", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7", optional = true }
+libc = { version = "0.2", optional = true }
+
+[[example]]
+name = "bench_uring"
+required-features = ["uring"]

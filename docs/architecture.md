@@ -58,7 +58,7 @@ graph TD
 
 The engine is one crate, `btree-kv`, with one module per layer. A solid
 arrow is a `use` from one module to another. There is none between `tree`
-and `wal`: `crates/btree-kv/tests/layers.rs` fails if a layer names one
+and `wal`: `tests/layers.rs` fails if a layer names one
 above it.
 
 A caller sees the store's types at the crate root (`btree_kv::Store`,
@@ -209,7 +209,7 @@ sequenceDiagram
     S-->>C: Ok(lsn)
 ```
 
-`commit` is `Store::commit_with` in `crates/btree-kv/src/kv.rs`. The gate
+`commit` is `Store::commit_with` in `src/kv.rs`. The gate
 is asked at the start of every try, so the first time before any page
 is loaded, and the last time in the very step that applies. A
 batch that the log can never hold fails with `LogFull` or

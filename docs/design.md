@@ -1081,7 +1081,7 @@ time jumps: without that, a loop of sleeps would never let them run.
 
 ## 16. The allocation budget, counted
 
-`crates/btree-kv/tests/budget.rs` installs a counting global allocator
+`tests/budget.rs` installs a counting global allocator
 and measures the store. A global allocator needs `unsafe`, so this one
 test allows it; the library, the examples and the other tests forbid
 it. Each file in `tests/` is a program of its own, so the allocator
@@ -1133,7 +1133,7 @@ file through io_uring (`tests/uring.rs`, with only the public API).
 
 ## 18. Write cost, measured
 
-`cargo run --release -p btree-kv --example bench` runs the shape of the
+`cargo run --release --example bench` runs the shape of the
 requirement note's runs: 200,000 objects of three records each (one per
 "kind", so they sit in three parts of the tree), 8 KiB pages, eight tasks
 committing, the background task making checkpoints. One commit changes
@@ -1733,12 +1733,12 @@ blocks give `None`. CI runs lints and tests with the feature on and off.
 ## 27. The benchmark on a real device (22)
 
 The benchmark of section 18 is now one piece of code for any device and
-any executor (`crates/btree-kv/examples/common`), with two front ends:
+any executor (`examples/common`), with two front ends:
 
 | Example | Device | Executor | Updates per second mean |
 |---|---|---|---|
-| `cargo run --release -p btree-kv --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
-| `cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB, or `BT_STORE_GB`) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
+| `cargo run --release --example bench` | Simulated, in memory | The test executor, which polls | CPU cost only |
+| `cargo run --release --features uring --example bench_uring -- <path> [buffered\|sync\|write-through\|fua]` | A file or block device through io_uring. **The path is overwritten** (2 GiB, or `BT_STORE_GB`) | Polls every task, and sleeps in `UringDevice::wait` when no task was woken | CPU and device |
 
 Two things the real front end needed:
 

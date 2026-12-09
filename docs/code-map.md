@@ -23,41 +23,39 @@ against the source.
 ## 1. The tree of files
 
 ```
- Cargo.toml                    the workspace: one crate, lints, edition 2024
- crates/
-   btree-kv/                   the engine: one crate, one module per layer
-     src/lib.rs                  the layers; the public API: Store, Config, Error ... at the root
-     src/io.rs                   I/O foundation, depends on nothing: re-exports
-     src/io/device.rs            Device, IoBuf, Geometry, Error
-     src/io/clock.rs             Clock
-     src/io/slice.rs             Slice: a block range as a device
-     src/io/event.rs             Event: "something changed, look again"
-     src/io/crc.rs               crc32c
-     src/io/file.rs              FileDevice: a plain file, blocking; fill
-     src/io/sim.rs               SimDevice, SimClock, Executor, Rng: the test harness
-     src/wal.rs                  Wal: the log ring
-     src/wal/tests.rs
-     src/tree.rs                 re-exports
-     src/tree/page.rs            the slotted page
-     src/tree/core.rs            Core: every step that does not wait
-     src/tree/core/scan.rs       Cursor, one scan step, predecessor
-     src/tree/tree.rs            Tree: the async layer
-     src/tree/batch.rs           Batch and its byte format
-     src/tree/delta.rs           leaf delta formats
-     src/tree/meta.rs            root slot and bitmap page formats
-     src/tree/alloc.rs           the page bitmap in memory
-     src/tree/addr.rs            hash map and set keyed by page address
-     src/tree/error.rs           Error
-     src/kv.rs                   Store: commit, checkpoint, recovery, run
-     src/kv/tests.rs
-     src/uring.rs                UringDevice, AlignedBuf, Options, Durability (feature `uring`)
-     tests/budget.rs             allocation counts, with a counting global allocator
-     tests/layers.rs             fails if a layer names one above it
-     tests/uring.rs              the store on a real file, through io_uring
-     examples/                   the benchmark: bench on the simulated device, bench_uring on a drive
- bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the workspace)
+ Cargo.toml                    the crate: features, lints, edition 2024, what goes to crates.io
+ src/lib.rs                    the layers; the public API: Store, Config, Error ... at the root
+ src/io.rs                     I/O foundation, depends on nothing: re-exports
+ src/io/device.rs              Device, IoBuf, Geometry, Error
+ src/io/clock.rs               Clock
+ src/io/slice.rs               Slice: a block range as a device
+ src/io/event.rs               Event: "something changed, look again"
+ src/io/crc.rs                 crc32c
+ src/io/file.rs                FileDevice: a plain file, blocking; fill
+ src/io/sim.rs                 SimDevice, SimClock, Executor, Rng: the test harness
+ src/wal.rs                    Wal: the log ring
+ src/wal/tests.rs
+ src/tree.rs                   re-exports
+ src/tree/page.rs              the slotted page
+ src/tree/core.rs              Core: every step that does not wait
+ src/tree/core/scan.rs         Cursor, one scan step, predecessor
+ src/tree/tree.rs              Tree: the async layer
+ src/tree/batch.rs             Batch and its byte format
+ src/tree/delta.rs             leaf delta formats
+ src/tree/meta.rs              root slot and bitmap page formats
+ src/tree/alloc.rs             the page bitmap in memory
+ src/tree/addr.rs              hash map and set keyed by page address
+ src/tree/error.rs             Error
+ src/kv.rs                     Store: commit, checkpoint, recovery, run
+ src/kv/tests.rs
+ src/uring.rs                  UringDevice, AlignedBuf, Options, Durability (feature `uring`)
+ tests/budget.rs               allocation counts, with a counting global allocator
+ tests/layers.rs               fails if a layer names one above it
+ tests/uring.rs                the store on a real file, through io_uring
+ examples/                     the benchmark: bench on the simulated device, bench_uring on a drive
+ bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the crate)
  docs/                         plan, design, and these guides
- .github/workflows/ci.yml      fmt, clippy, test; with and without the feature `bytes`
+ .github/workflows/ci.yml      fmt, clippy, test; with and without all features
 ```
 
 ## 2. Layers
@@ -175,8 +173,8 @@ the ones before.
 | # | Stop | Files | What to look for |
 |---|---|---|---|
 | 1 | The agreed design | `CLAUDE.md`, `docs/plan.md` | The layers and the rules. Every later stop is one of them in code |
-| 2 | The layers | `crates/btree-kv/src/lib.rs`, `docs/diagrams/framework.png` | One engine crate, one module per layer. Public: the store's types at the root, `io`, `sim`, `uring`. `unsafe` only in `uring` |
-| 3 | The entry point | `kv.rs`, `btree-kv/examples/bench.rs` | `Store`: what a user sees. Skim it now, come back at stop 12 |
+| 2 | The layers | `src/lib.rs`, `docs/diagrams/framework.png` | One engine crate, one module per layer. Public: the store's types at the root, `io`, `sim`, `uring`. `unsafe` only in `uring` |
+| 3 | The entry point | `kv.rs`, `examples/bench.rs` | `Store`: what a user sees. Skim it now, come back at stop 12 |
 | 4 | Device and clock | `io/device.rs`, `clock.rs` | Buffers go in by value and come back with the result |
 | 5 | Small blocks | `io/slice.rs`, `crc.rs`, `event.rs` | Three tools everything above uses |
 | 6 | The simulated device | `io/sim.rs` | Planned faults, a seeded executor: the base of all crash tests |

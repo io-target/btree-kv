@@ -1,6 +1,6 @@
 # Getting started
 
-How to build the workspace, run a first program, and use the API.
+How to build the crate, run a first program, and use the API.
 For the big picture see [`architecture.md`](architecture.md).
 
 ## Contents
@@ -34,9 +34,9 @@ You need current stable Rust (2024 edition). The feature `uring` needs Linux.
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` |
 | All tests | `cargo test --workspace` |
 | The same with the features `bytes` and `uring` (Linux) | `cargo test --workspace --all-features` |
-| One test, by part of its name | `cargo test -p btree-kv a_crash_tears` |
-| Benchmark in memory | `cargo run --release -p btree-kv --example bench` |
-| Benchmark on a file or drive | `cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [mode]` |
+| One test, by part of its name | `cargo test a_crash_tears` |
+| Benchmark in memory | `cargo run --release --example bench` |
+| Benchmark on a file or drive | `cargo run --release --features uring --example bench_uring -- <path> [mode]` |
 
 `bench_uring` **overwrites** `<path>`: 2 GiB from its start, or
 `BT_STORE_GB` gibibytes. A path that is missing is created. `mode` says
@@ -284,7 +284,7 @@ yourself must be written once too; `fallocate` is not enough.
 
 You bring the executor. One that sleeps calls `UringDevice::wait` when it
 has nothing to run; one that never sleeps calls `UringDevice::poll`.
-`crates/btree-kv/examples/bench_uring.rs` holds a small one to copy from.
+`examples/bench_uring.rs` holds a small one to copy from.
 
 ## 8. Your own device
 
@@ -307,7 +307,7 @@ pub trait Clock {
 }
 ```
 
-The plain file device in `crates/btree-kv/src/io/file.rs` is about 100 lines
+The plain file device in `src/io/file.rs` is about 100 lines
 without its tests and is the reference to start from.
 
 ## 9. Benchmark knobs

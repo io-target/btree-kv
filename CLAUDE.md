@@ -20,9 +20,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings   # with the features `bytes` and `uring`; CI runs both
 cargo test --workspace --all-features
-cargo test -p btree-kv a_crash_tears        # one test, by a part of its name
-cargo run --release -p btree-kv --example bench
-cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
+cargo test a_crash_tears        # one test, by a part of its name
+cargo run --release --example bench
+cargo run --release --features uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
 CI (`.github/workflows/ci.yml`) runs the first five. All must pass
@@ -30,9 +30,9 @@ before a commit.
 
 ## Architecture
 
-One Cargo workspace. The engine is one crate, `btree-kv` (the one to
-publish on crates.io), with one module per layer. The layering is the main
-design constraint:
+The engine is one crate, `btree-kv` (the one to publish on crates.io), at
+the root of the repository, with one module per layer. The layering is
+the main design constraint:
 
 | Module | Job | May name |
 |---|---|---|
@@ -42,7 +42,7 @@ design constraint:
 | `kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
 | `uring` | A `Device` on io_uring; only with the feature `uring` (Linux) | `io`; no layer names it |
 
-`crates/btree-kv/tests/layers.rs` fails if a layer names one above it,
+`tests/layers.rs` fails if a layer names one above it,
 also through a re-export at the crate root: `crate::Error` is `kv`'s.
 
 Public: the store's types at the crate root (`Store`, `Config`, `Error`,

@@ -1,7 +1,7 @@
 //! The write-cost benchmark of `btree-kv` on a real file or block device, through io_uring.
 //!
 //! ```text
-//! cargo run --release -p btree-kv --features uring --example bench_uring -- <path> [buffered|sync|write-through|fua]
+//! cargo run --release --features uring --example bench_uring -- <path> [buffered|sync|write-through|fua]
 //! ```
 //!
 //! `<path>` is created if it is not there, and **overwritten** if it is: 2 GiB from its start, or `BT_STORE_GB` gibibytes. The second argument

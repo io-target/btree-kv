@@ -57,8 +57,8 @@ Not required: any compatibility with ceph-rust, on disk or in the API.
 
 ![Five layers: caller, kv, tree beside wal, io, backends](diagrams/framework.png)
 
-One Cargo workspace. The engine is one crate, `btree-kv`, with one module
-per layer.
+The engine is one crate, `btree-kv`, at the root of the repository, with
+one module per layer.
 
 | Module | Job | Knows about |
 |---|---|---|
@@ -68,7 +68,7 @@ per layer.
 | `kv` | Batches, commit, recovery, checkpoint driver, hooks | All three |
 
 The tree does not know the WAL exists. Only `kv` knows the order in
-which the two are written. A test, `crates/btree-kv/tests/layers.rs`,
+which the two are written. A test, `tests/layers.rs`,
 fails if a layer names one above it.
 
 **Changed on 2026-12-08.** The layers were four crates (`bt-io`,
@@ -83,6 +83,13 @@ modules of one crate to publish the engine on crates.io:
   version bumps across five crates.
 - **What it costs.** Cargo no longer stops `tree` from naming `wal`. The
   layers test does that now.
+
+**Changed on 2026-12-09.** The crate moved from `crates/btree-kv/` to the
+root of the repository, as redb, fjall and sled keep theirs. With one
+crate, `crates/` was a level with nothing beside it, and a package takes
+only the files in its own directory: the licenses at the root were left
+out. `include` in `Cargo.toml` keeps `docs/` and `bench/` out of the
+package.
 
 The io_uring device is the module `uring`, behind a feature of the same
 name, and the one module with `unsafe`. Without the feature the crate
@@ -358,7 +365,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 |---|---|---|
 | 1-16 | Everything from the workspace to the io_uring backend | Done, each with its tests |
 | 17+ | Allocation-count tests | Done |
-| 17+ | Benchmark with write-cost counters | Done (`cargo run --release -p btree-kv --example bench`) |
+| 17+ | Benchmark with write-cost counters | Done (`cargo run --release --example bench`) |
 | 18 | Checkpoint hook for caller state | Done. See `design.md` section 23 |
 | 17a-17e | Leaf deltas: formats, settling at the freeze, cleaning and folding, the cap as a setting, entries built ahead of the freeze | Done. See `design.md` sections 19 to 22 |
 | 17f | The freeze step under 10 ms | Partly: a usual freeze takes 8 to 9 ms, the longest 20 ms. What is left is settling each dirty leaf (`design.md` 34) |
