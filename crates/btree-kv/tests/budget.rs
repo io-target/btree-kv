@@ -2,6 +2,12 @@
 //!
 //! A read of a page that is in memory must not allocate at all. A commit may allocate only a small, fixed number of
 //! times, however large the store is.
+//!
+//! The one file of the crate with `unsafe` outside `uring`: `GlobalAlloc` is an unsafe trait. The counting allocator
+//! counts only this test. Each file in `tests/` is a program of its own, and this one has one test function.
+
+// The workspace denies `unsafe`; a global allocator cannot be written without it.
+#![allow(unsafe_code)]
 
 use btree_kv::sim::{SimDevice, block_on};
 use btree_kv::{Config, ScanCursor, Store};

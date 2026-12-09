@@ -52,11 +52,11 @@ should fail; if none does, add the test.
 | **No change spans an `.await`** | Load every page first, then change the tree in one step. Never hold a `RefCell` borrow across an `.await`. New tree logic goes in `core.rs`, which has no `async fn` | Interleaving tests with a seeded executor |
 | **Visible before durable** | Apply, then log. Apply order = LSN order = log order = replay order | Crash tests in `kv` |
 | **The device owns its buffers** | Buffers go into `read_at` / `write_at` by value. The cache holds `D::Buf` directly | The type system |
-| **Zero-copy budget** | Reads and device traffic copy nothing. No new allocation on a cached read | `bt-alloc-test` |
+| **Zero-copy budget** | Reads and device traffic copy nothing. No new allocation on a cached read | `crates/btree-kv/tests/budget.rs` |
 | **No runtime dependency** | No spawn, no thread, no `dyn` device, no tokio types in public APIs | Review |
 | **Nothing read from the device may panic** | Validate first; return `Corrupt` | Fuzz tests of pages, deltas, batches, root slots, log units |
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
-| **No `unsafe` in the engine** | Only the `uring` module and `bt-alloc-test` may use it | `lib.rs` forbids it without the feature `uring`, and so does each example and integration test; the workspace lints deny it everywhere else |
+| **No `unsafe` in the engine** | Only the `uring` module and the counting allocator of `tests/budget.rs` may use it | `lib.rs` forbids it without the feature `uring`, and so does each example and integration test but `budget.rs`; the workspace lints deny it everywhere else |
 | **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `crates/btree-kv/tests/layers.rs` |
 | **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature | Review |
 
@@ -92,7 +92,7 @@ loop {
 | Seeded executor | `btree_kv::sim::Executor` | Interleavings of calls in flight; a seed repeats a run exactly |
 | Simulated clock | `btree_kv::sim::SimClock` | Timers and triggers without real time |
 | Whole-tree checker | `Tree::check`, `Store::check` | Key order, every page reached once, the bitmap equals what is reachable |
-| Counting allocator | `crates/bt-alloc-test` | The allocation budget |
+| Counting allocator | `crates/btree-kv/tests/budget.rs` | The allocation budget |
 | Fuzz-style tests | In `page.rs`, `delta.rs`, `batch.rs`, `meta.rs`, `wal/tests.rs` | Damaged bytes never panic |
 
 ### 4.2 What a change should bring
@@ -104,7 +104,7 @@ What a new feature should bring:
 | A tree operation | A model test; a run with a small cache so pages are loaded and evicted |
 | Anything written to the device | A crash at every write: after a restart the store is the old or the new state, and passes `check` |
 | A new byte format | Random damage: an error, never a panic. An older version still opens |
-| Something on the read path | Check the allocation count in `bt-alloc-test` |
+| Something on the read path | Check the allocation count in `tests/budget.rs` |
 | A performance change | The benchmark before and after, in `design.md` |
 
 ### 4.3 The usual crash test

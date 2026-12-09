@@ -66,8 +66,8 @@ The engine is one crate, `btree-kv`, with one module per layer:
 | `kv` | The store: commit, checkpoint, recovery, hooks | all three |
 | `uring` | A `Device` on io_uring; the feature `uring` (Linux) | `io` |
 
-One more crate sits beside it: `bt-alloc-test`, tests that count heap
-allocations.
+One of its tests counts heap allocations: `tests/budget.rs`, with a
+counting global allocator.
 
 The tree does not know the log exists. Only `kv` knows the order in
 which the two are written. A test checks that no layer names one above it.

@@ -14,7 +14,6 @@ against the source.
   - [3.3 `wal`](#33-wal)
   - [3.4 `kv`](#34-kv)
   - [3.5 `uring` (feature)](#35-uring-feature)
-  - [3.6 Outside the engine crate](#36-outside-the-engine-crate)
 - [4. A reading tour](#4-a-reading-tour)
   - [4.1 The stops](#41-the-stops)
   - [4.2 The path](#42-the-path)
@@ -24,7 +23,7 @@ against the source.
 ## 1. The tree of files
 
 ```
- Cargo.toml                    the workspace: two crates, lints, edition 2024
+ Cargo.toml                    the workspace: one crate, lints, edition 2024
  crates/
    btree-kv/                   the engine: one crate, one module per layer
      src/lib.rs                  the layers; the public API: Store, Config, Error ... at the root
@@ -52,11 +51,10 @@ against the source.
      src/kv.rs                   Store: commit, checkpoint, recovery, run
      src/kv/tests.rs
      src/uring.rs                UringDevice, AlignedBuf, Options, Durability (feature `uring`)
+     tests/budget.rs             allocation counts, with a counting global allocator
      tests/layers.rs             fails if a layer names one above it
      tests/uring.rs              the store on a real file, through io_uring
      examples/                   the benchmark: bench on the simulated device, bench_uring on a drive
-   bt-alloc-test/src/lib.rs    empty: the crate is its tests
-   bt-alloc-test/tests/budget.rs  allocation counts
  bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the workspace)
  docs/                         plan, design, and these guides
  .github/workflows/ci.yml      fmt, clippy, test; with and without the feature `bytes`
@@ -79,7 +77,7 @@ it may name: [`architecture.md`](architecture.md) section 1.
  | io_uring backend        src/uring.rs  (feature `uring`)       |   one more Device, for real drives
  +---------------------------------------------------------------+
 
- beside them:  tests.rs files, bt-alloc-test, examples, bench/      proof and numbers
+ beside them:  tests.rs files, tests/, examples, bench/            proof and numbers
                manifests, rustfmt.toml, ci.yml                      build and CI
                docs/, CLAUDE.md                                     documentation
 ```
@@ -155,6 +153,7 @@ And in `tree.rs`:
 |---|---|---|---|
 | `kv.rs` | 675 | `Store`, `Config`, `Stats`, `Error` | `create`, `open`, `commit_with`, `checkpoint_now`, `run`, the reads |
 | `kv/tests.rs` | 780 | | Model tests, a crash at every write, back-pressure, the checkpoint hook |
+| `tests/budget.rs` | 140 | a counting global allocator | Reads allocate nothing; a commit a small fixed number. The one test with `unsafe` |
 | `examples/common/mod.rs` | 310 | `bench`, `Runner` | The benchmark, for any device and executor |
 | `examples/bench.rs` | 45 | | Runs it on the simulated device |
 
@@ -165,12 +164,6 @@ And in `tree.rs`:
 | `uring.rs` | 1,040 | `UringDevice`, `AlignedBuf`, `Options`, `Durability` | Buffered or direct I/O, FUA, a registered arena, `wait` and `poll`. The one module with `unsafe` |
 | `tests/uring.rs` | 100 | | The store on a real file, in every mode: write, reopen, recover |
 | `examples/bench_uring.rs` | 155 | `WallClock`, a small executor | The benchmark on a real file or drive |
-
-### 3.6 Outside the engine crate
-
-| File | Lines | Key items | Notes |
-|---|---|---|---|
-| `bt-alloc-test/tests/budget.rs` | 140 | a counting global allocator | Reads allocate nothing; a commit a small fixed number |
 
 ## 4. A reading tour
 
@@ -193,7 +186,7 @@ the ones before.
 | 10 | Formats | `tree/batch.rs`, `delta.rs`, `meta.rs`, `alloc.rs`, `docs/disk-format.md` | What a batch, a delta page and a root slot look like in bytes |
 | 11 | The log | `wal.rs` | Units, the chain of checksums, `durable` |
 | 12 | Commit, checkpoint, recovery | `kv.rs` again | `commit_with`, `checkpoint_now`, `open`: the order of writes |
-| 13 | Proof | `kv/tests.rs`, `bt-alloc-test/tests/budget.rs` | Model tests, a crash at every write, allocation counts |
+| 13 | Proof | `kv/tests.rs`, `tests/budget.rs` | Model tests, a crash at every write, allocation counts |
 | 14 | Real devices | `io/file.rs`, `uring.rs` | The same engine on a file and on io_uring |
 | 15 | CI and what is next | `.github/workflows/ci.yml`, `docs/plan-next.md` | |
 

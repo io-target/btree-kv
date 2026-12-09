@@ -86,8 +86,9 @@ modules of one crate to publish the engine on crates.io:
 
 The io_uring device is the module `uring`, behind a feature of the same
 name, and the one module with `unsafe`. Without the feature the crate
-forbids `unsafe`. `bt-alloc-test` stays a crate of its own, not
-published: a counting global allocator needs `unsafe`.
+forbids `unsafe`. The allocation budget is a test of the crate,
+`tests/budget.rs`, and the one test that allows `unsafe`: a counting
+global allocator needs it.
 
 A caller sees the store's types at the crate root (`btree_kv::Store`,
 `Config`, `Error`, ...), and the modules `io`, `sim` and `uring`. `tree`

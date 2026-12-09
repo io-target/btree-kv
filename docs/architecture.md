@@ -53,7 +53,7 @@ graph TD
         end
         uring["uring (feature)<br/>UringDevice"] -.implements.-> io
     end
-    alloc["bt-alloc-test<br/>counting allocator"] -.tests.-> kv
+    alloc["tests/budget.rs<br/>counting allocator"] -.tests.-> kv
 ```
 
 The engine is one crate, `btree-kv`, with one module per layer. A solid
@@ -67,14 +67,14 @@ modules `io`, `sim` and `uring`. `tree` and `wal` are private.
 
 ### 1.2 What each part does
 
-| Module or crate | Job | Lines | `unsafe` |
+| Module or file | Job | Lines | `unsafe` |
 |---|---|---|---|
 | `io` | The `Device` and `Clock` traits, `Slice`, `Event`, CRC-32C, simulated and file devices | 1,200 | forbidden |
 | `wal` | A ring of checksummed units of opaque records, group commit, replay | 750 | forbidden |
 | `tree` | Slotted pages, page cache, tree operations, leaf deltas, checkpoint images | 7,700 | forbidden |
 | `kv` | The store: joins tree and log | 1,450 | forbidden |
 | `uring` (feature) | A device on io_uring | 1,100 | only here |
-| `bt-alloc-test` (crate) | A counting global allocator for the zero-copy tests | 140 | needed |
+| `tests/budget.rs` | A counting global allocator for the zero-copy tests | 140 | needed |
 
 ### 1.3 What the split forbids
 

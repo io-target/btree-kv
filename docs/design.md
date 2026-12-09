@@ -1081,9 +1081,12 @@ time jumps: without that, a loop of sleeps would never let them run.
 
 ## 16. The allocation budget, counted
 
-`crates/bt-alloc-test` installs a counting global allocator and measures
-the store. It is a crate of its own because a global allocator needs
-`unsafe`, which the engine crate forbids.
+`crates/btree-kv/tests/budget.rs` installs a counting global allocator
+and measures the store. A global allocator needs `unsafe`, so this one
+test allows it; the library, the examples and the other tests forbid
+it. Each file in `tests/` is a program of its own, so the allocator
+counts nothing else, and the file has one test function, so nothing
+runs beside the measurement.
 
 | Path | Allocations |
 |---|---|
@@ -3134,7 +3137,7 @@ These are the values of the first program in `getting-started.md`.
 
 Test: a batch that breaks a rule of batches fails with `BadBatch`,
 changes nothing and is not logged; each error inside maps as in the
-table of 39.2; `tests/uring.rs` and `bt-alloc-test` use only the paths
+table of 39.2; `tests/uring.rs` and `tests/budget.rs` use only the paths
 at the root.
 
 ## 40. Two errors at open

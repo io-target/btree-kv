@@ -54,9 +54,9 @@ inside a private module, never a promise to callers.
 forbids `unsafe` in the whole crate; with it, `unsafe` is denied
 everywhere else. Its tests run only in the `--all-features` commands.
 
-One more crate sits outside the engine and does not use the workspace
-lints, because a counting global allocator needs `unsafe`:
-`bt-alloc-test`.
+One integration test allows `unsafe`: `tests/budget.rs`, the allocation
+budget, because a counting global allocator needs it. Each file in
+`tests/` is a program of its own, so the allocator counts only that test.
 
 Inside `tree`, `core.rs` holds every step that does not wait and
 `tree.rs` is the async layer that loads pages and runs a step again.
@@ -94,7 +94,8 @@ These come from `docs/plan.md` and must hold in every commit:
   public signatures.
 - `#![forbid(unsafe_code)]` in `btree-kv` without the feature `uring`, and
   `unsafe` only in the `uring` module with it; its examples and integration
-  tests forbid it too. Rust 2024 on current stable; few, small dependencies.
+  tests forbid it too, all but `tests/budget.rs`. Rust 2024 on current
+  stable; few, small dependencies.
 
 ## How work is done here
 
