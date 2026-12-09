@@ -20,13 +20,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings   # with the features `bytes` and `uring`; CI runs both
 cargo test --workspace --all-features
+cargo publish --dry-run                     # packages the crate and builds it from the package; uploads nothing
 cargo test a_crash_tears        # one test, by a part of its name
 cargo run --release --example bench
 cargo run --release --features uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
-CI (`.github/workflows/ci.yml`) runs the first five. All must pass
-before a commit.
+CI (`.github/workflows/ci.yml`) runs the first six. All must pass
+before a commit; until the change is committed, the dry run needs
+`--allow-dirty`.
 
 ## Architecture
 

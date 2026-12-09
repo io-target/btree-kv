@@ -34,6 +34,7 @@ You need Rust 1.88 or newer (2024 edition). The feature `uring` needs Linux.
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` |
 | All tests | `cargo test --workspace` |
 | The same with the features `bytes` and `uring` (Linux) | `cargo test --workspace --all-features` |
+| What crates.io would get, built from the package | `cargo publish --dry-run` |
 | One test, by part of its name | `cargo test a_crash_tears` |
 | Benchmark in memory | `cargo run --release --example bench` |
 | Benchmark on a file or drive | `cargo run --release --features uring --example bench_uring -- <path> [mode]` |

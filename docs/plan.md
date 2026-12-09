@@ -380,7 +380,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | - | A profile on NVMe: one descent for each operation, one kernel call for a round of requests, and three smaller things | Done. 8% to 30% more transactions a second. See `design.md` section 35 |
 | - | Format 2: the bitmap written as change lists; feature bits, room and a second copy for the superblock; feature bits and room in the root slot | Done. On a device of 256 GiB the tree bytes for each update fall by half with a small cache. Older stores are not read. See `design.md` section 36 |
 | - | `Tree::check` on a cold tree is quadratic | Done: the tree is loaded level by level first (`design.md` 33) |
-| 23 | Publish on crates.io as one crate, `btree-kv` (section 2) | In progress. Done: the layers are modules, checked by a test; io_uring is the feature `uring`; `tree` and `wal` private, one flat `Error`. The crate is at the root of the repository; `README.md` is the crate docs, `CHANGELOG.md` names the format of each release, and the package metadata is set (`design.md` 41). To do: a publish dry run in CI |
+| 23 | Publish on crates.io as one crate, `btree-kv` (section 2) | Ready to publish. Done: the layers are modules, checked by a test; io_uring is the feature `uring`; `tree` and `wal` private, one flat `Error`. The crate is at the root of the repository; `README.md` is the crate docs, `CHANGELOG.md` names the format of each release, and the package metadata is set (`design.md` 41); CI runs a publish dry run. Left to the owner: tag `v0.1.0`, `cargo publish`, add the `io-target` team as an owner |
 
 ## 8. Conventions
 

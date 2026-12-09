@@ -3199,6 +3199,7 @@ into the standard library that is newer. A newer language feature shows
 only in a build with 1.88 itself.
 
 Test: the README example runs as a doctest in every `cargo test`;
-`cargo package` builds the package from its own files; `cargo doc` has
-no warnings with and without features; 1.88 builds every target with
-every feature.
+`cargo doc` has no warnings with and without features; 1.88 builds
+every target with every feature. CI runs `cargo publish --dry-run`,
+which builds the package from its own files, so a file that `include`
+leaves out fails there and not at the release.
