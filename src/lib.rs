@@ -1,21 +1,17 @@
-//! An embedded, async key-value store: a copy-on-write B+tree plus a write-ahead log.
+#![doc = include_str!("../README.md")]
 //!
-//! The engine is generic over a [`io::Device`] and an [`io::Clock`], never spawns a task or a thread, and leaves the
-//! runtime to the caller. See [architecture.md][architecture] for the shape and [design.md][design] for every
-//! decision.
-//!
-//! The store is [`Store`]: create or open one on a device with a [`Config`], put changes in a [`WriteBatch`] and
-//! commit it, read with `get`, `get_with`, `get_le_with` and `scan`. Every call returns a [`Result`] with the one
-//! [`Error`] type.
+//! ## Where things are
 //!
 //! | Path | What is there |
 //! |---|---|
-//! | `btree_kv::{Store, Config, ...}` | The store and the types of its calls |
-//! | [`io`] | The [`io::Device`] and [`io::Clock`] traits a caller implements to bring its own I/O |
+//! | `btree_kv::{Store, Config, ...}` | [`Store`] and the types of its calls: [`Config`], [`WriteBatch`], [`ScanCursor`], [`Stats`], [`Lsn`], and the one [`Error`] |
+//! | [`io`] | The [`io::Device`] and [`io::Clock`] traits a caller implements to bring its own I/O, and [`io::file::FileDevice`] |
 //! | [`sim`] | A simulated device and clock, in memory, with faults and crashes, and `block_on` for tests |
 //! | `uring` | With the feature `uring` (Linux): a [`io::Device`] on io_uring |
 //!
-//! Inside, the crate is four layers, one module each. A lower layer never names a higher one:
+//! ## Inside
+//!
+//! The crate is four layers, one module each. A lower layer never names a higher one:
 //!
 //! | Module | Job | Uses |
 //! |---|---|---|
@@ -25,13 +21,8 @@
 //! | `kv` | Batches, commit, recovery, checkpoint driver, caller hooks | all three |
 //!
 //! `uring` names only `io`, and no layer names it. Only `io` (with `sim`) and `uring` are public; the store's types
-//! come from `kv` and sit at the crate root.
-//!
-//! **No `unsafe` code.** Without the feature `uring` the crate forbids it. With `uring` it is denied everywhere but in
-//! that one module, which hands buffer pointers to the kernel.
-//!
-//! [architecture]: https://github.com/io-target/btree/blob/main/docs/architecture.md
-//! [design]: https://github.com/io-target/btree/blob/main/docs/design.md
+//! come from `kv` and sit at the crate root. Without the feature `uring` the crate forbids `unsafe`; with it,
+//! `unsafe` is denied everywhere but in that one module.
 
 #![cfg_attr(not(feature = "uring"), forbid(unsafe_code))]
 

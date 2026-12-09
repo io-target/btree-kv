@@ -24,6 +24,8 @@ against the source.
 
 ```
  Cargo.toml                    the crate: features, lints, edition 2024, what goes to crates.io
+ README.md                     the crate docs too (lib.rs includes it); its example is a doctest
+ CHANGELOG.md                  each release, with the on-disk format it reads
  src/lib.rs                    the layers; the public API: Store, Config, Error ... at the root
  src/io.rs                     I/O foundation, depends on nothing: re-exports
  src/io/device.rs              Device, IoBuf, Geometry, Error

@@ -26,7 +26,7 @@ For the big picture see [`architecture.md`](architecture.md).
 
 ## 1. Build and test
 
-You need current stable Rust (2024 edition). The feature `uring` needs Linux.
+You need Rust 1.88 or newer (2024 edition). The feature `uring` needs Linux.
 
 | Task | Command |
 |---|---|
@@ -51,14 +51,15 @@ how a write becomes durable; an unknown mode panics.
 
 ## 2. Add it to your project
 
-The engine is one crate, `btree-kv`. It is not on crates.io yet. Use a git
-or path dependency:
+The engine is one crate, `btree-kv`, on crates.io from 0.1.0 on:
 
 ```toml
 [dependencies]
-btree-kv = { git = "https://github.com/io-target/btree" }
+btree-kv = "0.1"
 # or, with the io_uring device for real drives (Linux):
-# btree-kv = { git = "https://github.com/io-target/btree", features = ["uring"] }
+# btree-kv = { version = "0.1", features = ["uring"] }
+# or what is on main now:
+# btree-kv = { git = "https://github.com/io-target/btree" }
 ```
 
 ## 3. A first program

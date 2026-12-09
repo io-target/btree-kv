@@ -5,8 +5,19 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/io-target/btree"
-# What goes to crates.io: the code and the licenses. Not docs/ (diagrams), bench/ or the repo's tooling.
-include = ["/src/", "/tests/", "/examples/", "/LICENSE-*"]
+# The oldest Rust that builds every target with every feature. A minor release may raise it.
+rust-version = "1.88"
+readme = "README.md"
+keywords = ["btree", "key-value", "storage", "async", "io-uring"]
+categories = ["database-implementations", "data-structures", "asynchronous"]
+# What goes to crates.io: the code, the README (also the crate docs), the changelog and the licenses. Not docs/
+# (diagrams), bench/ or the repo's tooling.
+include = ["/src/", "/tests/", "/examples/", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+
+[package.metadata.docs.rs]
+# docs.rs builds on Linux, so it shows the io_uring device too.
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
 
 [lints.rust]
 # `deny`, not `forbid`: the `uring` module allows it, and so does tests/budget.rs. lib.rs forbids it when that

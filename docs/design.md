@@ -145,6 +145,7 @@ This file describes what is built. It grows with each commit.
 - [40. Two errors at open](#40-two-errors-at-open)
   - [40.1 A store formatted again with the same id](#401-a-store-formatted-again-with-the-same-id)
   - [40.2 A log that a smaller cache cannot replay](#402-a-log-that-a-smaller-cache-cannot-replay)
+- [41. What goes to crates.io](#41-what-goes-to-cratesio)
 
 ## 1. `io`: the device and the clock
 
@@ -3178,3 +3179,26 @@ Test: a store created again with the same id has none of the old
 store's records, both in the log alone and in the store; a log written
 with a large cache and opened with 64 pages is `BadConfig`, and opens
 with the cache it was written with.
+
+## 41. What goes to crates.io
+
+The crate sits at the root of the repository (`plan.md` section 2).
+What a release uploads, and what tells a user about it:
+
+| Item | Where | Why |
+|---|---|---|
+| The package | `include` in `Cargo.toml`: `src/`, `tests/`, `examples/`, `README.md`, `CHANGELOG.md`, the licenses | `docs/` holds diagrams and plans; nothing builds from them |
+| Crate docs | `README.md`, which `lib.rs` includes with `include_str!`, then a table of paths and one of the layers | One text for GitHub, crates.io and docs.rs. Its example is a doctest, so `cargo test` keeps it compiling. Its links are absolute: relative ones break on docs.rs |
+| docs.rs | `all-features = true`, one Linux target | It documents `uring` too |
+| Versions | `CHANGELOG.md`, with a `Format:` line for each release | The on-disk format has its own version (`SB_VERSION`, now 2). A new format is a breaking release, and `Store::open` refuses a store of another format |
+| Oldest Rust | `rust-version = "1.88"` | `if let` chains (1.88), `get_disjoint_mut` (1.86), `is_multiple_of` (1.87). The plan said 1.85, the first with edition 2024; the code already needed more |
+| Search | Keywords `btree`, `key-value`, `storage`, `async`, `io-uring`; categories database implementations, data structures, asynchronous | |
+
+Clippy's `incompatible_msrv` lint reads `rust-version` and flags a call
+into the standard library that is newer. A newer language feature shows
+only in a build with 1.88 itself.
+
+Test: the README example runs as a doctest in every `cargo test`;
+`cargo package` builds the package from its own files; `cargo doc` has
+no warnings with and without features; 1.88 builds every target with
+every feature.

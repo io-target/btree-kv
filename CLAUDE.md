@@ -94,8 +94,8 @@ These come from `docs/plan.md` and must hold in every commit:
   public signatures.
 - `#![forbid(unsafe_code)]` in `btree-kv` without the feature `uring`, and
   `unsafe` only in the `uring` module with it; its examples and integration
-  tests forbid it too, all but `tests/budget.rs`. Rust 2024 on current
-  stable; few, small dependencies.
+  tests forbid it too, all but `tests/budget.rs`. Rust 2024, and
+  `rust-version` (1.88) must still build it; few, small dependencies.
 
 ## How work is done here
 
@@ -108,6 +108,12 @@ These come from `docs/plan.md` and must hold in every commit:
   If a decision in `docs/plan.md` changes, change the plan too.
 - **Doc style:** simple English, short paragraphs, tables and diagrams
   before prose.
+- **`README.md` is the crate docs** (`lib.rs` includes it), on GitHub,
+  crates.io and docs.rs. Its example is a doctest, and its links are
+  absolute. **`CHANGELOG.md`** gets a line for each change a caller
+  sees. A change to the on-disk format bumps `SB_VERSION`, says so in
+  the changelog, and makes the next release a breaking one with a new
+  `Format:` line.
 - **Commit messages: no Claude tag.** Never add a `Co-Authored-By: Claude ...`
   trailer, a "Generated with Claude Code" line, or any other Claude or AI
   attribution to a commit message or pull request in this repository. This
