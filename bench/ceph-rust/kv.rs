@@ -1,6 +1,6 @@
 // The benchmark of btree-kv's workload on the key-value interface of one ceph-rust shard (design.md 31.4).
 //
-// This is not part of this workspace. To use it, in a ceph-rust tree:
+// This is not part of the btree-kv package. To use it, in a ceph-rust tree:
 //   1. append this file to tools/croit-flashstore-tool/src/bench.rs
 //   2. in `bench()` of that file, before `if flag(a, "--cold")`, add:
 //          if flag(a, "--kv") {

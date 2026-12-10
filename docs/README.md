@@ -36,7 +36,7 @@ store.get_with(b"fruit/apple", |v| v.len()).await?;   // zero copy
 | Zero-copy reads | A read hands you a slice that lies in the cached page |
 | Crash safety you can check | Every write point is a tested crash point, on a simulated device |
 | Low write cost | Logical log, group commit, leaf deltas, key prefix compression |
-| Code you can read | About 13,000 lines of Rust; `unsafe` only in the io_uring device |
+| Code you can read | About 13,000 lines of Rust; in the engine, `unsafe` only in the io_uring device |
 
 ## Features
 
@@ -110,7 +110,7 @@ single changes on top of these.
 |---|---|---|
 | [`getting-started.md`](getting-started.md) | Build, test, a first program, the API, configuration | 10 min |
 | [`../CHANGELOG.md`](../CHANGELOG.md) | What each release changed, and the on-disk format it reads | 2 min |
-| [`architecture.md`](architecture.md) | Crates, on-disk layout, how a commit, checkpoint and recovery flow | 15 min |
+| [`architecture.md`](architecture.md) | Layers, on-disk layout, how a commit, checkpoint and recovery flow | 15 min |
 | [`disk-format.md`](disk-format.md) | Every structure on the device, field by field, with a dumped store | 15 min |
 | [`code-map.md`](code-map.md) | Which file does what, and a reading order through the code | 15 min |
 | [`contributing.md`](contributing.md) | The rules every change must keep, tests, commit style | 10 min |

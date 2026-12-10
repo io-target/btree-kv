@@ -1041,7 +1041,7 @@ return.
 |---|---|---|
 | Log ring in use | `checkpoint_log_percent`: 50 % | Recovery time: replay never reads more than the ring |
 | Dirty pages | `checkpoint_dirty_percent`: 25 % of the cache (an eighth until section 38) | Memory that cannot be evicted |
-| Time since the last checkpoint | `checkpoint_interval` (the caller sets it; 5 s in the tests) | How long an idle store keeps records in the log |
+| Time since the last checkpoint | `checkpoint_interval`: 5 s | How long an idle store keeps records in the log |
 
 ### 15.2 Back-pressure: a commit waits, it does not fail
 
@@ -1084,8 +1084,8 @@ time jumps: without that, a loop of sleeps would never let them run.
 
 `tests/budget.rs` installs a counting global allocator
 and measures the store. A global allocator needs `unsafe`, so this one
-test allows it; the library, the examples and the other tests forbid
-it. Each file in `tests/` is a program of its own, so the allocator
+test allows it. The library keeps `unsafe` to the module `uring`, and
+the examples and the other tests forbid it. Each file in `tests/` is a program of its own, so the allocator
 counts nothing else, and the file has one test function, so nothing
 runs beside the measurement.
 
@@ -1694,9 +1694,9 @@ a change in the engine, not here.
 
 Buffers registered with the ring: section 28.
 
-Tests: every test of the crate runs in four modes (buffered; direct with
-`Sync`, `WriteThrough`, `Fua`; eight with the arena of section 28), the
-store included; the buffer is
+Tests: every test of the module `uring` runs in four modes (buffered;
+direct with `Sync`, `WriteThrough`, `Fua`; eight with the arena of
+section 28), and so does the store in `tests/uring.rs`; the buffer is
 aligned and zeroed; modes that would lose writes, and blocks that are not
 whole sectors, are refused.
 
@@ -1803,9 +1803,9 @@ Tests: pieces fill the arena exactly, do not overlap, come back and are
 zero again; a full arena falls back; pieces go as fixed requests and
 other buffers do not, both with the right data; a piece of another
 device's arena; a buffer that outlives its device; with `bytes`, the
-piece returns with the last owner. Every other test of the crate now
-runs in eight modes: the four of section 25, each without and with an
-arena. In the store's run the engine's requests are fixed ones whenever
+piece returns with the last owner. Every other test of `uring`, and the
+store in `tests/uring.rs`, now runs in eight modes: the four of section
+25, each without and with an arena. In the store's run the engine's requests are fixed ones whenever
 there is an arena.
 
 What it saves: measured in sections 31.1 and 32.6.
