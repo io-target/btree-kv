@@ -171,7 +171,7 @@ The engine's quarter-of-tree runs reach 20k to 23k transactions per second on a 
 
 ## The candidates, ranked
 
-The order weighs evidence strength first, then cost, then dependencies: item 1 is first because items 2, 3, 8, 9, 11 and 13 need room in the format, and doing it once avoids several breaks. "Sources measured" is what the cited work reports for other systems. "Inferred here" is reasoning for this engine and has not been measured. Unless noted, benchmarks mean the existing `bt-kv` bench runs (create, uniform and skewed overwrite, cache larger than the tree and a quarter of it) on the simulated device for bytes and on a real drive via `bench_uring` for rate.
+The order weighs evidence strength first, then cost, then dependencies: item 1 is first because items 2, 3, 8, 9, 11 and 13 need room in the format, and doing it once avoids several breaks. "Sources measured" is what the cited work reports for other systems. "Inferred here" is reasoning for this engine and has not been measured. Unless noted, benchmarks mean the existing `bench` example's runs (create, uniform and skewed overwrite, cache larger than the tree and a quarter of it) on the simulated device for bytes and on a real drive via `bench_uring` for rate.
 
 | # | Change | Sources measured | Inferred here | Cost and risk | Format change | How to benchmark |
 |---|---|---|---|---|---|---|

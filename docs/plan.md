@@ -1,6 +1,6 @@
 # Plan: a generic B+tree key-value engine
 
-Status: plan only. No code is written yet.
+Status: agreed and built; section 7a lists what is done.
 
 This plan was agreed question by question on 2026-11-17. Its background
 is three notes on the B+tree of croit's Rust Ceph OSD:
@@ -105,10 +105,11 @@ and `wal` are private. `Error` is one flat enum, and it and `Config` are
 ## 3. The API a caller sees
 
 ```rust
-let store = Store::open(device, clock, config).await?;
+let store = Store::create(device, Config::default()).await?;  // a new store
+let store = Store::open(device, config, |lsn, payload| ...).await?;  // after a restart; replays the log
 
 // writes: a batch, applied in order, all or nothing
-let mut b = store.batch();
+let mut b = store.batch(payload);          // opaque bytes, back in the replay hook
 b.put(key, value);
 b.del(key2);
 b.del_range(start, end);
@@ -116,22 +117,25 @@ let lsn = store.commit(b).await?;          // returns when durable
 
 // reads: zero copy inside the closure
 store.get_with(key, |value: &[u8]| ...).await?;
-store.scan(start..end, |key, value| ControlFlow::Continue(())).await?;
-store.get_le(key, |key, value| ...).await?; // predecessor
+store.get_le_with(key, |key, value| ...).await?;   // predecessor
+let mut cur = ScanCursor::new(start, Some(end));
+store.scan(&mut cur, |key, value| ControlFlow::Continue(())).await?;  // can stop and go on
 
 let owned: Option<Vec<u8>> = store.get(key).await?;   // convenience copy
 
 store.durable(lsn).await?;     // wait until this LSN is on the device
 store.checkpoint().await?;     // explicit; also used at shutdown
-store.run().await;             // background work; the caller spawns this
+store.run(&clock).await;       // background work; the caller spawns this
 ```
+
+`getting-started.md` section 4 lists every call.
 
 | Point | Rule |
 |---|---|
 | Keys and values | Byte strings, ordered by `memcmp`. Key up to about 1 KiB, value up to a quarter page. Larger is rejected; the caller splits it |
 | Operations | `get`, `put`, `del`, predecessor, forward scan that can stop and resume, range delete, atomic batch |
 | Transactions | A batch has no reads inside it. There are no snapshots: a long scan may see changes made while it runs |
-| Background work | The engine never spawns a task or a thread. The caller spawns `run()` on its own executor |
+| Background work | The engine never spawns a task or a thread. The caller spawns `run(&clock)` on its own executor |
 | Pressure | When dirty pages or the WAL are full, `commit().await` waits for a checkpoint. There is no `Busy` error |
 
 ## 4. Guarantees a user must know
@@ -330,7 +334,7 @@ Every commit adds its feature together with its model and crash tests.
 
 | # | Adds | Tested by |
 |---|---|---|
-| 1 | Workspace, `bt-io` traits, simulated device, CI (fmt, clippy, test) | Device unit tests |
+| 1 | Workspace, `bt-io` traits (now the module `io`), simulated device, CI (fmt, clippy, test) | Device unit tests |
 | 2 | Slotted page: encode, search, insert, remove | Page unit and fuzz tests |
 | 3 | In-memory tree growing by splits: `get`, `put`, `del` | Model test |
 | 4 | Scan with a resumable cursor, predecessor lookup | Model test |
@@ -338,8 +342,8 @@ Every commit adds its feature together with its model and crash tests.
 | 6 | Pages written to and loaded from the device, with checks; async API, one operation at a time; plain file backend | Reload and compare |
 | 7 | Many operations in flight | Interleaving tests |
 | 8 | Checkpoint: shadow paging, page allocator, A/B root slot | Crash at every write |
-| 9 | `bt-wal`: ring, units, `append`, `durable`, `release`, `replay` | Torn and lost write tests |
-| 10 | `bt-kv`: commit = apply + log; recovery = root slot + replay; payload and replay hook | Crash at every write, compare with the model |
+| 9 | `bt-wal` (now `wal`): ring, units, `append`, `durable`, `release`, `replay` | Torn and lost write tests |
+| 10 | `bt-kv` (now `kv`): commit = apply + log; recovery = root slot + replay; payload and replay hook | Crash at every write, compare with the model |
 | 11 | Checkpoint beside transactions (copy-before-write) | Crash tests under load |
 | 12 | Bounded cache with CLOCK eviction | Model test with a tiny cache |
 | 13 | Structural range delete and lazy free | Model and leak tests |
@@ -372,7 +376,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 19a | Prefix compression in leaves | Done. See `design.md` section 24 |
 | 19b | Compact interior pages | Put off: interior pages are 0.3 % of the benchmark tree (`plan-next.md` 19) |
 | 21 | `bytes` conversions for device buffers | Done, behind the feature `bytes`. See `design.md` section 26 |
-| 20a | Direct I/O with aligned buffers in `bt-uring`, durability modes | Done. See `design.md` section 25 |
+| 20a | Direct I/O with aligned buffers in `uring`, durability modes | Done. See `design.md` section 25 |
 | 20b | Buffers registered with the ring | Done: `Options::arena`. See `design.md` section 28. No gain shows on the slow virtual disk (`design.md` 30.2). On a real NVMe drive the whole benchmark runs 11% faster with it (`design.md` 31.1) |
 | 22 | Licence files | Done: MIT or Apache-2.0, as the ioutgt project: `LICENSE-MIT` and `LICENSE-APACHE` |
 | 22 | Batch size limit by the pages a batch misses | Done. See `design.md` 12.2 |
@@ -387,8 +391,8 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | Item | Choice |
 |---|---|
 | Rust | 2024 edition; 1.88 or newer (`rust-version`), which a minor release may raise |
-| Unsafe | `#![forbid(unsafe_code)]` in the base crates |
-| Dependencies | Few and small: a crc32c crate; `proptest` for tests |
+| Unsafe | Forbidden in the crate without the feature `uring`; with it, allowed only in the module `uring`. `tests/budget.rs` allows it for its counting allocator |
+| Dependencies | Few and small: `crc32c`; `bytes`, `io-uring` and `libc` only behind features |
 | License | MIT OR Apache-2.0, as the ioutgt project |
 | Docs | This plan, then `docs/design.md`, updated in the same commit as each design change |
 

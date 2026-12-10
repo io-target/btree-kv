@@ -1,6 +1,6 @@
 # Plan: the remaining work
 
-Status: plan only. Nothing here is built.
+Status: partly built. A section that is done says so.
 
 [`plan.md`](plan.md) section 7a lists what is done. This file plans what
 is left. The order follows the benchmark in
@@ -16,7 +16,7 @@ reason; they are listed at the end.
 | 17 | Leaf deltas | Large (5 commits) | Yes: `delta.rs`, `Tree::settle` |
 | 18 | Checkpoint hook | Small | Yes, for its bitmap chunks: `State::flush_chunks` |
 | 19 | Prefix compression, then compact interior pages | Medium | Yes: `page.rs` |
-| 20 | Direct I/O in `bt-uring` | Medium | Yes: its kernel backend |
+| 20 | Direct I/O in `uring` | Medium | Yes: its kernel backend |
 | 21 | `bytes` conversions | Small | Yes: `IoBuf::into_shared`, `BlockDev::view_buf` |
 | 22 | Housekeeping | Small | - |
 
@@ -39,7 +39,7 @@ spans an `.await`.
   - [17.8 Decisions](#178-decisions)
 - [18. Checkpoint hook](#18-checkpoint-hook)
 - [19. Prefix compression, then compact interior pages](#19-prefix-compression-then-compact-interior-pages)
-- [20. Direct I/O in `bt-uring`](#20-direct-io-in-bt-uring)
+- [20. Direct I/O in `uring`](#20-direct-io-in-uring)
 - [21. `bytes` conversions](#21-bytes-conversions)
 - [22. Housekeeping](#22-housekeeping)
 - [Not planned, to stay with ceph-rust](#not-planned-to-stay-with-ceph-rust)
@@ -145,7 +145,7 @@ its way to being freed.
 | Commit | Adds | Tested by |
 |---|---|---|
 | 17a | Formats only: the changes of an entry (encode, apply to a page), the delta page, the directory page, root slot version 2 that still reads version 1; pages sealed with the checkpoint number | Unit tests; a fuzz test that damages entries and applies whatever validates; a version 1 slot opens |
-| 17b | `base` and the two dirty flags; the touch log; settling inside the freeze; delta pages and directory in a checkpoint; chains in memory and their life; `install` applies a chain; `check` covers chains and space; a simple budget (refuse when the bounds are passed) | Tree model test with a small cache; reload and compare; crash at every write of a checkpoint; in `bt-kv`: the crash-at-every-write run and log replay over leaves that have chains |
+| 17b | `base` and the two dirty flags; the touch log; settling inside the freeze; delta pages and directory in a checkpoint; chains in memory and their life; `install` applies a chain; `check` covers chains and space; a simple budget (refuse when the bounds are passed) | Tree model test with a small cache; reload and compare; crash at every write of a checkpoint; in `kv`: the crash-at-every-write run and log replay over leaves that have chains |
 | 17c | Folding the oldest chains (64 per checkpoint) and cleaning old delta pages | A long overwrite run on a small device: delta pages stay under their bound and no page leaks |
 | 17d | The cap as configuration; the cost of the freeze step measured; benchmark numbers in `design.md` | The benchmark with a cache larger and smaller than the tree. Criterion: tree bytes per uniform overwrite, **bitmap included**, fall from about 10 KiB to under 3 KiB when the tree is in the cache |
 
@@ -213,7 +213,7 @@ with version 1 pages opens and converts as it is used.
 
 ---
 
-## 20. Direct I/O in `bt-uring`
+## 20. Direct I/O in `uring`
 
 **ceph-rust.** Its engine block is 4 KiB. A drive with 512-byte sectors
 is used eight sectors at a time (`lib.rs:71`, `sio.rs:7`). A drive with
@@ -229,7 +229,7 @@ gets FUA on every write (`crates/nvme/src/lib.rs:118-120`).
 | Registered buffers | A pool registered with the ring; `ReadFixed` and `WriteFixed`. **Done in 20b** (`design.md` 28), in the shape of ceph-rust's kernel backend: one arena as fixed buffer 0, plain requests for buffers outside it |
 | State | 20a done: `AlignedBuf`, `Options::direct`, `Durability::{Sync, WriteThrough, Fua}` (`design.md` 25) |
 
-Tests: the `bt-uring` and store tests with `O_DIRECT`; a run on a real
+Tests: the `uring` and store tests with `O_DIRECT`; a run on a real
 NVMe drive of the test host.
 
 ---
@@ -237,8 +237,7 @@ NVMe drive of the test host.
 ## 21. `bytes` conversions
 
 As ceph-rust's `IoBuf::into_shared` and `BlockDev::view_buf`
-(`crates/nvme/src/lib.rs:374`, `:484`), behind a feature flag `bytes` in
-`bt-io`:
+(`crates/nvme/src/lib.rs:374`, `:484`), behind the feature `bytes`:
 
 | Call | Meaning |
 |---|---|
@@ -255,7 +254,7 @@ it; a write through a view writes the right bytes.
 | Item | What |
 |---|---|
 | Licence | Done: `MIT OR Apache-2.0` in `Cargo.toml`, with `LICENSE-MIT` and `LICENSE-APACHE`, as the ioutgt project |
-| Benchmark on a real drive | The bench example on `bt-uring` on the test host, next to the numbers of the simulated device |
+| Benchmark on a real drive | `bench_uring` (feature `uring`) on the test host, next to the numbers of the simulated device |
 | Batch size limit | Replace the "four times the cache" loop limit by counting the distinct pages a batch needs |
 
 ---

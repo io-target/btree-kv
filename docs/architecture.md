@@ -69,12 +69,16 @@ modules `io`, `sim` and `uring`. `tree` and `wal` are private.
 
 | Module or file | Job | Lines | `unsafe` |
 |---|---|---|---|
-| `io` | The `Device` and `Clock` traits, `Slice`, `Event`, CRC-32C, simulated and file devices | 1,200 | forbidden |
-| `wal` | A ring of checksummed units of opaque records, group commit, replay | 750 | forbidden |
-| `tree` | Slotted pages, page cache, tree operations, leaf deltas, checkpoint images | 7,700 | forbidden |
-| `kv` | The store: joins tree and log | 1,450 | forbidden |
+| `io` | The `Device` and `Clock` traits, `Slice`, `Event`, CRC-32C, simulated and file devices | 1,200 | none |
+| `wal` | A ring of checksummed units of opaque records, group commit, replay | 750 | none |
+| `tree` | Slotted pages, page cache, tree operations, leaf deltas, checkpoint images | 7,700 | none |
+| `kv` | The store: joins tree and log | 1,450 | none |
 | `uring` (feature) | A device on io_uring | 1,100 | only here |
 | `tests/budget.rs` | A counting global allocator for the zero-copy tests | 140 | needed |
+
+Without the feature `uring`, `lib.rs` forbids `unsafe` in the whole
+crate. With it, the lints in `Cargo.toml` deny it everywhere but in
+`uring`.
 
 ### 1.3 What the split forbids
 

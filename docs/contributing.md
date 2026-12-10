@@ -28,7 +28,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
+cargo publish --dry-run --allow-dirty   # what crates.io would get; uploads nothing
 ```
+
+`--allow-dirty` lets the dry run work on changes not committed yet. CI
+runs it without, on a clean checkout.
 
 ## 2. How a change is shaped
 

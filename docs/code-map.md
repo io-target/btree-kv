@@ -78,7 +78,7 @@ it may name: [`architecture.md`](architecture.md) section 1.
  +---------------------------------------------------------------+
 
  beside them:  tests.rs files, tests/, examples, bench/            proof and numbers
-               manifests, rustfmt.toml, ci.yml                      build and CI
+               Cargo.toml, rustfmt.toml, ci.yml                     build and CI
                docs/, CLAUDE.md                                     documentation
 ```
 

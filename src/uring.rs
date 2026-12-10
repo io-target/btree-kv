@@ -681,7 +681,7 @@ mod tests {
 
     impl Temp {
         fn new(name: &str) -> Temp {
-            let path = std::env::temp_dir().join(format!("bt-uring-{name}-{}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("btree-kv-uring-{name}-{}", std::process::id()));
             let _ = std::fs::remove_file(&path);
             Temp(path)
         }
