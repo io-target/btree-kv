@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn a_new_file_has_all_its_blocks_on_the_drive() {
         use std::os::unix::fs::MetadataExt;
-        let path = std::env::temp_dir().join(format!("bt-io-file-fill-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("btree-kv-file-fill-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let d = FileDevice::create(&path, 4096, 256).unwrap();
         let meta = std::fs::metadata(&path).unwrap();
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn a_file_keeps_what_was_written_across_reopen() {
-        let path = std::env::temp_dir().join(format!("bt-io-file-test-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("btree-kv-file-test-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
             let d = FileDevice::create(&path, 4096, 8).unwrap();
