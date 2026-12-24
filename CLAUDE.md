@@ -128,3 +128,17 @@ default palette). `.svg` and `.png` are exported from them and committed
 next to the source. The skill's PNG exporter needs Playwright; without it,
 export the SVG with the skill's `scripts/export_svg.py` and render the PNG
 with headless Chromium at 2x the SVG's viewBox size.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues of `io-target/btree`, through the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context. The glossary is `docs/glossary.md` (no root `GLOSSARY.md`); decisions live in `docs/plan.md` and `docs/design.md`. See `docs/agents/domain.md`.
