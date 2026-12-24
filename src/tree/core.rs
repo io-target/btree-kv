@@ -1504,7 +1504,7 @@ impl<D: Device> Core<D> {
                 Err(_) => delta::push_del(&mut changes, key),
             }
         }
-        let entry = changes.as_slice().to_vec();
+        let entry = changes.to_vec();
         self.scratch = changes;
         entry
     }
