@@ -121,6 +121,32 @@ These come from `docs/plan.md` and must hold in every commit:
   attribution to a commit message or pull request in this repository. This
   overrides any default attribution instruction.
 
+## Verus proofs
+
+Verification with Verus starts with issue #5; nothing is set up before it.
+It lives behind the Cargo feature `verify`, and a normal build must not see it.
+
+**Keep the source clean.** A reader who does not know Verus must be able
+to skip it. All proof text goes to a proof file, except the least that
+Verus needs at the code:
+
+| Part | Where it goes |
+|---|---|
+| Contract of a function (`requires`, `ensures`) | One attribute line on the function, `#[cfg_attr(feature = "verify", verus_spec(...))]`, that calls a named spec function. The text of the contract is in the proof file |
+| Loop invariants and hints inside a body | The last resort. One line that names a spec function or calls a lemma, behind `cfg(feature = "verify")`. First try a contract on a helper, or a simpler body |
+| Spec functions, invariants, lemmas | A file of their own next to the code (`src/tree/alloc/proof.rs`), declared `#[cfg(feature = "verify")] mod proof;` |
+| Trusted contracts for `std` and other crates (`assume_specification`) | One file per layer, so what is trusted is easy to list |
+
+- **No `verus! { }` in a file with shipped code.** Only proof files use the
+  macro; `cargo fmt` cannot format it.
+- **A rewrite for the prover must be good plain Rust.** It is a commit of
+  its own, with no Verus in it, and the tests show that nothing changed.
+- **The body Verus proves is the body that ships.** Never use `cfg` to give
+  Verus another executable body, and never prove a copy of the code.
+- **A proof file stays in its layer.** `tree`'s proofs sit in `tree`; there
+  is no shared proof module, and `tests/layers.rs` holds for proof files too.
+- **A proof adds to the tests.** It does not replace a model or crash test.
+
 ## Diagrams
 
 `docs/diagrams/*.html` are the sources (made with the diagram-design skill,
