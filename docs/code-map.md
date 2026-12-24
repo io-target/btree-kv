@@ -29,6 +29,7 @@ against the source.
  src/lib.rs                    the layers; the public API: Store, Config, Error ... at the root
  src/io.rs                     I/O foundation, depends on nothing: re-exports
  src/io/device.rs              Device, IoBuf, Geometry, Error
+ src/io/device/proof.rs        what Verus proves about Geometry::check (feature `verify`)
  src/io/clock.rs               Clock
  src/io/slice.rs               Slice: a block range as a device
  src/io/event.rs               Event: "something changed, look again"
@@ -72,7 +73,7 @@ it may name: [`architecture.md`](architecture.md) section 1.
  | B+tree and page cache         | Write-ahead log               |   do not know each other
  | src/tree/*  (11 files)        | src/wal.rs                    |
  +-------------------------------+-------------------------------+
- | I/O foundation          src/io/*  (8 files)                   |   traits, simulator, file device
+ | I/O foundation          src/io/*  (9 files)                   |   traits, simulator, file device
  +---------------------------------------------------------------+
  | io_uring backend        src/uring.rs  (feature `uring`)       |   one more Device, for real drives
  +---------------------------------------------------------------+
