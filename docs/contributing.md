@@ -34,6 +34,10 @@ cargo publish --dry-run --allow-dirty   # what crates.io would get; uploads noth
 `--allow-dirty` lets the dry run work on changes not committed yet. CI
 runs it without, on a clean checkout.
 
+A change to `Geometry::check` or to a proof file (`proof.rs`) must also
+pass `cargo verus verify --features verify`. It needs Verus:
+[`design.md`](design.md) section 42 says which release.
+
 ## 2. How a change is shaped
 
 | Rule | Meaning |
@@ -62,7 +66,7 @@ should fail; if none does, add the test.
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
 | **No `unsafe` in the engine** | Only the `uring` module and the counting allocator of `tests/budget.rs` may use it | `lib.rs` forbids it without the feature `uring`, and so does each example and integration test but `budget.rs`; the lints in `Cargo.toml` deny it everywhere else |
 | **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `tests/layers.rs` |
-| **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature | Review |
+| **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature; `vstd` behind the internal feature `verify` | Review |
 
 ### A common mistake
 

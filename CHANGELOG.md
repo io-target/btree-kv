@@ -23,3 +23,5 @@ The first release on crates.io.
 - One flat `Error`; `Error`, `io::Error`, `Config` and `Stats` are
   `#[non_exhaustive]`, and `Config::default()` is the place to start.
 - Rust 1.88 or newer.
+- The feature `verify` is internal: it is for the Verus proofs of the
+  crate and adds nothing for a caller. Do not enable it.

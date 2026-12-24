@@ -392,7 +392,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 |---|---|
 | Rust | 2024 edition; 1.88 or newer (`rust-version`), which a minor release may raise |
 | Unsafe | Forbidden in the crate without the feature `uring`; with it, allowed only in the module `uring`. `tests/budget.rs` allows it for its counting allocator |
-| Dependencies | Few and small: `crc32c`; `bytes`, `io-uring` and `libc` only behind features |
+| Dependencies | Few and small: `crc32c`; `bytes`, `io-uring`, `libc` and `vstd` (for the proofs) only behind features |
 | License | MIT OR Apache-2.0, as the ioutgt project |
 | Docs | This plan, then `docs/design.md`, updated in the same commit as each design change |
 

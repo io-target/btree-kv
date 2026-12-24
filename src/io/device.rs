@@ -1,6 +1,9 @@
 use std::fmt;
 use std::rc::Rc;
 
+#[cfg(feature = "verify")]
+mod proof;
+
 /// A buffer a [`Device`] reads into and writes from. Its length is a whole number of blocks.
 pub trait IoBuf: AsRef<[u8]> + AsMut<[u8]> + 'static {
     /// The buffer as shared bytes that no longer change, for example a page that was read and goes out to a network.
@@ -36,6 +39,7 @@ pub struct Geometry {
 
 impl Geometry {
     /// Number of blocks a buffer of `len` bytes covers at `block`, or why such a transfer is not allowed.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::check_post(*self, block, len, r)))]
     pub fn check(&self, block: u64, len: usize) -> Result<u32> {
         let bs = self.block_size as usize;
         if len == 0 || !len.is_multiple_of(bs) || len / bs > self.max_transfer as usize {

@@ -146,6 +146,7 @@ This file describes what is built. It grows with each commit.
   - [40.1 A store formatted again with the same id](#401-a-store-formatted-again-with-the-same-id)
   - [40.2 A log that a smaller cache cannot replay](#402-a-log-that-a-smaller-cache-cannot-replay)
 - [41. What goes to crates.io](#41-what-goes-to-cratesio)
+- [42. Verus: a proof of `Geometry::check`](#42-verus-a-proof-of-geometrycheck)
 
 ## 1. `io`: the device and the clock
 
@@ -3203,3 +3204,54 @@ Test: the README example runs as a doctest in every `cargo test`;
 every target with every feature. CI runs `cargo publish --dry-run`,
 which builds the package from its own files, so a file that `include`
 leaves out fails there and not at the release.
+
+## 42. Verus: a proof of `Geometry::check`
+
+[Verus](https://github.com/verus-lang/verus) checks a contract against
+the body of a Rust function, for every input. The first function is
+`Geometry::check`, which every read and write of the crate's own devices
+goes through.
+
+| Proved | |
+|---|---|
+| `Ok` exactly when | `len > 0`, `block_size > 0`, `len` is a whole number of blocks, the block count is at most `max_transfer`, and `block + count <= blocks`. So a valid transfer is never refused |
+| On `Ok(n)` | `n == len / block_size` |
+| Always | No overflow, no division by zero, no panic |
+
+Which error comes back is not proved; the unit tests in `device.rs`
+check it.
+
+| Part | Where |
+|---|---|
+| The function, as it ships, with one attribute line that names the contract | `src/io/device.rs` |
+| The contract, and what Verus must know of the types | `src/io/device/proof.rs` |
+| The switch | The internal feature `verify`. It brings in `vstd`, the library of Verus; a normal build does not have it. `--all-features` (CI, docs.rs) builds it too |
+
+To run it, install the Verus release `0.2026.12.20.7c69201` and put it on
+the `PATH`, then:
+
+```sh
+rustup toolchain install 1.100.1     # the Rust this Verus release needs
+cargo verus verify --features verify
+#   verification results:: 3 verified, 0 errors     (for btree-kv; vstd has a line of its own)
+```
+
+Verus changes weekly, so its release is fixed. The Verus binary and the
+`vstd` version in `Cargo.toml` move together, by choice.
+
+What the proof trusts:
+
+| Trusted | Note |
+|---|---|
+| `vstd`'s contracts for `is_multiple_of`, `checked_add` and `u64::from` | They describe the standard library |
+| `usize` has 32 or 64 bits | Verus assumes it. With 16 bits, `block_size as usize` would cut the value |
+| Verus, its solver Z3, and rustc | |
+
+`cargo fmt` reads the proof file but leaves the inside of `verus! { }`
+alone: format that part by hand, in the style of `verusfmt`.
+
+Test: a wrong body is refused. With `<` for `<=` in the check against
+`blocks`, Verus says `postcondition not satisfied`; without `len == 0`,
+also `possible division by zero`. If the attribute line is lost, the
+proof file no longer verifies, because it calls `check` and relies on
+its contract.
