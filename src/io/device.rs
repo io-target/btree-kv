@@ -51,6 +51,17 @@ impl Geometry {
             _ => Err(Error::OutOfRange { block, blocks: n }),
         }
     }
+
+    /// Whether the `blocks` blocks from `start` on lie inside the device, or why not.
+    pub(crate) fn check_region(&self, start: u64, blocks: u64) -> Result<()> {
+        match start.checked_add(blocks) {
+            Some(end) if end <= self.blocks => Ok(()),
+            _ => Err(Error::OutOfRange {
+                block: start,
+                blocks: u32::try_from(blocks).unwrap_or(u32::MAX),
+            }),
+        }
+    }
 }
 
 /// Why a device call failed. New variants may come in a minor release.
@@ -229,5 +240,18 @@ mod tests {
         let past = Error::OutOfRange { block: 99, blocks: 2 };
         assert_eq!(GEO.check(99, 2 * 4096), Err(past));
         assert!(GEO.check(u64::MAX, 4096).is_err());
+    }
+
+    #[test]
+    fn check_region_accepts_regions_up_to_the_end_and_names_the_others() {
+        assert_eq!(GEO.check_region(0, 100), Ok(()));
+        assert_eq!(GEO.check_region(100, 0), Ok(()));
+        let past = Error::OutOfRange { block: 99, blocks: 2 };
+        assert_eq!(GEO.check_region(99, 2), Err(past));
+        let huge = Error::OutOfRange {
+            block: 1,
+            blocks: u32::MAX,
+        };
+        assert_eq!(GEO.check_region(1, u64::MAX), Err(huge));
     }
 }
