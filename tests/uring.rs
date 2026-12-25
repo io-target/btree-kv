@@ -3,13 +3,16 @@
 #![cfg(all(feature = "uring", target_os = "linux"))]
 #![forbid(unsafe_code)]
 
-use btree_kv::sim::{Rng, block_on};
+use btree_kv::sim::Rng;
 use btree_kv::uring::{Durability, Options, UringDevice};
 use btree_kv::{Config, ScanCursor, Store};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 /// A fresh path in the temp directory, removed when dropped.
 struct Temp(PathBuf);
@@ -25,6 +28,19 @@ impl Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Run one future to its end, and sleep while it waits for the device. `sim::block_on` gives up after a number of
+/// polls, which a slow disk can outlast.
+fn block_on<F: Future>(dev: &UringDevice, f: F) -> F::Output {
+    let mut f = pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        dev.wait().unwrap();
     }
 }
 
@@ -61,7 +77,7 @@ fn the_store_runs(name: &str, opts: Options) {
     let mut model = BTreeMap::new();
     {
         let dev = Rc::new(UringDevice::create_with(&tmp.0, 4096, 1 << 14, opts).unwrap());
-        let s = block_on(Store::create(dev.clone(), cfg)).unwrap();
+        let s = block_on(&dev, Store::create(dev.clone(), cfg)).unwrap();
         let mut rng = Rng::new(1);
         for _ in 0..3000 {
             let mut b = s.batch(&[]);
@@ -74,7 +90,7 @@ fn the_store_runs(name: &str, opts: Options) {
                 b.put(&k, &v);
                 model.insert(k, v);
             }
-            block_on(s.commit(b)).unwrap();
+            block_on(&dev, s.commit(b)).unwrap();
         }
         assert!(s.checkpointed_lsn() > 0, "the log wrapped and checkpoints ran");
         // with an arena the engine's own buffers are pieces of it: its requests go as fixed ones
@@ -82,13 +98,13 @@ fn the_store_runs(name: &str, opts: Options) {
     }
     // a new process would do this: open the file and recover
     let dev = Rc::new(UringDevice::open_with(&tmp.0, 4096, 1 << 14, opts).unwrap());
-    let s = block_on(Store::open(dev, cfg, |_, _| {})).unwrap();
+    let s = block_on(&dev, Store::open(dev.clone(), cfg, |_, _| {})).unwrap();
     let mut got = BTreeMap::new();
     let all = |k: &[u8], v: &[u8]| {
         got.insert(k.to_vec(), v.to_vec());
         ControlFlow::Continue(())
     };
-    block_on(s.scan(&mut ScanCursor::new(b"", None), all)).unwrap();
+    block_on(&dev, s.scan(&mut ScanCursor::new(b"", None), all)).unwrap();
     assert_eq!(got, model);
-    assert_eq!(block_on(s.check()), Ok(model.len()));
+    assert_eq!(block_on(&dev, s.check()), Ok(model.len()));
 }
