@@ -5,10 +5,12 @@ use vstd::prelude::*;
 
 verus! {
 
-/// The copy is as long as the slice. Nothing is said about its elements.
+/// The copy is as long as the slice, and each element is a clone of the one in its place. In the words of `vstd`'s
+/// contract for `Vec::clone`.
 pub assume_specification<T: Clone>[ <[T]>::to_vec ](s: &[T]) -> (r: Vec<T>)
     ensures
         r.len() == s.len(),
+        forall|i| #![all_triggers] 0 <= i < s.len() ==> cloned::<T>(s[i], r[i]),
 ;
 
 /// The quotient, rounded up. It panics when `rhs` is 0.
