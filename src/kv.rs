@@ -27,7 +27,7 @@
 //! [`Store::commit`] returns. A crash in between loses it. A later commit can never be durable without it, but a
 //! reader that shows a value to the outside world should first wait with [`Store::durable`].
 
-use crate::io::{Clock, Device, Event, Slice, crc32c};
+use crate::io::{Clock, Device, Event, Geometry, Slice, crc32c};
 use crate::tree::{Batch, Cursor, Tree};
 use crate::wal::{Lsn, Position, Wal};
 use std::cell::{Cell, RefCell};
@@ -244,9 +244,8 @@ struct Layout {
 
 impl Layout {
     /// The layout of a new store.
-    fn of<D: Device>(dev: &D, cfg: Config) -> Result<Layout> {
+    fn of(geo: Geometry, cfg: Config) -> Result<Layout> {
         cfg.check()?;
-        let geo = dev.geometry();
         let bs = geo.block_size as usize;
         if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
             return Err(Error::BadConfig("a page must be a whole number of device blocks"));
@@ -388,7 +387,7 @@ impl<D: Device + Clone> fmt::Debug for Store<D> {
 impl<D: Device + Clone> Store<D> {
     /// Format `dev` and return the new, empty store.
     pub async fn create(dev: D, cfg: Config) -> Result<Self> {
-        let lay = Layout::of(&dev, cfg)?;
+        let lay = Layout::of(dev.geometry(), cfg)?;
         let tcfg = crate::tree::Config {
             page_size: cfg.page_size,
             cache_pages: cfg.cache_pages,
