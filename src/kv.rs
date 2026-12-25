@@ -66,7 +66,8 @@ pub enum Error {
     LogFull,
     /// What was read from the device is not what was written there. From a read, that call fails and other pages
     /// keep working. From [`Store::open`], a checkpoint or the log is damaged, or two reads of the
-    /// log do not agree, and the store does not open.
+    /// log do not agree, and the store does not open. From a checkpoint, also: a damaged one started the log so high
+    /// that its LSNs run out, and the store is poisoned.
     Corrupt(String),
     /// The device failed. If it failed a write (of a commit, `durable`, `apply_unlogged` or a checkpoint), the store
     /// is poisoned: every later call returns [`Error::Poisoned`]. A failed read fails only its own call.
@@ -362,6 +363,11 @@ fn encode_meta(lsn: Lsn, pos: Position) -> [u8; 28] {
     m
 }
 
+/// The highest LSN a checkpoint may start the log at. A store that counts from 1 never gets there, and the LSNs above
+/// it are more than anyone can commit: 2^63, or 292 years at a billion commits a second.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
+const MAX_START_LSN: Lsn = u64::MAX / 2;
+
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::meta_post(m, r)))]
 fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
     if m.len() != 28 {
@@ -374,6 +380,10 @@ fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
     };
     // the first LSN is 1, and opening the log takes 1 from this one
     if pos.lsn == 0 {
+        return None;
+    }
+    // the log adds 1 for each record, and must not run out of LSNs
+    if pos.lsn > MAX_START_LSN {
         return None;
     }
     Some((u64_at(m, 0), pos))
@@ -678,6 +688,11 @@ impl<D: Device + Clone> Store<D> {
             return self.or_poison(Err(e.into()));
         }
         let start = self.wal.position_after(lsn);
+        // open would refuse this checkpoint; the one before it still reaches every commit
+        if start.lsn > MAX_START_LSN {
+            self.tree.checkpoint_abort();
+            return self.or_poison(Err(Error::Corrupt("the log is out of LSNs".into())));
+        }
         self.or_poison(
             self.tree
                 .checkpoint_end(&encode_meta(lsn, start))
