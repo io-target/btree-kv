@@ -40,7 +40,7 @@ impl Eq for Bitmap {}
 
 /// Longest run of pages one entry of a change list names.
 const MAX_RUN: u64 = 1 << 16;
-const RUN_ADDR: u64 = (1 << 48) - 1;
+const RUN_ADDR: u64 = u64::MAX >> 16;
 
 /// A run of `len` pages from `addr` as the 8 bytes of a change list: the address in the low 48 bits, the length
 /// less one above them.
