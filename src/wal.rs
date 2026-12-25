@@ -255,23 +255,31 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     ])
 }
 
+fn put_u32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
 /// Write the header and the records of a unit into `b` and return its checksum.
 fn encode(id: u64, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -> u32 {
     let mut at = HDR;
     for r in records {
-        b[at..at + 4].copy_from_slice(&(r.len() as u32).to_le_bytes());
+        put_u32(b, at, r.len() as u32);
         b[at + 4..at + 4 + r.len()].copy_from_slice(r);
         at += 4 + r.len();
     }
-    b[4..8].copy_from_slice(&MAGIC.to_le_bytes());
-    b[8..16].copy_from_slice(&id.to_le_bytes());
-    b[16..24].copy_from_slice(&unit.at.lsn.to_le_bytes());
-    b[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
-    b[28..32].copy_from_slice(&((at - HDR) as u32).to_le_bytes());
-    b[32..36].copy_from_slice(&unit.at.prev_crc.to_le_bytes());
-    b[36..40].copy_from_slice(&flags.to_le_bytes());
+    put_u32(b, 4, MAGIC);
+    put_u64(b, 8, id);
+    put_u64(b, 16, unit.at.lsn);
+    put_u32(b, 24, records.len() as u32);
+    put_u32(b, 28, (at - HDR) as u32);
+    put_u32(b, 32, unit.at.prev_crc);
+    put_u32(b, 36, flags);
     let crc = crc32c(0, &b[4..at]);
-    b[0..4].copy_from_slice(&crc.to_le_bytes());
+    put_u32(b, 0, crc);
     crc
 }
 
