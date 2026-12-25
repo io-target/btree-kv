@@ -155,6 +155,7 @@ This file describes what is built. It grows with each commit.
 - [44. Verus: a proof of the room rule of the log](#44-verus-a-proof-of-the-room-rule-of-the-log)
 - [45. Verus: a proof of the header check of the log](#45-verus-a-proof-of-the-header-check-of-the-log)
 - [46. TLA+: a first model of commit](#46-tla-a-first-model-of-commit)
+- [47. Verus: a proof of the delta page decoders](#47-verus-a-proof-of-the-delta-page-decoders)
 
 ## 1. `io`: the device and the clock
 
@@ -3552,3 +3553,41 @@ What the result does not say:
 Test: a wrong rule is refused. With `durable = applied` for the rule, TLC
 says `Invariant VisibleBeforeDurable is violated` and prints the two states
 that lead there. If a sync may go one batch past `applied`, it says so too.
+
+## 47. Verus: a proof of the delta page decoders
+
+`Tree::open` gives every delta page to `delta::entries`, so its input is
+bytes read from the device. The proof covers `take`, `take_u16`,
+`next_change` and `entries`, for every content of the page.
+
+| Proved | |
+|---|---|
+| Always | No panic, no index out of bounds, no overflow, and the loops end |
+| `take(b, n)` | `Some` exactly when `n <= b.len()`; then the head has the first `n` bytes and `b` is the rest |
+| `take_u16(b)` | `Some` exactly when `b` has 2 bytes; then `b` is shorter by 2 |
+| `next_change(b)` | `Some` exactly when `b` begins with a whole change; key and value are the bytes right after the lengths, and `b` is the rest |
+| `entries(p, named)` gives `Some` | The changes of each entry are a piece of `p` ("piece" as in section 43), and whole changes up to their last byte |
+
+Not proved: that a good page is accepted, that every entry comes back,
+that its fields, `changes` too, come from the right offsets, and that a
+page is refused if it is not the one `named` or if its entries do not end
+where it says. `apply` and `merge`, which call `next_change`, are not
+under Verus.
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each, and one on each constant they name and on each loop | `src/tree/delta.rs` |
+| The contracts, the format as spec functions, the invariants of the loops | `src/tree/delta/proof.rs` |
+
+It trusts what sections 42.3 and 43 list, and `vstd`'s contracts for
+`u16::from_le_bytes`, `usize::from`, `Vec::new`, `Vec::push` and a `for`
+over a range. One thing is asked of a caller:
+
+| Asked of the caller | Why it holds |
+|---|---|
+| `has_header`: `p` has at least 24 bytes, the header | `Tree::open` is the only caller. It reads pages of `Config::page_size`, which `Core::blocks_per_page` has checked, and relies on the device to give back a buffer of that length |
+
+Test: a wrong body is refused. With `split_at` for `split_at_checked` in
+`take`, Verus says `precondition not satisfied`; if `entries` skips the
+changes instead of parsing them, `invariant not satisfied at end of loop
+body`.
