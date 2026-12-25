@@ -108,6 +108,8 @@ These come from `docs/plan.md` and must hold in every commit:
 - **Docs move with the code.** A commit that changes the design updates
   `docs/design.md` in the same commit.
   If a decision in `docs/plan.md` changes, change the plan too.
+  `docs/contributing.md` changes only when the way of working changes
+  (a command, a tool, a CI step), not for a feature or a proof.
 - **Doc style:** simple English, short paragraphs, tables and diagrams
   before prose.
 - **`README.md` is the crate docs** (`lib.rs` includes it), on GitHub,
