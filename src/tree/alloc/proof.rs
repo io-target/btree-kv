@@ -4,8 +4,9 @@
 //! The model of a map is the set of the pages in use, `in_use`. `inv` ties the fields to it. Each function has
 //! its contract here, as `<function>_pre` and `<function>_post`; the lemmas they need are at the end.
 //!
-//! Not proven yet: which words count as changed, and every function without a contract. `from_bytes` and
-//! `Changes::apply` also make or change a map: that they keep `inv` is an assumption.
+//! Not proven yet: which words count as changed, which pages `from_bytes` finds in use and that it takes the bytes of
+//! every map, and every function without a contract. `Changes::apply` also changes a map: that it keeps `inv` is an
+//! assumption.
 
 use vstd::prelude::*;
 
@@ -61,6 +62,30 @@ pub open(super) spec fn new_pre(pages: u64) -> bool {
 
 pub open(super) spec fn new_post(pages: u64, r: Bitmap) -> bool {
     inv(r) && r.pages == pages && in_use(r) == Set::<int>::empty()
+}
+
+/// The bits set in `words` from bit `from` on, also those past the last page of a map.
+pub open(super) spec fn ones(words: Seq<u64>, from: int) -> Set<int> {
+    vstd::set_lib::set_int_range(from, words.len() as int * 64).filter(|a: int| bit(words, a))
+}
+
+/// For any bytes and any page count. `Some`: a map that `alloc` may be called on.
+pub open(super) spec fn from_bytes_post(pages: u64, r: Option<Bitmap>) -> bool {
+    r matches Some(m) ==> inv(m) && m.pages == pages
+}
+
+/// No bit of `words` is set past the last page.
+pub open(super) spec fn none_past(words: Seq<u64>, pages: u64) -> bool {
+    forall|a: int| pages <= a < words.len() * 64 ==> !#[trigger] bit(words, a)
+}
+
+/// In the loop of `from_bytes`, before the word `i`: the words so far are as `inv` wants them, and `used` counts their
+/// bits. `bytes` has all `len` words.
+pub open(super) spec fn from_bytes_inv(bytes: &[u8], words: Vec<u64>, pages: u64, used: u64, i: usize, len: usize) -> bool {
+    &&& len == groups(pages, 64) && len * 8 == bytes.len()
+    &&& words.len() == i
+    &&& none_past(words@, pages)
+    &&& used == ones(words@, 0).len() && used <= pages
 }
 
 pub open(super) spec fn mark_pre(m: Bitmap, i: usize) -> bool {
@@ -207,6 +232,17 @@ fn contracts_are_kept() {
     assert(twice && m.words@ == before.words@ && m.used == before.used);
 }
 
+// `from_bytes` asks nothing of its caller, and `alloc` may be called on what it gives.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn from_bytes_keeps_its_contract(bytes: &[u8], pages: u64) {
+    if let Some(mut m) = Bitmap::from_bytes(bytes, pages) {
+        let free = m.free();
+        let page = m.alloc();
+        assert(page.is_some() ==> page.unwrap() < pages);
+        assert(free > 0 ==> page.is_some());
+    }
+}
+
 /// A map whose words are all zero has no page in use, and no bit set past the last page.
 pub(super) proof fn zeros_are_free()
     ensures
@@ -285,6 +321,72 @@ pub(super) proof fn clearing_a_bit(m: Bitmap, addr: u64)
         }
         assert(in_use(new) =~= in_use(m).remove(addr as int));
     }
+}
+
+/// The last word has as many bits set from bit `c` on as `count_ones` says.
+proof fn counting_ones(words: Seq<u64>, c: u64)
+    requires
+        words.len() > 0,
+        c < 64,
+    ensures
+        ones(words, words.len() * 64 - 64 + c).len() == vstd::bits::nat_count_ones((words.last() >> c) as nat),
+    decreases 64 - c,
+{
+    let (w, a) = (words.last(), words.len() * 64 - 64 + c);
+    let (here, rest) = (ones(words, a), ones(words, a + 1));
+    assert(w >> c & 1 == (w >> c) % 2) by (bit_vector);
+    if bit(words, a) {
+        assert(here =~= rest.insert(a));
+    } else {
+        assert(here =~= rest);
+    }
+    if c < 63 {
+        counting_ones(words, (c + 1) as u64);
+        assert(c < 63 ==> w >> (c + 1) as u64 == (w >> c) / 2) by (bit_vector);
+    } else {
+        assert(rest =~= Set::<int>::empty());
+        assert(w >> 63 < 2) by (bit_vector);
+    }
+}
+
+/// One more word adds its ones to the count. If it has none past the last page, the count is at most the pages, so it
+/// cannot overflow.
+pub(super) proof fn adding_a_word(words: Seq<u64>, word: u64, pages: u64)
+    requires
+        words.len() < groups(pages, 64),
+        none_past(words, pages),
+        words.len() == pages / 64 ==> word >> (pages % 64) == 0,
+    ensures
+        none_past(words.push(word), pages),
+        ones(words.push(word), 0).len() == ones(words, 0).len() + word.count_ones(),
+        ones(words.push(word), 0).len() <= pages,
+{
+    let more = words.push(word);
+    let (old, new) = (ones(words, 0), ones(more, words.len() as int * 64));
+    assert(ones(more, 0) =~= old.union(new));
+    vstd::set_lib::lemma_set_disjoint_lens(old, new);
+    counting_ones(more, 0);
+    assert(word >> 0 == word) by (bit_vector);
+    vstd::arithmetic::power2::lemma2_to64_rest();
+    vstd::bits::lemma_nat_count_ones_bound(word as nat, 64);
+
+    assert forall|a: int| pages <= a < more.len() * 64 implies !#[trigger] bit(more, a) by {
+        if a >= words.len() * 64 {
+            let (p, c) = (pages % 64, (a % 64) as u64);
+            assert(p <= c && c < 64 && word >> p == 0 ==> word >> c & 1 != 1) by (bit_vector);
+        }
+    }
+    vstd::set_lib::lemma_len_subset(ones(more, 0), vstd::set_lib::set_int_range(0, pages as int));
+}
+
+/// An empty list of words has no bit set. Of the words of a whole map with none past the last page, the ones are the pages in use.
+pub(super) proof fn ones_are_pages(pages: u64)
+    ensures
+        ones(Seq::empty(), 0).len() == 0,
+        forall|words: Seq<u64>|
+            words.len() == groups(pages, 64) && none_past(words, pages) ==> #[trigger] set_bits(words, pages) == ones(words, 0),
+{
+    assert(ones(Seq::empty(), 0) =~= Set::<int>::empty());
 }
 
 /// The limits of a run as numbers: 16 bits for the length less one, 48 bits for the address.

@@ -216,21 +216,31 @@ impl Bitmap {
     pub fn to_bytes(&self) -> Vec<u8> {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
+}
 
+// an `impl` of its own, as for `new`
+#[cfg_attr(feature = "verify", verus_verify)]
+impl Bitmap {
     /// The map that [`Bitmap::to_bytes`] wrote. `None`: the bytes do not fit `pages`.
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::from_bytes_post(pages, r)))]
     pub fn from_bytes(bytes: &[u8], pages: u64) -> Option<Bitmap> {
         if bytes.len() as u64 != pages.div_ceil(64) * 8 {
             return None;
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::ones_are_pages(pages));
         let len = bytes.len() / 8;
         let mut words = Vec::with_capacity(len);
         let mut used = 0;
+        #[cfg_attr(verus_only, verus_spec(invariant proof::from_bytes_inv(bytes, words, pages, used, i, len)))]
         for i in 0..len {
             let word = u64_at(bytes, i * 8);
             // no bit past the last page
             if i as u64 == pages / 64 && word >> (pages % 64) != 0 {
                 return None;
             }
+            #[cfg(feature = "verify")]
+            proof!(proof::adding_a_word(words@, word, pages));
             used += u64::from(word.count_ones());
             words.push(word);
         }
