@@ -77,9 +77,24 @@ fn chain_at(p: &[u8], at: usize) -> (ChildRef, u32) {
     (head, u32_at(p, at + 12))
 }
 
+fn put_u32(p: &mut [u8], at: usize, v: u32) {
+    p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(p: &mut [u8], at: usize, v: u64) {
+    p[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Write a chain as the root slot names it: what `chain_at` reads.
+fn put_chain(p: &mut [u8], at: usize, head: ChildRef, pages: u32) {
+    put_u64(p, at, head.addr);
+    put_u32(p, at + 8, head.crc);
+    put_u32(p, at + 12, pages);
+}
+
 fn seal(p: &mut [u8]) -> u32 {
     let crc = crc32c(0, &p[4..]);
-    p[0..4].copy_from_slice(&crc.to_le_bytes());
+    put_u32(p, 0, crc);
     crc
 }
 
@@ -109,28 +124,19 @@ impl Slot {
     /// Write the slot into the page `p`.
     pub fn encode(&self, p: &mut [u8]) {
         p.fill(0);
-        p[4..8].copy_from_slice(&SLOT_MAGIC.to_le_bytes());
-        p[8..12].copy_from_slice(&VERSION.to_le_bytes());
-        let psz = p.len() as u32;
-        p[12..16].copy_from_slice(&psz.to_le_bytes());
-        p[16..24].copy_from_slice(&self.seq.to_le_bytes());
-        p[24..32].copy_from_slice(&INCOMPAT_KNOWN.to_le_bytes());
-        p[32..40].copy_from_slice(&self.root.addr.to_le_bytes());
-        p[40..44].copy_from_slice(&self.root.crc.to_le_bytes());
-        p[44..48].copy_from_slice(&u32::from(self.height).to_le_bytes());
-        p[48..56].copy_from_slice(&self.pages.to_le_bytes());
-        let chains = [
-            (self.bitmap, self.bitmap_pages),
-            (self.changes, self.change_pages),
-            (self.deltas, self.delta_pages),
-        ];
-        for (i, (head, pages)) in chains.into_iter().enumerate() {
-            let at = 56 + 16 * i;
-            p[at..at + 8].copy_from_slice(&head.addr.to_le_bytes());
-            p[at + 8..at + 12].copy_from_slice(&head.crc.to_le_bytes());
-            p[at + 12..at + 16].copy_from_slice(&pages.to_le_bytes());
-        }
-        p[104..108].copy_from_slice(&(self.meta.len() as u32).to_le_bytes());
+        put_u32(p, 4, SLOT_MAGIC);
+        put_u32(p, 8, VERSION);
+        put_u32(p, 12, p.len() as u32);
+        put_u64(p, 16, self.seq);
+        put_u64(p, 24, INCOMPAT_KNOWN);
+        put_u64(p, 32, self.root.addr);
+        put_u32(p, 40, self.root.crc);
+        put_u32(p, 44, u32::from(self.height));
+        put_u64(p, 48, self.pages);
+        put_chain(p, 56, self.bitmap, self.bitmap_pages);
+        put_chain(p, 72, self.changes, self.change_pages);
+        put_chain(p, 88, self.deltas, self.delta_pages);
+        put_u32(p, 104, self.meta.len() as u32);
         p[SLOT_HDR..SLOT_HDR + self.meta.len()].copy_from_slice(&self.meta);
         seal(p);
     }
@@ -184,11 +190,11 @@ pub(crate) fn bits_per_page(psz: usize) -> usize {
 /// Write one page of the bitmap chain into `p` and return its checksum. `next`: the page after it (zero for the last).
 pub(crate) fn encode_bits(p: &mut [u8], addr: u64, next: ChildRef, bits: &[u8]) -> u32 {
     p.fill(0);
-    p[4..8].copy_from_slice(&BITS_MAGIC.to_le_bytes());
-    p[8..16].copy_from_slice(&addr.to_le_bytes());
-    p[16..24].copy_from_slice(&next.addr.to_le_bytes());
-    p[24..28].copy_from_slice(&next.crc.to_le_bytes());
-    p[28..32].copy_from_slice(&(bits.len() as u32).to_le_bytes());
+    put_u32(p, 4, BITS_MAGIC);
+    put_u64(p, 8, addr);
+    put_u64(p, 16, next.addr);
+    put_u32(p, 24, next.crc);
+    put_u32(p, 28, bits.len() as u32);
     p[BITS_HDR..BITS_HDR + bits.len()].copy_from_slice(bits);
     seal(p)
 }
