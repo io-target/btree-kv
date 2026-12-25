@@ -3463,7 +3463,7 @@ What the proof trusts, besides what section 42 lists:
 
 | Trusted | Note |
 |---|---|
-| The contract of `usize::div_ceil` in `src/wal/proof.rs` | `vstd` has none: the quotient, rounded up |
+| The contract of `usize::div_ceil` in `src/wal/trusted.rs` | `vstd` has none: the quotient, rounded up |
 | `vstd`'s contracts for `VecDeque` (`iter`, `len`, index) | They describe the standard library |
 | `state_ok`: the state that `check_room` finds | Blocks of 512 bytes or more, at most 64 in a unit, no group larger than a unit, and `used` + worst case + 128 is no more than `u64::MAX`. `Wal::with`, `open`, `append`, `next_unit` and `release` keep it, on a device with `max_transfer` above 0 and fewer than `u64::MAX - 128` blocks. The test `the_worst_case_always_fits_into_the_ring` checks it after random steps on a new log |
 | `placed` and `sizes_with` in the proof file describe `next_unit` and `append` | Those two are not under Verus. Change them, and the model must change too |
