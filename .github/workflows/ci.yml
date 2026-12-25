@@ -35,4 +35,11 @@ jobs:
           echo "$VERUS_SHA256  $RUNNER_TEMP/verus.zip" | sha256sum -c
           unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
-      - run: cargo verus verify --features verify
+      - run: verus --version
+      - name: cargo verus verify --features verify
+        # `bash` named here sets pipefail: a failed proof, or no result for btree-kv, fails the job
+        shell: bash
+        # vstd reports a result too, before btree-kv is checked
+        run: |
+          cargo verus verify --features verify 2>&1 | tee /dev/stderr |
+            sed -n '/ Checking btree-kv /,$p' | grep '^verification results::' >> "$GITHUB_STEP_SUMMARY"
