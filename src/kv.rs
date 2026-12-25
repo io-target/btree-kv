@@ -284,38 +284,55 @@ fn superblock(b: &mut [u8], cfg: Config, lay: Layout) {
     b[0..4].copy_from_slice(&crc.to_le_bytes());
 }
 
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        b[at],
+        b[at + 1],
+        b[at + 2],
+        b[at + 3],
+        b[at + 4],
+        b[at + 5],
+        b[at + 6],
+        b[at + 7],
+    ])
+}
+
 /// True if `b` is a whole superblock: its checksum fits the length it states. Nothing else is looked at.
 fn superblock_whole(b: &[u8]) -> bool {
     if b.len() < SB_LEN {
         return false;
     }
-    let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-    let len = u32_at(12) as usize;
-    u32_at(4) == SB_MAGIC && (SB_LEN..=b.len()).contains(&len) && u32_at(0) == crc32c(0, &b[4..len])
+    let len = u32_at(b, 12) as usize;
+    u32_at(b, 4) == SB_MAGIC && (SB_LEN..=b.len()).contains(&len) && u32_at(b, 0) == crc32c(0, &b[4..len])
 }
 
 /// Read a whole superblock: the layout it gives for this device and configuration.
 fn read_superblock(b: &[u8], geo: Geometry, cfg: Config) -> Result<Layout> {
-    let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-    let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-    if u32_at(8) != SB_VERSION {
+    if u32_at(b, 8) != SB_VERSION {
         return Err(Error::NotAStore("a superblock of another version"));
     }
     // `compat` is not looked at: that is what it is for
-    if u64_at(32) & !SB_RO_COMPAT != 0 || u64_at(40) & !SB_INCOMPAT != 0 || b[80] != SB_CRC32C {
+    if u64_at(b, 32) & !SB_RO_COMPAT != 0 || u64_at(b, 40) & !SB_INCOMPAT != 0 || b[80] != SB_CRC32C {
         return Err(Error::NotAStore("the store uses a feature this code does not know"));
     }
-    let same = u64_at(16) == cfg.id
-        && u32_at(48) == geo.block_size
-        && u32_at(52) as usize == cfg.page_size
-        && u64_at(64) == cfg.log_blocks;
+    let same = u64_at(b, 16) == cfg.id
+        && u32_at(b, 48) == geo.block_size
+        && u32_at(b, 52) as usize == cfg.page_size
+        && u64_at(b, 64) == cfg.log_blocks;
     if !same {
         return Err(Error::NotAStore("no superblock of this configuration"));
     }
     // the log and the tree are where the superblock says, if that is on the device
-    let (log_start, log_blocks, tree_start) = (u64_at(56), u64_at(64), u64_at(72));
-    let log_end = log_start.checked_add(log_blocks);
-    if log_start < SB_BLOCKS || log_end.is_none_or(|end| end > tree_start) || tree_start >= geo.blocks {
+    let (log_start, log_blocks, tree_start) = (u64_at(b, 56), u64_at(b, 64), u64_at(b, 72));
+    let log_fits = match log_start.checked_add(log_blocks) {
+        Some(end) => end <= tree_start,
+        None => false,
+    };
+    if log_start < SB_BLOCKS || !log_fits || tree_start >= geo.blocks {
         return Err(Error::NotAStore("the superblock does not fit the device"));
     }
     Ok(Layout {
@@ -335,13 +352,15 @@ fn encode_meta(lsn: Lsn, pos: Position) -> [u8; 28] {
 }
 
 fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
-    let m: &[u8; 28] = m.try_into().ok()?;
+    if m.len() != 28 {
+        return None;
+    }
     let pos = Position {
-        block: u64::from_le_bytes(m[8..16].try_into().unwrap()),
-        lsn: u64::from_le_bytes(m[16..24].try_into().unwrap()),
-        prev_crc: u32::from_le_bytes(m[24..28].try_into().unwrap()),
+        block: u64_at(m, 8),
+        lsn: u64_at(m, 16),
+        prev_crc: u32_at(m, 24),
     };
-    Some((u64::from_le_bytes(m[0..8].try_into().unwrap()), pos))
+    Some((u64_at(m, 0), pos))
 }
 
 /// Counters of a store since it was opened.
