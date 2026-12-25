@@ -39,18 +39,26 @@ impl PartialEq for Bitmap {
 impl Eq for Bitmap {}
 
 /// Longest run of pages one entry of a change list names.
+#[cfg_attr(feature = "verify", verus_spec)]
 const MAX_RUN: u64 = 1 << 16;
+#[cfg_attr(feature = "verify", verus_spec)]
 const RUN_ADDR: u64 = u64::MAX >> 16;
 
 /// A run of `len` pages from `addr` as the 8 bytes of a change list: the address in the low 48 bits, the length
 /// less one above them.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::run_pre(addr, len) ensures proof::run_post(addr, len, r)))]
 fn run(addr: u64, len: u64) -> u64 {
+    #[cfg(feature = "verify")]
+    proof!(proof::packing(addr, len));
     debug_assert!(addr <= RUN_ADDR && (1..=MAX_RUN).contains(&len));
     addr | (len - 1) << 48
 }
 
 /// The address and the length that [`run`] packed.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::unpack_run_post(run, r)))]
 pub(crate) fn unpack_run(run: u64) -> (u64, u64) {
+    #[cfg(feature = "verify")]
+    proof!(proof::unpacking(run));
     (run & RUN_ADDR, (run >> 48) + 1)
 }
 

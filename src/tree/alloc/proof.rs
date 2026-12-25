@@ -9,7 +9,7 @@
 
 use vstd::prelude::*;
 
-use super::Bitmap;
+use super::{Bitmap, run, unpack_run};
 
 verus! {
 
@@ -125,6 +125,26 @@ pub open(super) spec fn first_free_post(m: Bitmap, range: std::ops::Range<usize>
     }
 }
 
+/// The longest run and the highest address that 8 bytes of a change list hold.
+pub open(super) spec fn run_pre(addr: u64, len: u64) -> bool {
+    addr <= super::RUN_ADDR && 1 <= len <= super::MAX_RUN
+}
+
+/// What `unpack_run` gives for `run`.
+pub open(super) spec fn unpacked(run: u64) -> (u64, u64) {
+    (run & super::RUN_ADDR, ((run >> 48) + 1) as u64)
+}
+
+/// `unpack_run` gives back what was packed.
+pub open(super) spec fn run_post(addr: u64, len: u64, r: u64) -> bool {
+    unpacked(r) == (addr, len)
+}
+
+/// For every 8 bytes, also those that `run` did not pack.
+pub open(super) spec fn unpack_run_post(run: u64, r: (u64, u64)) -> bool {
+    r == unpacked(run)
+}
+
 // Uses each contract. Without these calls Verus would say nothing if a function lost its attribute line: it would only
 // verify less. It also shows that the contracts say enough to follow a map of two pages.
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
@@ -147,6 +167,12 @@ fn contracts_are_kept() {
     m.set(0);
     let none = m.free();
     assert(none == 0);
+    proof {
+        run_limits();
+    }
+    let r = run(1, 1);
+    let (addr, len) = unpack_run(r);
+    assert((addr, len) == (1u64, 1u64));
 }
 
 /// A map whose words are all zero has no page in use, and no bit set past the last page.
@@ -227,6 +253,36 @@ pub(super) proof fn clearing_a_bit(m: Bitmap, addr: u64)
         }
         assert(in_use(new) =~= in_use(m).remove(addr as int));
     }
+}
+
+/// The limits of a run as numbers: 16 bits for the length less one, 48 bits for the address.
+pub(super) proof fn run_limits()
+    ensures
+        super::MAX_RUN == 0x1_0000,
+        super::RUN_ADDR == 0xffff_ffff_ffff,
+{
+    assert(super::MAX_RUN == 0x1_0000 && super::RUN_ADDR == 0xffff_ffff_ffff) by (compute);
+}
+
+/// The parts of a run do not overlap, so they come back as they went in.
+pub(super) proof fn packing(addr: u64, len: u64)
+    requires
+        run_pre(addr, len),
+    ensures
+        run_post(addr, len, addr | ((len - 1) as u64) << 48),
+{
+    let l = (len - 1) as u64;
+    assert(addr <= 0xffff_ffff_ffff && l < 0x1_0000 ==> (addr | l << 48) & 0xffff_ffff_ffff == addr && (addr | l << 48)
+        >> 48 == l) by (bit_vector);
+    run_limits();
+}
+
+/// The length less one has 16 bits, so one more does not overflow.
+pub(super) proof fn unpacking(run: u64)
+    ensures
+        run >> 48 < 0x1_0000,
+{
+    assert(run >> 48 < 0x1_0000) by (bit_vector);
 }
 
 /// The count says whether a page is free.
