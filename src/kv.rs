@@ -226,8 +226,10 @@ const SB_MAGIC: u32 = 0x564b_5442; // "BTKV"
 /// Version 2: feature words, the place of the log and the tree, a copy in block 1. Version 1 is not read.
 const SB_VERSION: u32 = 2;
 /// Bytes of the superblock that this code writes; a later one may be longer, and says so in `header_len`.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_LEN: usize = 128;
 /// The blocks that hold the superblock and its copy.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_BLOCKS: u64 = 2;
 /// The feature bits this code knows.
 const SB_COMPAT: u64 = 0;
@@ -242,8 +244,10 @@ struct Layout {
     tree: (u64, u64),
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 impl Layout {
     /// The layout of a new store.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::of_post(geo, cfg, r)))]
     fn of(geo: Geometry, cfg: Config) -> Result<Layout> {
         cfg.check()?;
         let bs = geo.block_size as usize;

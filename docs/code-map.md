@@ -51,7 +51,7 @@ against the source.
  src/tree/addr.rs              hash map and set keyed by page address
  src/tree/error.rs             Error
  src/kv.rs                     Store: commit, checkpoint, recovery, run
- src/kv/proof.rs               what Verus proves about Config::check (feature `verify`)
+ src/kv/proof.rs               what Verus proves about Config::check and Layout::of (feature `verify`)
  src/kv/tests.rs
  src/uring.rs                  UringDevice, AlignedBuf, Options, Durability (feature `uring`)
  tests/budget.rs               allocation counts, with a counting global allocator
