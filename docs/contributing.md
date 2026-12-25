@@ -34,8 +34,9 @@ cargo publish --dry-run --allow-dirty   # what crates.io would get; uploads noth
 `--allow-dirty` lets the dry run work on changes not committed yet. CI
 runs it without, on a clean checkout.
 
-A change to `Geometry::check` or to a proof file (`proof.rs`) must also
-pass `cargo verus verify --features verify`. It needs Verus:
+A change to an item with a `verus_spec` attribute line, or to a proof
+file (`proof.rs`), must also pass
+`cargo verus verify --features verify`. It needs Verus:
 [`design.md`](design.md) section 42 says which release. CI runs it
 in a job of its own.
 
