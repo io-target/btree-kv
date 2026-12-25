@@ -4,14 +4,13 @@
 \* An action ends where the code awaits; a write and its sync are one await where nothing else depends on the gap.
 \* Any two tasks can interleave between actions, and a crash can come.
 \*
-\* The device: `dev` is what a read returns, `safe` is what a sync covered. A crash keeps, loses or tears each write
-\* that no sync covered, each alone, so they land in any order. A sync covers only the writes of its own caller.
+\* The device: `dev` is what a read returns, `safe` is what a sync covered. A power loss keeps, loses or tears each
+\* write that no sync covered, each alone, so they land in any order. A sync covers only the writes of its own caller;
+\* the one in `Store::open` covers all.
 \*
-\* The rules do NOT hold for the code in two cases that the model leaves out:
-\* - A crash here is a power loss: what `open` reads is durable. If only the process dies, `open` can read a unit or a
-\*   root slot that no sync covered, and it does not sync. A power loss later can still take it away.
-\* - A torn unit is no unit here. In the code, the blocks that a crash took from it can be written again by the unit
-\*   of the next run, if they hold the same bytes there. If a crash keeps only those, the old unit is whole again.
+\* The rules do NOT hold for the code in a case that the model leaves out: a torn unit is no unit here. In the code, the
+\* blocks that a crash took from it can be written again by the unit of the next run, if they hold the same bytes there.
+\* If a crash keeps only those, the old unit is whole again.
 \*
 \* Also left out, and why:
 \* - Page contents: the tree is the list of batches applied to it. The rules ask which batches are in it, not which
@@ -37,7 +36,7 @@ CONSTANTS
     Batches,     \* how many batches are applied, over all runs; a batch is its number, 1 to Batches
     Ring,        \* blocks of the log ring; a unit takes one block
     Checkpoints, \* how many checkpoints start, over all runs
-    Crashes      \* how many crashes
+    Crashes      \* how many crashes, of the power or of the process alone
 
 VARIABLES
     \* on the device
@@ -216,23 +215,29 @@ Open(d) ==
        THEN [tree |-> log.tree, ring |-> log.ring, head |-> log.head, seq |-> s.seq]
        ELSE [tree |-> NoTree, ring |-> <<>>, head |-> s.start, seq |-> s.seq]
 
-Crash ==
+\* A new run on the device `d`: only what `open` found is in memory.
+Restart(d) ==
     /\ crashes < Crashes
     /\ crashes' = crashes + 1
-    /\ \E d \in Outcomes :
-        LET o == Open(d)
-        IN /\ dev' = d /\ safe' = d
-           /\ mem' = o.tree /\ ring' = o.ring /\ head' = o.head
-           /\ nextLsn' = o.head.lsn /\ durable' = o.head.lsn - 1
-           /\ seq' = o.seq
+    /\ dev' = d
+    /\ LET o == Open(d)
+       IN /\ mem' = o.tree /\ ring' = o.ring /\ head' = o.head
+          /\ nextLsn' = o.head.lsn /\ durable' = o.head.lsn - 1
+          /\ seq' = o.seq
     /\ waiting' = <<>> /\ writing' = FALSE
     /\ pc' = "idle" /\ frozen' = 0 /\ image' = <<>> /\ start' = head'
     /\ UNCHANGED <<made, returned, ckpts>>
 
+\* The power is lost, then `Store::open`.
+Crash == \E d \in Outcomes : Restart(d) /\ safe' = d
+
+\* Only the process dies, then `Store::open`: it reads writes that no sync covered, so it syncs first.
+Die == Restart(dev) /\ safe' = dev
+
 Next ==
     \/ Apply \/ StartUnit \/ FinishUnit \/ Return
     \/ Freeze \/ WritePages \/ SyncPages \/ WriteSlot \/ SyncSlot
-    \/ Crash
+    \/ Crash \/ Die
 
 Spec == Init /\ [][Next]_vars
 
