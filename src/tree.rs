@@ -12,6 +12,8 @@ mod meta;
 pub mod page;
 #[allow(clippy::module_inception)] // the async layer; docs/design.md calls it tree.rs
 mod tree;
+#[cfg(feature = "verify")]
+mod trusted;
 
 #[cfg(test)]
 pub use batch::Op;

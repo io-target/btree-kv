@@ -19,6 +19,8 @@ mod event;
 pub mod file;
 pub mod sim;
 mod slice;
+#[cfg(feature = "verify")]
+mod trusted;
 
 pub use clock::Clock;
 pub use device::{Device, Error, Geometry, IoBuf, IoResult, Result};

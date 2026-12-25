@@ -64,6 +64,7 @@ mod field {
     pub const ADDR: usize = 24;
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 pub const MIN_PAGE: usize = 4096;
 pub const MAX_PAGE: usize = 32768;
 

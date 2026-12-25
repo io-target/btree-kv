@@ -34,6 +34,7 @@ against the source.
  src/io/slice.rs               Slice: a block range as a device
  src/io/event.rs               Event: "something changed, look again"
  src/io/crc.rs                 crc32c
+ src/io/trusted.rs             what the proofs trust about the crate `crc32c` (feature `verify`)
  src/io/file.rs                FileDevice: a plain file, blocking; fill
  src/io/sim.rs                 SimDevice, SimClock, Executor, Rng: the test harness
  src/wal.rs                    Wal: the log ring
@@ -47,6 +48,8 @@ against the source.
  src/tree/batch/proof.rs       what Verus proves about the decoder (feature `verify`)
  src/tree/delta.rs             leaf delta formats
  src/tree/meta.rs              root slot and bitmap page formats
+ src/tree/meta/proof.rs        what Verus proves about their decoders (feature `verify`)
+ src/tree/trusted.rs           what the proofs of `tree` trust about `std` (feature `verify`)
  src/tree/alloc.rs             the page bitmap in memory
  src/tree/addr.rs              hash map and set keyed by page address
  src/tree/error.rs             Error
@@ -73,9 +76,9 @@ it may name: [`architecture.md`](architecture.md) section 1.
  | Key-value engine        src/kv.rs                             |   knows the tree AND the log
  +-------------------------------+-------------------------------+
  | B+tree and page cache         | Write-ahead log               |   do not know each other
- | src/tree/*  (11 files)        | src/wal.rs                    |
+ | src/tree/*  (14 files)        | src/wal.rs                    |
  +-------------------------------+-------------------------------+
- | I/O foundation          src/io/*  (9 files)                   |   traits, simulator, file device
+ | I/O foundation          src/io/*  (10 files)                  |   traits, simulator, file device
  +---------------------------------------------------------------+
  | io_uring backend        src/uring.rs  (feature `uring`)       |   one more Device, for real drives
  +---------------------------------------------------------------+
@@ -112,7 +115,7 @@ most files. The tests of `core.rs` are in `tree.rs`.
 | `tree.rs` | 2,595 | `Tree`, `Config` | Two thirds of the file are tests. `make_available` turns a `Want` into a read or a wait |
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
 | `delta.rs` | 445 | The changes of a delta entry and the delta page: `apply`, `merge`, `entries` (parse a page), `append`, `seal` | Device content: errors, never panics |
-| `meta.rs` | 265 | root slot, chain pages (bitmap, its change lists, delta directory) | Versioned and checksummed, with feature bits |
+| `meta.rs` | 310 | root slot, chain pages (bitmap, its change lists, delta directory) | Versioned and checksummed, with feature bits |
 | `alloc.rs` | 405 | the bitmap | One bit per page, a search hint, a free count; the words that changed, and a bitmap given as those words (`Changes`) |
 | `addr.rs` | 65 | `AddrMap`, `AddrSet` | A cheap hasher for page addresses |
 | `error.rs` | 45 | `Error` | |
