@@ -59,7 +59,8 @@ against the source.
  src/tree/error.rs             Error
  src/kv.rs                     Store: commit, checkpoint, recovery, run
  src/kv/proof.rs               what Verus proves about Config, Layout and the superblock reader (feature `verify`)
- src/kv/model/Kv.tla           a TLA+ model of commit; Kv.cfg says what TLC checks
+ src/kv/model/Kv.tla           a TLA+ model of commit, checkpoint, crash and replay; Kv.cfg says what TLC checks,
+                               Kv.mistakes which mistakes it must report
  src/kv/tests.rs
  src/uring.rs                  UringDevice, AlignedBuf, Options, Durability (feature `uring`)
  tests/budget.rs               allocation counts, with a counting global allocator
