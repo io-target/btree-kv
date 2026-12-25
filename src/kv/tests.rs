@@ -481,6 +481,14 @@ fn open_refuses_a_device_that_is_not_this_store() {
 }
 
 #[test]
+fn create_refuses_a_device_that_transfers_no_blocks() {
+    let mut d = SimDevice::new(512, 1 << 17, 1);
+    d.geo.max_transfer = 0;
+    let r = block_on(Store::create(Rc::new(d), CFG));
+    assert!(matches!(r, Err(Error::BadConfig(_))), "{:?}", r.err());
+}
+
+#[test]
 fn a_new_store_on_an_old_device_does_not_replay_the_old_log() {
     let d = dev(1);
     let old = create(&d);

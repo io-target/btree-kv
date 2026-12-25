@@ -161,7 +161,7 @@ struct State {
 /// A write that returned `Ok` is durable: this models a write-through drive, so [`Device::sync`] has nothing to do.
 #[derive(Debug)]
 pub struct SimDevice {
-    geo: Geometry,
+    pub(crate) geo: Geometry,
     st: RefCell<State>,
 }
 
