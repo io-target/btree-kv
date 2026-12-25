@@ -828,7 +828,8 @@ If the log cannot be made durable, the store calls
 ### 10.4 Recovery
 
 ```
- open:   superblock ok?
+ open:   sync                                    (a write that no sync covered is made durable)
+         superblock ok?
          tree = the latest checkpoint            (its meta: L and the replay start)
          log  = replay from that start
          for each record with LSN > L:           decode -> replay hook(lsn, payload) -> tree.apply
@@ -836,6 +837,16 @@ If the log cannot be made durable, the store calls
 
 Replay uses the same `apply` as a live commit. There is one way to change
 the tree.
+
+The **sync** is for a process that died between a write and its sync. The
+next open finds that write in the cache of the OS or the drive. Without the
+sync, a power loss later could take away a log unit that `durable` reports
+as durable, or the root slot of a checkpoint after the pages of the one
+before it were written over.
+
+`sync` does nothing in the modes `WriteThrough` and `Fua` (section 25),
+but the run before may have used `Sync`. So in these modes
+`UringDevice::open_with` itself syncs the file once.
 
 The **payload** of a batch is opaque bytes of the caller. The replay hook
 gets it back for every batch that is applied again, in LSN order. A
@@ -1729,6 +1740,7 @@ caller says which drive it has:
 | `WriteThrough` and `Fua` are refused without direct I/O | Through the page cache a completed write is only in memory |
 | `WriteThrough` is meant for a block device, or a file whose blocks were all written once | A file system may hold back its own records for a file that grows. `create` writes a new file once (6.4) |
 | For a file, take `Fua` | Correct on any drive, and faster than `Sync`: 488 K against 435 K transactions a second at create (6.4) |
+| `open_with` syncs the file once in the modes `WriteThrough` and `Fua` | A run before in the mode `Sync` may have died before its sync (10.4), and `sync` does nothing here |
 | The engine still calls `sync` at every durability point | The mode is the device's business. The engine's order of writes is the same on every drive |
 
 The first version of the engine aims at write-through drives. `Fua` is
@@ -2833,7 +2845,7 @@ nothing.
 
 ```
  create:  ... log, tree, two checkpoints ...   then block 1, sync, block 0, sync
- open:    block 0 whole (magic, checksum)?   yes -> use it      no, or not readable -> block 1
+ open:    sync, then: block 0 whole (magic, checksum)?   yes -> use it      no, or not readable -> block 1
           then: version, feature bits, checksum type, the caller's Config, places inside the device
 ```
 
@@ -3533,7 +3545,7 @@ To run it:
 ```sh
 scripts/tla.sh
 #   Model checking completed. No error has been found.
-#   49920 states generated, 18243 distinct states found, 0 states left on queue.
+#   59197 states generated, 18243 distinct states found, 0 states left on queue.
 #   mistake reported by VisibleBeforeDurable: commit returns before its record is durable
 #   ... each mistake with the steps that lead to it
 ```
@@ -3558,11 +3570,12 @@ order that the code allows.
 | `WritePages`, `SyncPages` | `Tree::write_pages` |
 | `WriteSlot` | The log is durable up to the checkpoint: `Wal::position_after`, then the write of the root slot |
 | `SyncSlot` | The root slot is durable, and `Wal::release` |
-| `Crash` | A crash, then `Store::open` with its replay |
+| `Crash` | The power is lost, then `Store::open` with its replay |
+| `Die` | Only the process dies: the device keeps every write. Then `Store::open`, which syncs before it reads |
 
 The device keeps two values for each place: what a read returns, and what a
-sync covered. A crash keeps, loses or tears each write that no sync covered,
-each alone. The simulated device of the tests is stronger: there, a crash
+sync covered. A power loss keeps, loses or tears each write that no sync
+covered, each alone. The simulated device of the tests is stronger: there, a crash
 never loses a write that came back.
 
 ### The rules
@@ -3584,11 +3597,10 @@ rule that belongs to it. For the root slot before its pages, the steps are
 
 ### What the result does not say
 
-In two cases that the model leaves out, the rules do not hold for the code:
+In one case that the model leaves out, the rules do not hold for the code:
 
 | Case | What can happen |
 |---|---|
-| The process dies, not the power | `Store::open` can read a log unit or a root slot that no sync covered, and does not sync it. A power loss later can take it away: a batch that `Store::durable` reports as durable, or the only checkpoint whose pages are still whole |
 | A crash tears a unit, and the next one tears the unit written at the same place | If the blocks that the old unit lost hold the same bytes in the new one, and only they are kept, the old unit is whole again. Replay applies a batch that the run before did not have |
 
 | Not covered | Note |
