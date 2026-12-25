@@ -1,6 +1,7 @@
-//! What Verus proves about `Config::check`. Only the feature `verify` compiles this file, and only
-//! `cargo verus verify --features verify` reads the contract: a plain build erases it.
+//! What Verus proves about `Config::check` and `Layout::of`. Only the feature `verify` compiles this file, and only
+//! `cargo verus verify --features verify` reads the contracts: a plain build erases them.
 
+use crate::io::Geometry;
 use vstd::prelude::*;
 
 verus! {
@@ -13,6 +14,10 @@ pub struct ExConfig(super::Config);
 #[verifier::external_type_specification]
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExError(super::Error);
+
+#[verifier::external_type_specification]
+#[expect(dead_code, reason = "only Verus reads it")]
+pub struct ExLayout(super::Layout);
 
 /// The shares that start a checkpoint are in their ranges.
 pub open(super) spec fn usable(c: super::Config) -> bool {
@@ -45,6 +50,53 @@ fn check_keeps_its_contract(c: super::Config) -> (r: super::Result<()>)
         check_post(c, r),
 {
     c.check()
+}
+
+/// The superblock and its copy, the log and the tree lie in this order on a device of shape `g`, none over another,
+/// and the tree has a block at least.
+pub open(super) spec fn fits(g: Geometry, cfg: super::Config, l: super::Layout) -> bool {
+    &&& super::SB_BLOCKS <= l.log.0
+    &&& l.log.1 == cfg.log_blocks
+    &&& l.log.0 + l.log.1 <= l.tree.0
+    &&& l.tree.1 >= 1
+    &&& l.tree.0 + l.tree.1 <= g.blocks
+}
+
+/// A block holds the superblock, and a page is a whole number of blocks.
+pub open(super) spec fn sizes_fit(g: Geometry, cfg: super::Config) -> bool {
+    &&& g.block_size >= super::SB_LEN
+    &&& cfg.page_size as int % g.block_size as int == 0
+}
+
+/// The contract of `Layout::of`.
+pub open(super) spec fn of_post(g: Geometry, cfg: super::Config, r: super::Result<super::Layout>) -> bool {
+    r matches Ok(l) ==> fits(g, cfg, l) && sizes_fit(g, cfg)
+}
+
+/// The contract on plain numbers, so that a slip in it shows here: 100 blocks of 512 bytes, a log of 10.
+proof fn layout_examples(cfg: super::Config)
+    requires
+        cfg.log_blocks == 10,
+        cfg.page_size == 1024,
+{
+    let g = Geometry { block_size: 512, blocks: 100, max_transfer: 8 };
+    assert(fits(g, cfg, super::Layout { log: (2, 10), tree: (12, 88) }));
+    assert(!fits(g, cfg, super::Layout { log: (1, 10), tree: (12, 88) }));  // over the superblock's copy
+    assert(!fits(g, cfg, super::Layout { log: (2, 10), tree: (11, 88) }));  // the tree over the log
+    assert(!fits(g, cfg, super::Layout { log: (2, 10), tree: (12, 89) }));  // past the end
+    assert(!fits(g, cfg, super::Layout { log: (2, 10), tree: (100, 0) }));  // no tree
+    assert(sizes_fit(g, cfg));
+    assert(!sizes_fit(Geometry { block_size: 64, ..g }, cfg));  // too small for the superblock
+    assert(!sizes_fit(Geometry { block_size: 4096, ..g }, cfg));  // larger than a page
+}
+
+// If `of` loses its contract, Verus refuses this call. Without the call, Verus would pass and verify less.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn of_keeps_its_contract(g: Geometry, cfg: super::Config) -> (r: super::Result<super::Layout>)
+    ensures
+        of_post(g, cfg, r),
+{
+    super::Layout::of(g, cfg)
 }
 
 } // verus!

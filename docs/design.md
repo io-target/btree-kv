@@ -148,6 +148,7 @@ This file describes what is built. It grows with each commit.
 - [41. What goes to crates.io](#41-what-goes-to-cratesio)
 - [42. Verus: a proof of `Geometry::check`](#42-verus-a-proof-of-geometrycheck)
   - [42.1 `Config::check`](#421-configcheck)
+  - [42.2 `Layout::of`](#422-layoutof)
 - [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
 
 ## 1. `io`: the device and the clock
@@ -3235,7 +3236,7 @@ the `PATH`, then:
 ```sh
 rustup toolchain install 1.100.1     # the Rust this Verus release needs
 cargo verus verify --features verify
-#   verification results:: 20 verified, 0 errors     (for btree-kv; vstd has a line of its own)
+#   verification results:: N verified, 0 errors     (for btree-kv; vstd has a line of its own)
 ```
 
 Verus changes weekly, so its release is fixed. The Verus binary and the
@@ -3282,6 +3283,34 @@ together with the examples. The proof also trusts `vstd`'s contracts for
 
 Test: a wrong range in the body, `0..=100` or `1..=101`, is refused with
 `postcondition not satisfied`.
+
+### 42.2 `Layout::of`
+
+`Layout::of` decides where the log and the tree of a new store lie. A
+wrong answer would put one over the other. It takes a `Geometry`, not the
+device, because Verus cannot read the trait `Device`.
+
+| Proved | |
+|---|---|
+| On `Ok(layout)`, the places | The superblock and its copy, the log and the tree lie in this order and do not overlap. The log has `log_blocks` blocks |
+| On `Ok(layout)`, the tree | It has at least one block and ends at or before `blocks` |
+| On `Ok(layout)`, the sizes | `page_size` is a whole number of device blocks, and a block holds the superblock |
+| Always | No overflow, no division by zero |
+
+Not proved: that a configuration that fits is accepted, which error comes
+back, and that no block is left unused. The tests of `kv` check the exact
+places on one device, and that a log too large for the device is refused.
+
+The contract is in `src/kv/proof.rs` too. Beside the line that names it,
+Verus needs one line on `impl Layout`, because `of` has no `self`, and
+one on each of the constants `SB_LEN` and `SB_BLOCKS`.
+
+`of` calls `Config::check`, which section 42.1 proves. The proof also
+trusts `vstd`'s contracts for the operations used.
+
+Test: a wrong body is refused. With `<=` for `<` in the check against
+`blocks`, a log that starts at block 0, or no check of the page size,
+Verus says `postcondition not satisfied`.
 
 ## 43. Verus: a proof of the batch decoder
 
