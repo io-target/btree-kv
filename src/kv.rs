@@ -523,6 +523,13 @@ impl<D: Device + Clone> Store<D> {
         let Some((ckpt, start)) = decode_meta(&tree.meta()) else {
             return Err(Error::NotAStore("the checkpoint does not say where the log starts"));
         };
+        // the batches between would be in neither the tree nor the replay
+        if start.lsn - 1 > ckpt {
+            return Err(Error::Corrupt(format!(
+                "the checkpoint holds batch {ckpt}, but replay starts at {}",
+                start.lsn
+            )));
+        }
         // the records after the checkpoint, oldest first
         let mut records = Vec::new();
         let log_dev = Slice::new(dev, lay.log.0, lay.log.1).map_err(Error::Io)?;

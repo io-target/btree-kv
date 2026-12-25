@@ -449,6 +449,10 @@ The log is durable up to `lsn` before the slot is written, so only damage
 can make `lsn` greater than the last LSN of the log. Open then fails with
 `Corrupt`: new batches would get LSNs that the next replay skips.
 
+Only damage can make `position.lsn` greater than `lsn + 1`, too. Open then
+fails with `Corrupt`: the batches between are in neither the tree nor the
+replay.
+
 #### 5.1.3 Use cases
 
 | Case | What happens |

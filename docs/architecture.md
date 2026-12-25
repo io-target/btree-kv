@@ -305,9 +305,11 @@ flowchart TD
     same -- no --> nas
     same -- yes --> slot["Tree::open: the valid root slot<br/>with the greater number"]
     slot --> meta["its meta: L, and the position<br/>where replay starts"]
-    meta --> log["Wal::open: read units from that position,<br/>following the chain of unit checksums,<br/>until a block is not the next unit"]
+    meta --> gap{"replay starts after L + 1?"}
+    gap -- yes --> corrupt([Corrupt])
+    gap -- no --> log["Wal::open: read units from that position,<br/>following the chain of unit checksums,<br/>until a block is not the next unit"]
     log --> ahead{"the log ends before L?"}
-    ahead -- yes --> corrupt([Corrupt])
+    ahead -- yes --> corrupt
     ahead -- no --> rec{"a record<br/>with LSN > L?"}
     rec -- yes --> redo["decode -> replay(lsn, payload)<br/>-> tree.apply"]
     redo --> rec
