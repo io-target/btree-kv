@@ -295,7 +295,7 @@ fn superblock_whole(b: &[u8]) -> bool {
 }
 
 /// Read a whole superblock: the layout it gives for this device and configuration.
-fn read_superblock<D: Device>(b: &[u8], dev: &D, cfg: Config) -> Result<Layout> {
+fn read_superblock(b: &[u8], geo: Geometry, cfg: Config) -> Result<Layout> {
     let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
     let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     if u32_at(8) != SB_VERSION {
@@ -305,7 +305,6 @@ fn read_superblock<D: Device>(b: &[u8], dev: &D, cfg: Config) -> Result<Layout> 
     if u64_at(32) & !SB_RO_COMPAT != 0 || u64_at(40) & !SB_INCOMPAT != 0 || b[80] != SB_CRC32C {
         return Err(Error::NotAStore("the store uses a feature this code does not know"));
     }
-    let geo = dev.geometry();
     let same = u64_at(16) == cfg.id
         && u32_at(48) == geo.block_size
         && u32_at(52) as usize == cfg.page_size
@@ -444,7 +443,7 @@ impl<D: Device + Clone> Store<D> {
             let (r, got) = dev.read_at(block, dev.alloc_for_read(bs)).await;
             match r {
                 Ok(()) if superblock_whole(got.as_ref()) => {
-                    lay = read_superblock(got.as_ref(), &dev, cfg);
+                    lay = read_superblock(got.as_ref(), dev.geometry(), cfg);
                     break;
                 }
                 Ok(()) => {}

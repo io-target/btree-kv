@@ -852,7 +852,7 @@ fn the_log_and_the_tree_are_where_the_superblock_says() {
     let (r, b) = block_on(d.read_at(0, d.alloc(512)));
     r.unwrap();
     let b: &[u8] = b.as_ref();
-    assert_eq!(read_superblock(b, &d, CFG), Ok(lay));
+    assert_eq!(read_superblock(b, d.geometry(), CFG), Ok(lay));
     // places that are not on the device, or that lie over each other, are refused without a panic
     for (at, value) in [
         (56, 1u64),
@@ -868,7 +868,7 @@ fn the_log_and_the_tree_are_where_the_superblock_says() {
             log_blocks: u64::from_le_bytes(bad[64..72].try_into().unwrap()),
             ..CFG
         };
-        let r = read_superblock(&bad, &d, cfg);
+        let r = read_superblock(&bad, d.geometry(), cfg);
         assert!(matches!(r, Err(Error::NotAStore(_))), "{value} at {at}");
     }
 }
