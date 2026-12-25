@@ -326,7 +326,7 @@ impl<D: Device> Wal<D> {
         if let Some(e) = &st.failed {
             return Err(e.clone());
         }
-        if 4 + len > self.max_unit {
+        if len > self.max_record() {
             return Err(Error::TooLarge {
                 len,
                 max: self.max_record(),

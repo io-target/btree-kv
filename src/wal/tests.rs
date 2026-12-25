@@ -177,6 +177,10 @@ fn a_record_larger_than_a_unit_is_refused() {
     let max = wal.max_record();
     assert_eq!(wal.append(vec![0; max]), Ok(1));
     assert!(matches!(wal.append(vec![0; max + 1]), Err(Error::TooLarge { .. })));
+    // lengths where adding the four bytes of the length field would wrap
+    for len in [usize::MAX - 4, usize::MAX - 3, usize::MAX] {
+        assert_eq!(wal.check_room(len), Err(Error::TooLarge { len, max }));
+    }
     block_on(wal.durable(1)).unwrap();
 }
 
