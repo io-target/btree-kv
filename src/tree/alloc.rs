@@ -219,22 +219,20 @@ impl Bitmap {
 
     /// The map that [`Bitmap::to_bytes`] wrote. `None`: the bytes do not fit `pages`.
     pub fn from_bytes(bytes: &[u8], pages: u64) -> Option<Bitmap> {
-        let len = pages.div_ceil(64) as usize;
-        if bytes.len() != len * 8 {
+        if bytes.len() as u64 != pages.div_ceil(64) * 8 {
             return None;
         }
+        let len = bytes.len() / 8;
         let mut words = Vec::with_capacity(len);
         let mut used = 0;
         for i in 0..len {
             let word = u64_at(bytes, i * 8);
-            used += u64::from(word.count_ones());
-            words.push(word);
-        }
-        // no bit past the last page
-        for a in pages..len as u64 * 64 {
-            if words[(a / 64) as usize] >> (a % 64) & 1 == 1 {
+            // no bit past the last page
+            if i as u64 == pages / 64 && word >> (pages % 64) != 0 {
                 return None;
             }
+            used += u64::from(word.count_ones());
+            words.push(word);
         }
         Some(Bitmap {
             marks: vec![0; pages.div_ceil(64 * 64) as usize],
