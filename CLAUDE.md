@@ -135,7 +135,7 @@ Verus needs at the code:
 | Part | Where it goes |
 |---|---|
 | Contract of a function (`requires`, `ensures`) | One attribute line on the function, `#[cfg_attr(feature = "verify", verus_spec(...))]`, that calls a named spec function. The text of the contract is in the proof file |
-| Loop invariants and hints inside a body | The last resort. One line that names a spec function or calls a lemma, behind `cfg(feature = "verify")`. First try a contract on a helper, or a simpler body |
+| Loop invariants and hints inside a body | The last resort. One line that names a spec function or calls a lemma, behind `cfg(feature = "verify")`; an attribute on a loop goes behind `cfg(verus_only)`, because stable Rust refuses it. First try a contract on a helper, or a simpler body |
 | Spec functions, invariants, lemmas | A file of their own next to the code (`src/tree/alloc/proof.rs`), declared `#[cfg(feature = "verify")] mod proof;` |
 | Trusted contracts for `std` and other crates (`assume_specification`) | One file per layer, so what is trusted is easy to list |
 

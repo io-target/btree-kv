@@ -27,6 +27,8 @@ verify = true
 # feature is off.
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
+# `cargo verus` sets it; no other build does.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
