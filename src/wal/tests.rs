@@ -296,13 +296,25 @@ fn damaged_bytes_end_the_replay_without_a_panic() {
     }
 }
 
-/// A device where each read of more than one block gives a first block with `bytes` as the number of bytes of its unit.
-struct DamagedReread {
+/// A device whose reads can go wrong without an error: `damage` gets the number of each read (1 = the first one) and
+/// the bytes it returns.
+struct BadReads<F> {
     dev: Rc<SimDevice>,
-    bytes: u32,
+    reads: Cell<u64>,
+    damage: F,
 }
 
-impl Device for DamagedReread {
+impl<F: Fn(u64, &mut [u8])> BadReads<F> {
+    fn new(dev: &Rc<SimDevice>, damage: F) -> Self {
+        BadReads {
+            dev: dev.clone(),
+            reads: Cell::new(0),
+            damage,
+        }
+    }
+}
+
+impl<F: Fn(u64, &mut [u8])> Device for BadReads<F> {
     type Buf = Vec<u8>;
 
     fn geometry(&self) -> Geometry {
@@ -315,9 +327,8 @@ impl Device for DamagedReread {
 
     async fn read_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
         let (r, mut buf) = self.dev.read_at(block, buf).await;
-        if buf.len() > 512 {
-            buf[28..32].copy_from_slice(&self.bytes.to_le_bytes());
-        }
+        self.reads.set(self.reads.get() + 1);
+        (self.damage)(self.reads.get(), &mut buf);
         (r, buf)
     }
 
@@ -331,19 +342,72 @@ impl Device for DamagedReread {
 }
 
 #[test]
-fn another_header_in_the_second_read_of_a_unit_ends_the_replay() {
+fn another_header_in_the_second_read_of_a_unit_fails_the_open() {
     let d = dev(1024, 1);
     let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
     wal.append(rec(1, 700)).unwrap();
     block_on(wal.durable(1)).unwrap();
     // the unit has 2 blocks: 984 bytes fill them, 985 go past them
     for bytes in [0, 984, 985, u32::MAX] {
-        let bad = DamagedReread { dev: d.clone(), bytes };
-        let mut got = 0;
-        let wal = block_on(Wal::open(bad, ID, Position::START, |_, _| got += 1)).unwrap();
-        assert_eq!((got, wal.last_lsn()), (0, 0), "{bytes} bytes");
+        let bad = BadReads::new(&d, |_, b: &mut [u8]| {
+            if b.len() > 512 {
+                b[28..32].copy_from_slice(&bytes.to_le_bytes());
+            }
+        });
+        let r = block_on(Wal::open(bad, ID, Position::START, |_, _| {}));
+        assert!(matches!(r, Err(Error::Corrupt(_))), "{bytes} bytes: {r:?}");
     }
     assert_eq!(replay(&d, Position::START).1, vec![(1, rec(1, 700))]);
+}
+
+#[test]
+fn one_bad_read_of_a_good_unit_never_ends_the_log() {
+    // units of one block and of two
+    for len in [100, 700] {
+        let d = dev(1024, 1);
+        let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+        for n in 1..=3 {
+            wal.append(rec(n, len)).unwrap();
+            block_on(wal.durable(n)).unwrap();
+        }
+        let mut failed = 0;
+        // each byte of the header, and one of a record; the last 2 reads of 8 are behind the log
+        for (read, at) in (1..=8).flat_map(|r| (0..HDR).chain([100]).map(move |at| (r, at))) {
+            let bad = BadReads::new(&d, |n, b: &mut [u8]| {
+                if n == read {
+                    b[at] ^= 0xff;
+                }
+            });
+            let mut got = 0;
+            match block_on(Wal::open(bad, ID, Position::START, |_, _| got += 1)) {
+                Ok(wal) => assert_eq!((got, wal.last_lsn()), (3, 3), "{len} bytes, read {read}, byte {at}"),
+                Err(Error::Corrupt(_)) => failed += 1,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(failed > 0);
+    }
+}
+
+#[test]
+fn a_torn_unit_ends_the_log_also_if_its_unwritten_part_reads_differently_each_time() {
+    let d = dev(1024, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    for (n, len) in [(1, 100), (2, 700)] {
+        wal.append(rec(n, len)).unwrap();
+        block_on(wal.durable(n)).unwrap();
+    }
+    // only so many bytes of the second unit landed: a part of its first block, or that block; read 1 is the first unit
+    for landed in [HDR, 512] {
+        let torn = BadReads::new(&d, |n, b: &mut [u8]| {
+            if n > 1 {
+                b[landed..].fill(100 + n as u8);
+            }
+        });
+        let mut got = 0;
+        let wal = block_on(Wal::open(torn, ID, Position::START, |_, _| got += 1)).unwrap();
+        assert_eq!((got, wal.last_lsn()), (1, 1), "{landed} bytes landed");
+    }
 }
 
 #[test]

@@ -65,7 +65,8 @@ pub enum Error {
     /// [`Config::log_blocks`].
     LogFull,
     /// What was read from the device is not what was written there. From a read, that call fails and other pages
-    /// keep working. From [`Store::open`], a checkpoint or the log is damaged, and the store does not open.
+    /// keep working. From [`Store::open`], a checkpoint or the log is damaged, or two reads of the
+    /// log do not agree, and the store does not open.
     Corrupt(String),
     /// The device failed. If it failed a write (of a commit, `durable`, `apply_unlogged` or a checkpoint), the store
     /// is poisoned: every later call returns [`Error::Poisoned`]. A failed read fails only its own call.
@@ -125,6 +126,7 @@ impl From<crate::wal::Error> for Error {
             W::Full => Error::LogFull,
             W::TooLarge { .. } => Error::BatchTooLarge,
             W::BadDevice(m) => Error::BadConfig(m),
+            W::Corrupt(m) => Error::Corrupt(m),
         }
     }
 }

@@ -654,6 +654,7 @@ An LSN is the number of a record: 1, 2, 3, ...
 | Rule | Why |
 |---|---|
 | A unit is one device write, and its checksum covers header and records | A torn unit is simply not a unit |
+| `open` reads what is not a whole unit again before the log ends there | The next append writes over that place, so one bad read must not end the log. `Corrupt` if the header fits only the second time, or if it fits and the unit is whole the second time or its header differs. What is behind the header is not compared: in a torn unit it may never have been written, and may read differently each time |
 | Each unit holds the first LSN it carries and the checksum of the unit before it | Replay follows this chain and stops at the first block that is not the next unit. Old bytes left in the ring can never be taken for it |
 | Every unit holds the log id | A log made by an earlier format of the same device is not replayed |
 | A unit never wraps around the ring's end | If it does not fit there, a pad unit fills the rest and the unit goes to block 0. So a unit is always one run of blocks |
@@ -709,6 +710,13 @@ log, and calls them.
 - A position taken while a unit is being written does not skip that unit.
 - Any flipped byte in the ring ends the replay early, with no panic and no
   wrong record.
+- A byte that is wrong in one read only never ends the log: the open
+  delivers every record or fails.
+
+Two limits of the second read. Behind a page cache (`FileDevice`, or
+`UringDevice` without direct I/O) it can get the same wrong bytes from the
+cache. And if what is behind the header is read wrong both times, a good
+unit looks like a torn one, and the log ends there.
 
 ## 10. `kv`: the store
 
@@ -3481,10 +3489,9 @@ are not under Verus, because they hold the generic device.
 
 `read_unit` reads a unit of more than one block, unless it is a pad, a
 second time, as a whole, and takes the number of bytes from that second
-read. The proof is about the first read. It covers the second only if the
-device gives the same header again: if the header and the number of bytes
-there go past the `n` blocks, `read_unit` panics, because it does not
-check that number before it slices (#42).
+read. `check_unit` calls `check_header` on that read too, and takes the
+unit only if it covers the same `n` blocks. So the proof holds for both
+reads, and the number of bytes fits the buffer before it is used (#42).
 
 The contracts and the lemma are in `src/wal/proof.rs`, as in section 44.
 The proof trusts what sections 42 and 44 list for the operations used,

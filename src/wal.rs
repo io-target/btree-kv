@@ -53,6 +53,8 @@ pub enum Error {
     TooLarge { len: usize, max: usize },
     /// The device is too small or its blocks are too small for a log.
     BadDevice(&'static str),
+    /// Two reads of the same blocks do not agree on what is there.
+    Corrupt(String),
 }
 
 impl fmt::Display for Error {
@@ -62,6 +64,7 @@ impl fmt::Display for Error {
             Error::Full => f.write_str("the log is full"),
             Error::TooLarge { len, max } => write!(f, "record of {len} bytes, at most {max}"),
             Error::BadDevice(m) => write!(f, "bad log device: {m}"),
+            Error::Corrupt(m) => f.write_str(m),
         }
     }
 }
@@ -340,46 +343,70 @@ impl<D: Device> Wal<D> {
     }
 
     /// Read the unit that should start at `at`. `None`: what is there is not that unit, so the log ends here.
+    ///
+    /// The next append writes over the place where the log ends. So one bad read must not end it: what is not a whole
+    /// unit is read again. It is an error if the header or the whole unit fits only the second time, or if
+    /// a header that fits differs.
     async fn read_unit(&self, at: Position) -> Result<Option<(Unit, D::Buf)>> {
-        let (r, mut buf) = self.dev.read_at(at.block, self.dev.alloc(self.shape.bs)).await;
-        r.map_err(Error::Io)?;
+        let mut buf = self.read(at.block, self.shape.bs).await?;
+        let differ = || Error::Corrupt(format!("two reads of the log unit at block {} differ", at.block));
         let Some(blocks) = self.shape.check_header(self.id, buf.as_ref(), at) else {
-            return Ok(None);
+            // not compared byte by byte: a block that was never written may give other bytes each time
+            let again = self.read(at.block, self.shape.bs).await?;
+            let fits = self.shape.check_header(self.id, again.as_ref(), at).is_some();
+            return if fits { Err(differ()) } else { Ok(None) };
         };
+        let mut same = true;
         if blocks > 1 && u32_at(buf.as_ref(), 36) & PAD == 0 {
-            let (r, whole) = self
-                .dev
-                .read_at(at.block, self.dev.alloc(blocks as usize * self.shape.bs))
-                .await;
-            r.map_err(Error::Io)?;
+            let whole = self.read(at.block, blocks as usize * self.shape.bs).await?;
+            same = whole.as_ref()[..HDR] == buf.as_ref()[..HDR];
             buf = whole;
-            // a device can give other bytes this time: `bytes` must still fit the buffer
-            if self.unit_blocks(buf.as_ref(), at) != Some(blocks) {
+        }
+        if let Some(unit) = self.check_unit(buf.as_ref(), at, blocks) {
+            return Ok(Some((unit, buf)));
+        }
+        if same {
+            // only the header is compared: what is behind it in a torn unit may never have been written, and may give
+            // other bytes each time
+            let again = self.read(at.block, buf.as_ref().len()).await?;
+            let same = again.as_ref()[..HDR] == buf.as_ref()[..HDR];
+            if same && self.check_unit(again.as_ref(), at, blocks).is_none() {
                 return Ok(None);
             }
         }
-        let b = buf.as_ref();
+        Err(differ())
+    }
+
+    /// Read `len` bytes from `block` on.
+    async fn read(&self, block: u64, len: usize) -> Result<D::Buf> {
+        let (r, buf) = self.dev.read_at(block, self.dev.alloc(len)).await;
+        r.map_err(Error::Io)?;
+        Ok(buf)
+    }
+
+    /// The unit in `b`, if that is a whole unit of `blocks` blocks expected at `at`.
+    fn check_unit(&self, b: &[u8], at: Position, blocks: u64) -> Option<Unit> {
+        // a device can give another header than in the first read: `bytes` must still fit the buffer
+        if self.shape.check_header(self.id, b, at) != Some(blocks) {
+            return None;
+        }
         let (records, bytes) = (u64::from(u32_at(b, 24)), u32_at(b, 28) as usize);
         if u32_at(b, 0) != crc32c(0, &b[4..HDR + bytes]) {
-            return Ok(None);
+            return None;
         }
         // the records must fill the unit exactly
         let mut rest = &b[HDR..HDR + bytes];
         for _ in 0..records {
             if rest.len() < 4 || rest.len() - 4 < u32_at(rest, 0) as usize {
-                return Ok(None);
+                return None;
             }
             rest = &rest[4 + u32_at(rest, 0) as usize..];
         }
-        if !rest.is_empty() {
-            return Ok(None);
-        }
-        let unit = Unit {
+        rest.is_empty().then(|| Unit {
             at,
             blocks,
             last: at.lsn + records - 1,
-        };
-        Ok(Some((unit, buf)))
+        })
     }
 
     // ------------------------------------------------------------ append
