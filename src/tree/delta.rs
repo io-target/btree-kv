@@ -15,12 +15,23 @@
 use crate::io::crc32c;
 use crate::tree::meta::{u32_at, u64_at};
 use crate::tree::page::{self, ChildRef};
+#[cfg(feature = "verify")]
+use vstd::prelude::*;
 
+#[cfg(feature = "verify")]
+mod proof;
+
+#[cfg_attr(feature = "verify", verus_verify)]
 const MAGIC: u32 = 0x5044_5442; // "BTDP"
+#[cfg_attr(feature = "verify", verus_verify)]
 const HDR: usize = 24;
+#[cfg_attr(feature = "verify", verus_verify)]
 const ENTRY_HDR: usize = 24;
+#[cfg_attr(feature = "verify", verus_verify)]
 const RESTART: u32 = 1 << 31;
+#[cfg_attr(feature = "verify", verus_verify)]
 const PUT: u8 = 1;
+#[cfg_attr(feature = "verify", verus_verify)]
 const DEL: u8 = 2;
 
 /// Add "set `key` to `val`" to a list of changes.
@@ -42,17 +53,20 @@ pub(crate) fn push_del(out: &mut Vec<u8>, key: &[u8]) {
 /// One change: the key, and the value of a put.
 type Change<'a> = (&'a [u8], Option<&'a [u8]>);
 
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::take_post(old(b)@, final(b)@, n, r)))]
 fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (head, tail) = b.split_at_checked(n)?;
     *b = tail;
     Some(head)
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::take_u16_post(old(b)@, final(b)@, r)))]
 fn take_u16(b: &mut &[u8]) -> Option<usize> {
     let l = take(b, 2)?;
     Some(usize::from(u16::from_le_bytes([l[0], l[1]])))
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::next_change_post(old(b)@, final(b)@, r)))]
 fn next_change<'a>(b: &mut &'a [u8]) -> Option<Change<'a>> {
     match take(b, 1)?[0] {
         PUT => {
@@ -174,6 +188,7 @@ pub(crate) fn seal(p: &mut [u8], addr: u64, used: usize) -> u32 {
 }
 
 /// The entries of the delta page that `named` names. `None`: the bytes are not that page, or it is damaged.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures proof::entries_post(p, r)))]
 pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
     let used = u32_at(p, 20) as usize;
     let ours = u32_at(p, 0) == crc32c(0, &p[4..]) && u32_at(p, 0) == named.crc && u32_at(p, 4) == MAGIC;
@@ -182,6 +197,7 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
     }
     let mut out = Vec::new();
     let mut at = HDR;
+    #[cfg_attr(verus_only, verus_spec(invariant proof::entries_inv(p, used, at, out@)))]
     for _ in 0..u32_at(p, 16) {
         if used - at < ENTRY_HDR {
             return None;
@@ -195,6 +211,7 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
         let changes = &p[at + ENTRY_HDR..end];
         // every change must parse: applying an entry later must not meet damaged bytes
         let mut rest = changes;
+        #[cfg_attr(verus_only, verus_spec(invariant proof::changes_inv(changes@, rest@), decreases rest.len()))]
         while !rest.is_empty() {
             next_change(&mut rest)?;
         }
