@@ -25,6 +25,8 @@ use crate::io::{Device, Event, crc32c};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
 mod proof;
@@ -138,7 +140,7 @@ impl Shape {
 
     /// Check the header in `b`, the first block of a unit of log `id` expected at `at`, and return how many blocks the
     /// unit covers.
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::check_header_pre(self, b, at) ensures proof::check_header_post(self, b, at, r)))]
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::check_header_pre(self, b, at) ensures proof::check_header_post(self, id, b, at, r)))]
     fn check_header(&self, id: u64, b: &[u8], at: Position) -> Option<u64> {
         let (bytes, flags) = (u32_at(b, 28) as usize, u32_at(b, 36));
         let ours = u32_at(b, 4) == MAGIC && u64_at(b, 8) == id;
@@ -241,7 +243,7 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(b, at, 8)))]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, at, 8) ensures proof::u64_post(b, at, r)))]
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([
         b[at],
@@ -255,17 +257,21 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     ])
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(b), at, 4) ensures proof::put_u32_post(old(b), final(b), at, v)))]
 fn put_u32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(b), at, 8) ensures proof::put_u64_post(old(b), final(b), at, v)))]
 fn put_u64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
 /// Write the header and the records of a unit into `b` and return its checksum.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::encode_pre(old(b), records) ensures proof::encode_post(id, old(b), final(b), unit, flags, records, r)))]
 fn encode(id: u64, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -> u32 {
     let mut at = HDR;
+    #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::encoding(old(b), b, records, it.index@, at)))]
     for r in records {
         put_u32(b, at, r.len() as u32);
         b[at + 4..at + 4 + r.len()].copy_from_slice(r);

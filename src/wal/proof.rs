@@ -88,6 +88,82 @@ pub(super) open spec fn u32_post(b: &[u8], at: usize, r: u32) -> bool {
     r == u32_in(b, at as int)
 }
 
+/// The little-endian number in the eight bytes at `at`.
+pub(super) open spec fn u64_in(b: &[u8], at: int) -> u64 {
+    vstd::bytes::spec_u64_from_le_bytes(
+        seq![b@[at], b@[at + 1], b@[at + 2], b@[at + 3], b@[at + 4], b@[at + 5], b@[at + 6], b@[at + 7]],
+    )
+}
+
+pub(super) open spec fn u64_post(b: &[u8], at: usize, r: u64) -> bool {
+    r == u64_in(b, at as int)
+}
+
+/// `after` is `before` with other bytes in the `n` bytes at `at` only. The last line says of each run of bytes after
+/// them what the line before says of each byte: a checksum is taken of a run.
+pub(super) open spec fn wrote(before: &[u8], after: &[u8], at: int, n: int) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int| 0 <= i < at || at + n <= i < before.len() ==> after[i] == before[i]
+    &&& forall|i: int, j: int|
+        at + n <= i <= j <= before.len() ==> #[trigger] after@.subrange(i, j) =~= before@.subrange(i, j)
+}
+
+/// The contract of `put_u32`: `u32_at` reads `v` there, and no other byte changed.
+pub(super) open spec fn put_u32_post(before: &[u8], after: &[u8], at: usize, v: u32) -> bool {
+    wrote(before, after, at as int, 4) && u32_in(after, at as int) == v
+}
+
+/// The contract of `put_u64`: `u64_at` reads `v` there, and no other byte changed.
+pub(super) open spec fn put_u64_post(before: &[u8], after: &[u8], at: usize, v: u64) -> bool {
+    wrote(before, after, at as int, 8) && u64_in(after, at as int) == v
+}
+
+/// Bytes that the records from number `i` on take in a unit: each has its length field before it.
+pub(super) open spec fn taken(records: Seq<Vec<u8>>, i: int) -> nat
+    decreases records.len() - i,
+{
+    if 0 <= i < records.len() {
+        (4 + records[i].len() + taken(records, i + 1)) as nat
+    } else {
+        0
+    }
+}
+
+/// What `encode` needs: room for the header and the records, and counts that fit their fields.
+pub(super) open spec fn encode_pre(b: &[u8], records: &[Vec<u8>]) -> bool {
+    &&& super::HDR + taken(records@, 0) <= b.len()
+    &&& taken(records@, 0) <= u32::MAX
+    &&& records.len() <= u32::MAX
+}
+
+/// The loop of `encode`: `at` is where record number `i` goes.
+pub(super) open spec fn encoding(before: &[u8], b: &[u8], records: &[Vec<u8>], i: int, at: usize) -> bool {
+    &&& encode_pre(before, records)
+    &&& b.len() == before.len()
+    &&& at + taken(records@, i) == super::HDR + taken(records@, 0)
+}
+
+/// The contract of `encode`: the header says what was written, and the checksum that is returned is in it and is
+/// the one of the header and the records.
+pub(super) open spec fn encode_post(
+    id: u64,
+    before: &[u8],
+    b: &[u8],
+    unit: &Unit,
+    flags: u32,
+    records: &[Vec<u8>],
+    r: u32,
+) -> bool {
+    let bytes = taken(records@, 0) as int;
+    &&& b.len() == before.len()
+    &&& expected(b, id, unit.at)
+    &&& u32_in(b, 24) == records.len()
+    &&& u32_in(b, 28) == bytes
+    &&& u32_in(b, 36) == flags
+    &&& r == u32_in(b, 0)
+    &&& r == crate::io::trusted::crc_of(0, b@.subrange(4, super::HDR + bytes))
+}
+
 /// `b` holds the whole first block, and `at` lies in the ring. `at` can come from the device, and nothing checks it
 /// before: `read_unit` reads the block at `at.block` first, and a device refuses a block past its end.
 pub(super) open spec fn check_header_pre(sh: &Shape, b: &[u8], at: Position) -> bool {
@@ -96,25 +172,46 @@ pub(super) open spec fn check_header_pre(sh: &Shape, b: &[u8], at: Position) -> 
     &&& at.block < sh.blocks
 }
 
-/// The unit states no more bytes than fit into a unit, and does not cross the end of the ring. It is a pad unit, which
-/// has no records and takes the rest of the ring, or has the blocks that its bytes need. `header_is_enough` says what
-/// follows.
-pub(super) open spec fn check_header_post(sh: &Shape, b: &[u8], at: Position, r: Option<u64>) -> bool {
-    r matches Some(n) ==> {
-        let bytes = u32_in(b, 28);
-        &&& bytes <= sh.max_unit
-        &&& at.block + n <= sh.blocks
-        &&& (bytes == 0 && at.block + n == sh.blocks) || n == unit(sh, bytes as int)
+/// The header in `b` is of the unit of log `id` that is expected at `at`.
+pub(super) open spec fn expected(b: &[u8], id: u64, at: Position) -> bool {
+    &&& u32_in(b, 4) == super::MAGIC
+    &&& u64_in(b, 8) == id
+    &&& u64_in(b, 16) == at.lsn
+    &&& u32_in(b, 32) == at.prev_crc
+}
+
+/// The blocks of the unit whose header is in `b`, or `None` if that is not the header of the unit expected at `at`.
+/// The unit states no more bytes than fit into a unit, and does not cross the end of the ring. It is a pad unit,
+/// which has no records and takes the rest of the ring, or has the blocks that its bytes need. `header_is_enough`
+/// says what follows.
+pub(super) open spec fn blocks_in(sh: &Shape, id: u64, b: &[u8], at: Position) -> Option<u64> {
+    let bytes = u32_in(b, 28);
+    let to_end = (sh.blocks - at.block) as u64;
+    if !expected(b, id, at) || bytes > sh.max_unit {
+        None
+    } else if u32_in(b, 36) & super::PAD != 0 {
+        if bytes == 0 && u32_in(b, 24) == 0 { Some(to_end) } else { None }
+    } else if unit(sh, bytes as int) <= to_end {
+        Some(unit(sh, bytes as int) as u64)
+    } else {
+        None
     }
 }
 
+/// The contract of `check_header`.
+pub(super) open spec fn check_header_post(sh: &Shape, id: u64, b: &[u8], at: Position, r: Option<u64>) -> bool {
+    r == blocks_in(sh, id, b, at)
+}
+
 /// A unit that `check_header` accepts has a block, and its blocks hold the header and the bytes of records it states.
-proof fn header_is_enough(sh: &Shape, b: &[u8], at: Position, n: u64)
+proof fn header_is_enough(sh: &Shape, id: u64, b: &[u8], at: Position, n: u64)
     requires
         check_header_pre(sh, b, at),
-        check_header_post(sh, b, at, Some(n)),
+        check_header_post(sh, id, b, at, Some(n)),
     ensures
         1 <= n,
+        at.block + n <= sh.blocks,
+        u32_in(b, 28) <= sh.max_unit,
         super::HDR + u32_in(b, 28) <= n * sh.bs,
 {
     let used = super::HDR + u32_in(b, 28);
@@ -340,7 +437,7 @@ fn check_header_keeps_its_contract(sh: &Shape, id: u64, b: &[u8], at: Position) 
     let r = sh.check_header(id, b, at);
     proof {
         if let Some(n) = r {
-            header_is_enough(sh, b, at, n);
+            header_is_enough(sh, id, b, at, n);
         }
     }
     r
@@ -367,6 +464,38 @@ fn check_room_keeps_its_contract(st: &State, sh: &Shape, len: usize) -> (r: Resu
 {
     proof { state_ok_is_enough(st, sh); }
     st.check_room(sh, len)
+}
+
+/// A pad unit that was written passes `check_header` with the rest of the ring, which is its block count.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_pad_header_passes(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit) -> (r: Option<u64>)
+    requires
+        check_header_pre(sh, old(b), unit.at),
+        unit.blocks == sh.blocks - unit.at.block,
+    ensures
+        r == Some(unit.blocks),
+{
+    super::encode(id, b, unit, super::PAD, &[]);
+    assert(super::PAD & super::PAD != 0) by (bit_vector);
+    sh.check_header(id, b, unit.at)
+}
+
+/// A unit of records that was written passes `check_header` with its block count: the blocks its records need,
+/// if they fit a unit and the unit ends before the ring does.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_unit_header_passes(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit, records: &[Vec<u8>]) -> (r: Option<u64>)
+    requires
+        check_header_pre(sh, old(b), unit.at),
+        encode_pre(old(b), records),
+        taken(records@, 0) <= sh.max_unit,
+        unit.blocks == self::unit(sh, taken(records@, 0) as int),
+        unit.at.block + unit.blocks <= sh.blocks,
+    ensures
+        r == Some(unit.blocks),
+{
+    super::encode(id, b, unit, 0, records);
+    assert(0u32 & super::PAD == 0) by (bit_vector);
+    sh.check_header(id, b, unit.at)
 }
 
 } // verus!
