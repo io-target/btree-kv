@@ -156,6 +156,7 @@ This file describes what is built. It grows with each commit.
 - [45. Verus: a proof of the header check of the log](#45-verus-a-proof-of-the-header-check-of-the-log)
 - [46. TLA+: a model of commit, checkpoint, crash and replay](#46-tla-a-model-of-commit-checkpoint-crash-and-replay)
 - [47. Verus: a proof of the delta page decoders](#47-verus-a-proof-of-the-delta-page-decoders)
+- [48. Verus: what is written is read back](#48-verus-what-is-written-is-read-back)
 
 ## 1. `io`: the device and the clock
 
@@ -3373,11 +3374,10 @@ damage; the proof covers every content.
 | Proved, for a page of at least `MIN_PAGE` bytes | |
 |---|---|
 | Always | No panic, no index out of bounds, no overflow |
-| `Slot::decode` gives `Some(slot)` | `slot.meta.len() <= MAX_META` and `slot.height >= 1` |
-| `decode_bits` gives `Some((bits, next))` | `bits` are the bytes of the page right after the header, at most `bits_per_page` of them |
+| `Slot::decode` gives `Some(slot)` | Exactly when the checksum, the magic, the version, the feature bits and the page size are right, the meta has at most `MAX_META` bytes and the height is 1 to 255. Each field is the number at its offset |
+| `decode_bits` gives `Some((bits, next))` | Exactly when the page is the one that `named` names. `bits` are the bytes right after the header, at most `bits_per_page` of them |
 
-That a good page is accepted, and that the fields come from the right
-offsets, is not proved; the unit tests in `meta.rs` check it. The callers
+Section 48 proves that both read back what the encoders wrote. The callers
 in `tree.rs` are async and not proved: they read pages of
 `Config::page_size`, which `Core::blocks_per_page` has checked, and rely
 on the device to give back a buffer of that length.
@@ -3385,16 +3385,15 @@ on the device to give back a buffer of that length.
 | Part | Where |
 |---|---|
 | The contracts | `src/tree/meta/proof.rs` |
-| Trusted: `crc32c_append` of the `crc32c` crate returns for every input. Nothing is said about the value | `src/io/trusted.rs` |
-| Trusted: `to_vec` of a slice gives as many elements. `vstd` has no contract for it | `src/tree/trusted.rs` |
+| Trusted: `crc32c_append` of the `crc32c` crate returns for every input, and gives the same checksum for the same bytes. Nothing is said about the value | `src/io/trusted.rs` |
+| Trusted: `to_vec` of a slice gives a clone of each element. `vstd` has no contract for it | `src/tree/trusted.rs` |
 
 `vstd`'s own contracts, here for `from_le_bytes`, `u8::try_from` and
 slices, are trusted as in section 42.
 
 Verus reads only what is marked for it, so each constant a contract or a
-proved body names has an attribute line too. `decode` sits in an `impl`
-block of its own, because the mark on the block holds for every function
-in it.
+proved body names has an attribute line too, and so has the `impl` block
+of `Slot`.
 
 Test: without `meta_len > MAX_META` in `Slot::decode`, Verus says
 `precondition not satisfied` at the slice of the meta; without
@@ -3414,8 +3413,8 @@ bytes read from the device. The proof covers `take`, `take_len`,
 | `decode(bytes)` | `Ok` exactly when `bytes` is a payload and then whole operations up to the last byte; payload and operations are those parts of `bytes` |
 | After `Ok` | Every key and value that `next_op` gives lies inside `bytes`, and it never gives `None` before the bytes end. This is the `debug_assert!` in `Ops::next` |
 
-Not proved: that `decode` gives back what `put`, `del` and `del_range`
-wrote, and the body of `Ops::next` itself. A slice in Verus is its bytes and
+Section 48 proves that `decode` gives back what `put`, `del` and
+`del_range` wrote. Not proved: the body of `Ops::next` itself. A slice in Verus is its bytes and
 not its address, so "lies inside `bytes`" means "is equal to a piece
 of `bytes`".
 
@@ -3485,9 +3484,9 @@ block is whatever the device has. The proof covers `check_header`,
 | Always | No panic, no index out of bounds, no overflow |
 | On `Some(n)`, the ring | `n >= 1` and `at.block + n <= blocks`: the unit does not cross the end of the ring |
 | On `Some(n)`, the bytes | The header states at most `max_unit` bytes of records, and the header and those bytes fit into `n` blocks |
+| `Some` exactly when | The magic, the log id, the LSN and the checksum of the unit before are the expected ones, and the two rows above can be kept; a pad unit also has no records |
 
-Not proved: that the header of a good unit is accepted; the tests of the
-log replay such units. `read_unit`, `open` and the walk over the records
+Section 48 proves that the header of a written unit is accepted. `read_unit`, `open` and the walk over the records
 are not under Verus, because they hold the generic device.
 
 `read_unit` reads a unit of more than one block, unless it is a pad, a
@@ -3633,3 +3632,61 @@ Test: a wrong body is refused. With `split_at` for `split_at_checked` in
 `take`, Verus says `precondition not satisfied`; if `entries` skips the
 changes instead of parsing them, `invariant not satisfied at end of loop
 body`.
+
+## 48. Verus: what is written is read back
+
+The proofs above are about reading: no bytes do harm. This one joins the
+two sides: what an encoder writes is what its decoder reads. Each row is a
+function in a proof file that calls the encoder and then the decoder, as
+they ship.
+
+| Written by | Read by | Proved | Function |
+|---|---|---|---|
+| `Slot::encode` | `Slot::decode` | `Some`, with every field and the meta | `a_slot_round_trips` in `src/tree/meta/proof.rs` |
+| `encode_bits` | `decode_bits` | `Some`, with the bits and the next page, if the page is named by its address and the checksum that `encode_bits` returned | `a_chain_page_round_trips`, there too |
+| `Layout::of`, `superblock` | `superblock_whole`, `read_superblock` | The same layout | `a_superblock_round_trips` in `src/kv/proof.rs` |
+| `encode_meta` | `decode_meta` | The same LSN and replay position | `a_meta_round_trips`, there too |
+| `wal::encode` | `Shape::check_header` | The block count of the unit, for a pad unit and for a unit of records | `a_pad_header_passes`, `a_unit_header_passes` in `src/wal/proof.rs` |
+| `put`, `del`, `del_range` | `decode`, `next_op` | The payload, the operations the batch had before, then these three in order | `put_del_del_range_come_back` in `src/tree/batch/proof.rs` |
+
+An encoder writes each number with `put_u32` or `put_u64`, the other side
+of `u32_at` and `u64_at`. With all the slice copies in the body of
+`Slot::encode`, Verus gives up (`resource limit exceeded`).
+
+Not proved: the records in a log unit, neither their length fields nor
+their bytes, and `check_unit`, which reads them; `Batch::clear`; the async
+code that carries the bytes to the device and back.
+
+What it trusts, besides what the sections above list:
+
+| Trusted, in `src/io/trusted.rs` | Note |
+|---|---|
+| `crc32c_append` gives the same checksum for the same bytes | A reader compares the stored checksum with one it computes |
+| `to_le_bytes` of `u32` and `u64` | `from_le_bytes` reads the bytes back as the number |
+| `fill` keeps the length of the slice | No decoder reads the zero bytes, so nothing is said about them |
+
+They are in the file of `io`, the one layer that `tree`, `kv` and `wal`
+all may name, because Verus takes one contract for a function only.
+
+What the callers must keep. Verus does not check them:
+
+| Function | Asked | Why it holds |
+|---|---|---|
+| `Slot::encode` | A page of `MIN_PAGE` to `u32::MAX` bytes | `Core::ckpt_slot_page` allocates `page_size` bytes, 4 KiB to 32 KiB as `Core::blocks_per_page` checks, and relies on the device to give a buffer of that length |
+| | At most `MAX_META` bytes of meta | `Tree::checkpoint` and `checkpoint_end` refuse more |
+| | A height of 1 or more | A new tree has 1, `Slot::decode` gives no 0, and `collapse_root` stops at 1 |
+| `encode_bits` | A page as above, with room for the bits | Each caller in `core.rs` cuts the bytes into chunks of at most `bits_per_page` |
+| `superblock` | `b` is a block, from `SB_LEN` to `u32::MAX` bytes | `Store::create` allocates one. `Layout::of` refuses a smaller one, and a block size is a `u32` |
+| | `page_size` fits a `u32` | `Tree::check_create` comes first and refuses more than 32 KiB |
+| `encode_meta`, for the round trip | The replay position has an LSN from 1 to `MAX_START_LSN` | `Position::START` has 1, and the LSNs count up from there. `Store::checkpoint_now` refuses a higher one before it writes |
+| `wal::encode` | `b` has room for the header and the records | `next_unit` allocates `unit_blocks(group.bytes)` blocks, and `append` adds `4 + len` to `group.bytes` for each record; a pad has one block |
+| | The bytes and the number of the records fit a `u32` | A group has at most `max_unit` bytes. That is less than 64 blocks, and a block is no larger than a page, at most 32 KiB |
+| | For the round trip: `at.block < blocks` | `Position::START` has block 0, `Wal::after` takes the block modulo `blocks`, and `read_unit` could read the block at a position from the root slot |
+| | For the round trip: a unit of records ends before the ring does, and a pad unit takes the rest of the ring | `next_unit` writes a pad unit of `blocks - at.block` blocks first if the unit does not fit |
+| `with_payload`, `put`, `del`, `del_range` | Each slice is shorter than 4 GiB | **No code checks it.** A longer one has its length cut. `Store::commit` refuses such a batch, because no log unit is that large. `Store::apply_unlogged` and the batch of the checkpoint hook have no such check |
+| `put`, `del`, `del_range`, for the round trip | The batch was a payload and whole operations before | `with_payload` and the three keep it so, which is proved. `clear` cuts the buffer where the operations begin. The fields are private |
+
+Test: a wrong body is refused with `postcondition not satisfied`: the
+change list chain and the delta directory swapped in `Slot::encode`, the
+length of the value before that of the key in `put`, or `at` for
+`at - HDR` in `wal::encode`.

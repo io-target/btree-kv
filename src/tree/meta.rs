@@ -26,6 +26,8 @@
 
 use crate::io::crc32c;
 use crate::tree::page::ChildRef;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
 mod proof;
@@ -48,12 +50,12 @@ const BITS_HDR: usize = 32;
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 pub const MAX_META: usize = 256;
 
-#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(p, at, 4)))]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(p, at, 4) ensures proof::u32_post(p, at, r)))]
 pub(super) fn u32_at(p: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
 }
 
-#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(p, at, 8)))]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(p, at, 8) ensures proof::u64_post(p, at, r)))]
 pub(super) fn u64_at(p: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([
         p[at],
@@ -68,7 +70,7 @@ pub(super) fn u64_at(p: &[u8], at: usize) -> u64 {
 }
 
 /// A chain as the root slot names it: its first page, and how many there are.
-#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(p, at, 16)))]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(p, at, 16) ensures proof::chain_post(p, at, r)))]
 fn chain_at(p: &[u8], at: usize) -> (ChildRef, u32) {
     let head = ChildRef {
         addr: u64_at(p, at),
@@ -77,9 +79,28 @@ fn chain_at(p: &[u8], at: usize) -> (ChildRef, u32) {
     (head, u32_at(p, at + 12))
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(p), at, 4) ensures proof::put_u32_post(old(p), final(p), at, v)))]
+fn put_u32(p: &mut [u8], at: usize, v: u32) {
+    p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(p), at, 8) ensures proof::put_u64_post(old(p), final(p), at, v)))]
+fn put_u64(p: &mut [u8], at: usize, v: u64) {
+    p[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Write a chain as the root slot names it: what `chain_at` reads.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(p), at, 16) ensures proof::put_chain_post(old(p), final(p), at, head, pages)))]
+fn put_chain(p: &mut [u8], at: usize, head: ChildRef, pages: u32) {
+    put_u64(p, at, head.addr);
+    put_u32(p, at + 8, head.crc);
+    put_u32(p, at + 12, pages);
+}
+
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(old(p), 0, 4) ensures proof::seal_post(old(p), final(p), r)))]
 fn seal(p: &mut [u8]) -> u32 {
     let crc = crc32c(0, &p[4..]);
-    p[0..4].copy_from_slice(&crc.to_le_bytes());
+    put_u32(p, 0, crc);
     crc
 }
 
@@ -105,41 +126,31 @@ pub(crate) struct Slot {
     pub meta: Vec<u8>,
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 impl Slot {
     /// Write the slot into the page `p`.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::encode_pre(self, old(p)) ensures proof::encode_post(self, old(p), final(p))))]
     pub fn encode(&self, p: &mut [u8]) {
         p.fill(0);
-        p[4..8].copy_from_slice(&SLOT_MAGIC.to_le_bytes());
-        p[8..12].copy_from_slice(&VERSION.to_le_bytes());
-        let psz = p.len() as u32;
-        p[12..16].copy_from_slice(&psz.to_le_bytes());
-        p[16..24].copy_from_slice(&self.seq.to_le_bytes());
-        p[24..32].copy_from_slice(&INCOMPAT_KNOWN.to_le_bytes());
-        p[32..40].copy_from_slice(&self.root.addr.to_le_bytes());
-        p[40..44].copy_from_slice(&self.root.crc.to_le_bytes());
-        p[44..48].copy_from_slice(&u32::from(self.height).to_le_bytes());
-        p[48..56].copy_from_slice(&self.pages.to_le_bytes());
-        let chains = [
-            (self.bitmap, self.bitmap_pages),
-            (self.changes, self.change_pages),
-            (self.deltas, self.delta_pages),
-        ];
-        for (i, (head, pages)) in chains.into_iter().enumerate() {
-            let at = 56 + 16 * i;
-            p[at..at + 8].copy_from_slice(&head.addr.to_le_bytes());
-            p[at + 8..at + 12].copy_from_slice(&head.crc.to_le_bytes());
-            p[at + 12..at + 16].copy_from_slice(&pages.to_le_bytes());
-        }
-        p[104..108].copy_from_slice(&(self.meta.len() as u32).to_le_bytes());
+        put_u32(p, 4, SLOT_MAGIC);
+        put_u32(p, 8, VERSION);
+        put_u32(p, 12, p.len() as u32);
+        put_u64(p, 16, self.seq);
+        put_u64(p, 24, INCOMPAT_KNOWN);
+        put_u64(p, 32, self.root.addr);
+        put_u32(p, 40, self.root.crc);
+        put_u32(p, 44, u32::from(self.height));
+        put_u64(p, 48, self.pages);
+        put_chain(p, 56, self.bitmap, self.bitmap_pages);
+        put_chain(p, 72, self.changes, self.change_pages);
+        put_chain(p, 88, self.deltas, self.delta_pages);
+        put_u32(p, 104, self.meta.len() as u32);
         p[SLOT_HDR..SLOT_HDR + self.meta.len()].copy_from_slice(&self.meta);
         seal(p);
     }
-}
 
-#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
-impl Slot {
     /// Read a slot. `None`: the page is not a whole, valid slot of a store with this page size.
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::is_page(p) ensures proof::slot_post(r)))]
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::is_page(p) ensures proof::slot_post(p, r)))]
     pub fn decode(p: &[u8]) -> Option<Slot> {
         if u32_at(p, 0) != crc32c(0, &p[4..]) || u32_at(p, 4) != SLOT_MAGIC || u32_at(p, 8) != VERSION {
             return None;
@@ -182,19 +193,20 @@ pub(crate) fn bits_per_page(psz: usize) -> usize {
 }
 
 /// Write one page of the bitmap chain into `p` and return its checksum. `next`: the page after it (zero for the last).
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::bits_pre(old(p), bits) ensures proof::bits_written(old(p), final(p), addr, next, bits, r)))]
 pub(crate) fn encode_bits(p: &mut [u8], addr: u64, next: ChildRef, bits: &[u8]) -> u32 {
     p.fill(0);
-    p[4..8].copy_from_slice(&BITS_MAGIC.to_le_bytes());
-    p[8..16].copy_from_slice(&addr.to_le_bytes());
-    p[16..24].copy_from_slice(&next.addr.to_le_bytes());
-    p[24..28].copy_from_slice(&next.crc.to_le_bytes());
-    p[28..32].copy_from_slice(&(bits.len() as u32).to_le_bytes());
+    put_u32(p, 4, BITS_MAGIC);
+    put_u64(p, 8, addr);
+    put_u64(p, 16, next.addr);
+    put_u32(p, 24, next.crc);
+    put_u32(p, 28, bits.len() as u32);
     p[BITS_HDR..BITS_HDR + bits.len()].copy_from_slice(bits);
     seal(p)
 }
 
 /// Read the bitmap page that `named` names: its bits and the page after it. `None`: it is not that page.
-#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::is_page(p) ensures proof::bits_post(p, r)))]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::is_page(p) ensures proof::bits_post(p, named, r)))]
 pub(crate) fn decode_bits(p: &[u8], named: ChildRef) -> Option<(&[u8], ChildRef)> {
     let len = u32_at(p, 28) as usize;
     let ok = u32_at(p, 0) == crc32c(0, &p[4..])

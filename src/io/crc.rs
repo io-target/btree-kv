@@ -4,7 +4,7 @@
 ///
 /// The `crc32c` crate uses the CRC instructions of the CPU where it has them (x86-64 with SSE 4.2, aarch64 with
 /// the CRC extension) and a table otherwise.
-#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures super::trusted::crc_post(crc, data, r)))]
 pub fn crc32c(crc: u32, data: &[u8]) -> u32 {
     crc32c::crc32c_append(crc, data)
 }

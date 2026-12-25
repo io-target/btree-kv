@@ -45,6 +45,7 @@ pub enum Op<'a> {
 }
 
 /// A list of changes under construction.
+#[cfg_attr(feature = "verify", verus_verify(external_derive))]
 #[derive(Clone, Debug)]
 pub struct Batch {
     buf: Vec<u8>,
@@ -57,12 +58,14 @@ impl Default for Batch {
     }
 }
 
+#[cfg_attr(feature = "verify", verus_verify)]
 impl Batch {
     pub fn new() -> Batch {
         Batch::with_payload(&[])
     }
 
     /// A batch that carries `payload`, opaque bytes of the caller, in front of its operations.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::payload_fits(payload) ensures proof::new_post(payload, r)))]
     pub fn with_payload(payload: &[u8]) -> Batch {
         let mut buf = Vec::with_capacity(4 + payload.len() + 64);
         buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -71,6 +74,7 @@ impl Batch {
     }
 
     /// Set `key` to `val`.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::fit(key, val) ensures proof::added(old(self), r, *final(r), *final(self), Op::Put { key, val })))]
     pub fn put(&mut self, key: &[u8], val: &[u8]) -> &mut Self {
         self.buf.push(PUT);
         self.buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -81,6 +85,7 @@ impl Batch {
     }
 
     /// Remove `key`.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::fit(key, key) ensures proof::added(old(self), r, *final(r), *final(self), Op::Del { key })))]
     pub fn del(&mut self, key: &[u8]) -> &mut Self {
         self.buf.push(DEL);
         self.buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -91,6 +96,7 @@ impl Batch {
     /// Remove every key from `start` (included) to `end` (excluded).
     ///
     /// In one batch, range deletes must not overlap, and no later put may lie inside an earlier range.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::fit(start, end) ensures proof::added(old(self), r, *final(r), *final(self), Op::DelRange { start, end })))]
     pub fn del_range(&mut self, start: &[u8], end: &[u8]) -> &mut Self {
         self.buf.push(DEL_RANGE);
         self.buf.extend_from_slice(&(start.len() as u32).to_le_bytes());
@@ -110,6 +116,7 @@ impl Batch {
     }
 
     /// The whole batch as bytes: what the log stores. Its length is the size of the batch.
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::bytes_post(self, r)))]
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf
     }
@@ -120,6 +127,7 @@ impl Batch {
     }
 
     /// The operations, in the order they were added.
+    #[cfg_attr(feature = "verify", verus_verify(external))]
     pub(crate) fn ops(&self) -> Ops<'_> {
         Ops(&self.buf[self.ops_at..])
     }

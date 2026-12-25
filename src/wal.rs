@@ -25,6 +25,8 @@ use crate::io::{Device, Event, crc32c};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
 mod proof;
@@ -138,7 +140,7 @@ impl Shape {
 
     /// Check the header in `b`, the first block of a unit of log `id` expected at `at`, and return how many blocks the
     /// unit covers.
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::check_header_pre(self, b, at) ensures proof::check_header_post(self, b, at, r)))]
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::check_header_pre(self, b, at) ensures proof::check_header_post(self, id, b, at, r)))]
     fn check_header(&self, id: u64, b: &[u8], at: Position) -> Option<u64> {
         let (bytes, flags) = (u32_at(b, 28) as usize, u32_at(b, 36));
         let ours = u32_at(b, 4) == MAGIC && u64_at(b, 8) == id;
@@ -241,7 +243,7 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(b, at, 8)))]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, at, 8) ensures proof::u64_post(b, at, r)))]
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([
         b[at],
@@ -253,6 +255,38 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
         b[at + 6],
         b[at + 7],
     ])
+}
+
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(b), at, 4) ensures proof::put_u32_post(old(b), final(b), at, v)))]
+fn put_u32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(b), at, 8) ensures proof::put_u64_post(old(b), final(b), at, v)))]
+fn put_u64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Write the header and the records of a unit into `b` and return its checksum.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::encode_pre(old(b), records) ensures proof::encode_post(id, old(b), final(b), unit, flags, records, r)))]
+fn encode(id: u64, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -> u32 {
+    let mut at = HDR;
+    #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::encoding(old(b), b, records, it.index@, at)))]
+    for r in records {
+        put_u32(b, at, r.len() as u32);
+        b[at + 4..at + 4 + r.len()].copy_from_slice(r);
+        at += 4 + r.len();
+    }
+    put_u32(b, 4, MAGIC);
+    put_u64(b, 8, id);
+    put_u64(b, 16, unit.at.lsn);
+    put_u32(b, 24, records.len() as u32);
+    put_u32(b, 28, (at - HDR) as u32);
+    put_u32(b, 32, unit.at.prev_crc);
+    put_u32(b, 36, flags);
+    let crc = crc32c(0, &b[4..at]);
+    put_u32(b, 0, crc);
+    crc
 }
 
 impl<D: Device> Wal<D> {
@@ -529,7 +563,7 @@ impl<D: Device> Wal<D> {
                 last: st.head.lsn - 1,
             };
             let mut buf = self.dev.alloc(self.shape.bs);
-            let crc = self.encode(buf.as_mut(), &unit, PAD, &[]);
+            let crc = encode(self.id, buf.as_mut(), &unit, PAD, &[]);
             st.head = self.after(&unit, crc);
             st.push(unit);
             pad = Some(buf);
@@ -541,32 +575,12 @@ impl<D: Device> Wal<D> {
         };
         debug_assert_eq!(unit.at.lsn, group.first);
         let mut buf = self.dev.alloc(blocks as usize * self.shape.bs);
-        let crc = self.encode(buf.as_mut(), &unit, 0, &group.records);
+        let crc = encode(self.id, buf.as_mut(), &unit, 0, &group.records);
         st.head = self.after(&unit, crc);
         st.written += blocks + u64::from(pad.is_some());
         // in the ring from now on, so that a position taken during the write does not skip it
         st.push(unit);
         (pad, unit, buf)
-    }
-
-    /// Write the header and the records of a unit into `b` and return its checksum.
-    fn encode(&self, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -> u32 {
-        let mut at = HDR;
-        for r in records {
-            b[at..at + 4].copy_from_slice(&(r.len() as u32).to_le_bytes());
-            b[at + 4..at + 4 + r.len()].copy_from_slice(r);
-            at += 4 + r.len();
-        }
-        b[4..8].copy_from_slice(&MAGIC.to_le_bytes());
-        b[8..16].copy_from_slice(&self.id.to_le_bytes());
-        b[16..24].copy_from_slice(&unit.at.lsn.to_le_bytes());
-        b[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
-        b[28..32].copy_from_slice(&((at - HDR) as u32).to_le_bytes());
-        b[32..36].copy_from_slice(&unit.at.prev_crc.to_le_bytes());
-        b[36..40].copy_from_slice(&flags.to_le_bytes());
-        let crc = crc32c(0, &b[4..at]);
-        b[0..4].copy_from_slice(&crc.to_le_bytes());
-        crc
     }
 
     async fn write_unit(&self, pad: Option<D::Buf>, unit: Unit, buf: D::Buf) -> crate::io::Result<()> {
