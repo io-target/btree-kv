@@ -144,9 +144,11 @@ pub open(super) spec fn read_post(g: Geometry, cfg: super::Config, r: super::Res
     r matches Ok(l) ==> fits(g, cfg, l)
 }
 
-/// The contract of `decode_meta`: `Some` exactly for 28 bytes.
+/// The contract of `decode_meta`: `Some` exactly for 28 bytes that do not start the log at LSN 0, and then with the LSN
+/// they state.
 pub open(super) spec fn meta_post(m: &[u8], r: Option<(Lsn, Position)>) -> bool {
-    r is Some <==> m.len() == 28
+    &&& r is Some <==> m.len() == 28 && u64_in(m, 16) != 0
+    &&& r matches Some((_, pos)) ==> pos.lsn == u64_in(m, 16)
 }
 
 // If one of the readers loses its contract, Verus refuses these calls, which are the ones of `open`.
