@@ -839,7 +839,7 @@ fn a_feature_bit_decides_whether_a_store_opens() {
 fn the_log_and_the_tree_are_where_the_superblock_says() {
     let d = dev(23);
     drop(create(&d));
-    let lay = Layout::of(&d, CFG).unwrap();
+    let lay = Layout::of(d.geometry(), CFG).unwrap();
     assert_eq!((lay.log, lay.tree.0), ((2, CFG.log_blocks), 2 + CFG.log_blocks));
     let (r, b) = block_on(d.read_at(0, d.alloc(512)));
     r.unwrap();
