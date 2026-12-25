@@ -222,8 +222,10 @@ const DIRTY_LIMIT: usize = 2;
 /// How often [`Store::run`] looks.
 const TICK: Duration = Duration::from_millis(10);
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_MAGIC: u32 = 0x564b_5442; // "BTKV"
 /// Version 2: feature words, the place of the log and the tree, a copy in block 1. Version 1 is not read.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_VERSION: u32 = 2;
 /// Bytes of the superblock that this code writes; a later one may be longer, and says so in `header_len`.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
@@ -233,8 +235,11 @@ const SB_LEN: usize = 128;
 const SB_BLOCKS: u64 = 2;
 /// The feature bits this code knows.
 const SB_COMPAT: u64 = 0;
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_RO_COMPAT: u64 = 0;
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_INCOMPAT: u64 = 0;
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_CRC32C: u8 = 1;
 
 /// Where the log ring and the tree lie on the device, in blocks.
@@ -284,39 +289,59 @@ fn superblock(b: &mut [u8], cfg: Config, lay: Layout) {
     b[0..4].copy_from_slice(&crc.to_le_bytes());
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, at, 4) ensures proof::u32_post(b, at, r)))]
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, at, 8) ensures proof::u64_post(b, at, r)))]
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        b[at],
+        b[at + 1],
+        b[at + 2],
+        b[at + 3],
+        b[at + 4],
+        b[at + 5],
+        b[at + 6],
+        b[at + 7],
+    ])
+}
+
 /// True if `b` is a whole superblock: its checksum fits the length it states. Nothing else is looked at.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::whole_post(b, r)))]
 fn superblock_whole(b: &[u8]) -> bool {
     if b.len() < SB_LEN {
         return false;
     }
-    let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-    let len = u32_at(12) as usize;
-    u32_at(4) == SB_MAGIC && (SB_LEN..=b.len()).contains(&len) && u32_at(0) == crc32c(0, &b[4..len])
+    let len = u32_at(b, 12) as usize;
+    u32_at(b, 4) == SB_MAGIC && (SB_LEN..=b.len()).contains(&len) && u32_at(b, 0) == crc32c(0, &b[4..len])
 }
 
 /// Read a whole superblock: the layout it gives for this device and configuration.
-fn read_superblock<D: Device>(b: &[u8], dev: &D, cfg: Config) -> Result<Layout> {
-    let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-    let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-    if u32_at(8) != SB_VERSION {
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::whole(b) ensures proof::read_post(geo, cfg, r)))]
+fn read_superblock(b: &[u8], geo: Geometry, cfg: Config) -> Result<Layout> {
+    if u32_at(b, 8) != SB_VERSION {
         return Err(Error::NotAStore("a superblock of another version"));
     }
     // `compat` is not looked at: that is what it is for
-    if u64_at(32) & !SB_RO_COMPAT != 0 || u64_at(40) & !SB_INCOMPAT != 0 || b[80] != SB_CRC32C {
+    if u64_at(b, 32) & !SB_RO_COMPAT != 0 || u64_at(b, 40) & !SB_INCOMPAT != 0 || b[80] != SB_CRC32C {
         return Err(Error::NotAStore("the store uses a feature this code does not know"));
     }
-    let geo = dev.geometry();
-    let same = u64_at(16) == cfg.id
-        && u32_at(48) == geo.block_size
-        && u32_at(52) as usize == cfg.page_size
-        && u64_at(64) == cfg.log_blocks;
+    let same = u64_at(b, 16) == cfg.id
+        && u32_at(b, 48) == geo.block_size
+        && u32_at(b, 52) as usize == cfg.page_size
+        && u64_at(b, 64) == cfg.log_blocks;
     if !same {
         return Err(Error::NotAStore("no superblock of this configuration"));
     }
     // the log and the tree are where the superblock says, if that is on the device
-    let (log_start, log_blocks, tree_start) = (u64_at(56), u64_at(64), u64_at(72));
-    let log_end = log_start.checked_add(log_blocks);
-    if log_start < SB_BLOCKS || log_end.is_none_or(|end| end > tree_start) || tree_start >= geo.blocks {
+    let (log_start, log_blocks, tree_start) = (u64_at(b, 56), u64_at(b, 64), u64_at(b, 72));
+    let log_fits = match log_start.checked_add(log_blocks) {
+        Some(end) => end <= tree_start,
+        None => false,
+    };
+    if log_start < SB_BLOCKS || !log_fits || tree_start >= geo.blocks {
         return Err(Error::NotAStore("the superblock does not fit the device"));
     }
     Ok(Layout {
@@ -335,14 +360,17 @@ fn encode_meta(lsn: Lsn, pos: Position) -> [u8; 28] {
     m
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::meta_post(m, r)))]
 fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
-    let m: &[u8; 28] = m.try_into().ok()?;
+    if m.len() != 28 {
+        return None;
+    }
     let pos = Position {
-        block: u64::from_le_bytes(m[8..16].try_into().unwrap()),
-        lsn: u64::from_le_bytes(m[16..24].try_into().unwrap()),
-        prev_crc: u32::from_le_bytes(m[24..28].try_into().unwrap()),
+        block: u64_at(m, 8),
+        lsn: u64_at(m, 16),
+        prev_crc: u32_at(m, 24),
     };
-    Some((u64::from_le_bytes(m[0..8].try_into().unwrap()), pos))
+    Some((u64_at(m, 0), pos))
 }
 
 /// Counters of a store since it was opened.
@@ -444,7 +472,7 @@ impl<D: Device + Clone> Store<D> {
             let (r, got) = dev.read_at(block, dev.alloc_for_read(bs)).await;
             match r {
                 Ok(()) if superblock_whole(got.as_ref()) => {
-                    lay = read_superblock(got.as_ref(), &dev, cfg);
+                    lay = read_superblock(got.as_ref(), dev.geometry(), cfg);
                     break;
                 }
                 Ok(()) => {}

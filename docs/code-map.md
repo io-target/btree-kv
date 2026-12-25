@@ -56,7 +56,7 @@ against the source.
  src/tree/addr.rs              hash map and set keyed by page address
  src/tree/error.rs             Error
  src/kv.rs                     Store: commit, checkpoint, recovery, run
- src/kv/proof.rs               what Verus proves about Config::check and Layout::of (feature `verify`)
+ src/kv/proof.rs               what Verus proves about Config, Layout and the superblock reader (feature `verify`)
  src/kv/tests.rs
  src/uring.rs                  UringDevice, AlignedBuf, Options, Durability (feature `uring`)
  tests/budget.rs               allocation counts, with a counting global allocator
@@ -161,8 +161,8 @@ And in `tree.rs`:
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `kv.rs` | 675 | `Store`, `Config`, `Stats`, `Error` | `create`, `open`, `commit_with`, `checkpoint_now`, `run`, the reads |
-| `kv/tests.rs` | 780 | | Model tests, a crash at every write, back-pressure, the checkpoint hook |
+| `kv.rs` | 795 | `Store`, `Config`, `Stats`, `Error` | `create`, `open`, `commit_with`, `checkpoint_now`, `run`, the reads |
+| `kv/tests.rs` | 880 | | Model tests, a crash at every write, back-pressure, the checkpoint hook |
 | `tests/budget.rs` | 140 | a counting global allocator | Reads allocate nothing; a commit a small fixed number. The one test with `unsafe` |
 | `examples/common/mod.rs` | 310 | `bench`, `Runner` | The benchmark, for any device and executor |
 | `examples/bench.rs` | 45 | | Runs it on the simulated device |

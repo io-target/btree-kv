@@ -852,7 +852,7 @@ fn the_log_and_the_tree_are_where_the_superblock_says() {
     let (r, b) = block_on(d.read_at(0, d.alloc(512)));
     r.unwrap();
     let b: &[u8] = b.as_ref();
-    assert_eq!(read_superblock(b, &d, CFG), Ok(lay));
+    assert_eq!(read_superblock(b, d.geometry(), CFG), Ok(lay));
     // places that are not on the device, or that lie over each other, are refused without a panic
     for (at, value) in [
         (56, 1u64),
@@ -868,7 +868,20 @@ fn the_log_and_the_tree_are_where_the_superblock_says() {
             log_blocks: u64::from_le_bytes(bad[64..72].try_into().unwrap()),
             ..CFG
         };
-        let r = read_superblock(&bad, &d, cfg);
+        let r = read_superblock(&bad, d.geometry(), cfg);
         assert!(matches!(r, Err(Error::NotAStore(_))), "{value} at {at}");
     }
+}
+
+#[test]
+fn the_meta_of_a_checkpoint_round_trips() {
+    let pos = Position {
+        block: 0x0102_0304_0506_0708,
+        lsn: 0x1112_1314_1516_1718,
+        prev_crc: 0x2122_2324,
+    };
+    let m = encode_meta(0x3132_3334_3536_3738, pos);
+    assert_eq!(decode_meta(&m), Some((0x3132_3334_3536_3738, pos)));
+    assert_eq!(decode_meta(&m[..27]), None);
+    assert_eq!(decode_meta(&[0; 29]), None);
 }
