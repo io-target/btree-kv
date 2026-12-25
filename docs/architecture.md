@@ -386,7 +386,7 @@ Details: [`design.md`](design.md) sections 12, 15 and 38.
 | A page fails checksum, address, level or key-order checks on load | `Corrupt` for that call only |
 | A torn or lost page write | Found by the checksum the parent holds |
 | A torn log unit | It is not a unit: replay stops there |
-| A bad read of a log unit at open, with a header that fits | It is read again. If the unit is whole the second time, or its header differs: `Corrupt`, and nothing is written |
+| A bad read of a log unit at open | It is read again. If the unit is there the second time, or its header differs: `Corrupt`, and nothing is written |
 | A device write fails | The store is poisoned; open it again |
 | Any bytes read from the device | Never a panic |
 

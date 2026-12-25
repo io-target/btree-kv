@@ -344,12 +344,17 @@ impl<D: Device> Wal<D> {
 
     /// Read the unit that should start at `at`. `None`: what is there is not that unit, so the log ends here.
     ///
-    /// The next append writes over the place where the log ends. So one bad read must not end it: if the header fits but
-    /// the unit is not whole, it is read again. It is an error if the unit is whole then, or if its header differs.
+    /// The next append writes over the place where the log ends. So one bad read must not end it: what is not a whole
+    /// unit is read again. It is an error if the header or the whole unit fits only the second time, or if
+    /// a header that fits differs.
     async fn read_unit(&self, at: Position) -> Result<Option<(Unit, D::Buf)>> {
         let mut buf = self.read(at.block, self.shape.bs).await?;
+        let differ = || Error::Corrupt(format!("two reads of the log unit at block {} differ", at.block));
         let Some(blocks) = self.shape.check_header(self.id, buf.as_ref(), at) else {
-            return Ok(None);
+            // not compared byte by byte: a block that was never written may give other bytes each time
+            let again = self.read(at.block, self.shape.bs).await?;
+            let fits = self.shape.check_header(self.id, again.as_ref(), at).is_some();
+            return if fits { Err(differ()) } else { Ok(None) };
         };
         let mut same = true;
         if blocks > 1 && u32_at(buf.as_ref(), 36) & PAD == 0 {
@@ -369,10 +374,7 @@ impl<D: Device> Wal<D> {
                 return Ok(None);
             }
         }
-        Err(Error::Corrupt(format!(
-            "two reads of the log unit at block {} differ",
-            at.block
-        )))
+        Err(differ())
     }
 
     /// Read `len` bytes from `block` on.
