@@ -3237,7 +3237,9 @@ cargo verus verify --features verify
 ```
 
 Verus changes weekly, so its release is fixed. The Verus binary and the
-`vstd` version in `Cargo.toml` move together, by choice.
+`vstd` version in `Cargo.toml` move together, by choice. CI runs the
+proof in the job `verus`; `ci.yml` names the release, its checksum and
+its Rust version.
 
 What the proof trusts:
 
