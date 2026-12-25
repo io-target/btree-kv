@@ -250,15 +250,13 @@ impl Layout {
         if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
             return Err(Error::BadConfig("a page must be a whole number of device blocks"));
         }
-        let tree_start = SB_BLOCKS.checked_add(cfg.log_blocks);
-        let Some(tree) = tree_start.and_then(|start| Some((start, geo.blocks.checked_sub(start).filter(|&b| b > 0)?)))
-        else {
-            return Err(Error::BadConfig("the log does not leave room for the tree"));
-        };
-        Ok(Layout {
-            log: (SB_BLOCKS, cfg.log_blocks),
-            tree,
-        })
+        match SB_BLOCKS.checked_add(cfg.log_blocks) {
+            Some(start) if start < geo.blocks => Ok(Layout {
+                log: (SB_BLOCKS, cfg.log_blocks),
+                tree: (start, geo.blocks - start),
+            }),
+            _ => Err(Error::BadConfig("the log does not leave room for the tree")),
+        }
     }
 }
 
