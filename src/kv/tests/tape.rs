@@ -115,6 +115,8 @@ pub fn save(test: &str, traces: &[String]) {
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
     Log,
+    /// The header of a torn unit, written with zeroes. The model has no step for it: there, a torn unit is no unit.
+    Clear,
     Slot,
     Page,
 }
@@ -145,10 +147,14 @@ impl Tape {
         self.events.push(format!("<<{e}>>"));
     }
 
-    fn place(&self, block: u64) -> Place {
+    fn place(&self, block: u64, b: &[u8]) -> Place {
         assert!(block >= self.lay.log.0, "a write to the superblock");
         if block < self.lay.tree.0 {
-            Place::Log
+            if b.iter().all(|&x| x == 0) {
+                Place::Clear
+            } else {
+                Place::Log
+            }
         } else if block < self.lay.tree.0 + 2 * self.page_blocks {
             Place::Slot
         } else {
@@ -168,7 +174,7 @@ impl Tape {
     /// A write is called. The fields are those of `docs/disk-format.md`.
     fn write(&mut self, block: u64, b: &[u8]) {
         self.came_back = None;
-        match self.place(block) {
+        match self.place(block, b) {
             Place::Log => {
                 assert_eq!(u32_at(b, 36), 0, "a pad unit: the model has none");
                 let at = block - self.lay.log.0;
@@ -178,6 +184,11 @@ impl Tape {
                 self.units.push((at, at + (b.len() / self.block_size) as u64));
                 self.event(format!("\"unit\", {unit}, {}, {}", u64_at(b, 16), u32_at(b, 24)));
             }
+            Place::Clear => assert_eq!(
+                self.units.last().map(|u| u.0),
+                Some(block - self.lay.log.0),
+                "a clear that is not at the last unit"
+            ),
             Place::Slot => {
                 let page = (block - self.lay.tree.0) / self.page_blocks;
                 let (lsn, start) = decode_meta(&b[128..128 + u32_at(b, 104) as usize]).unwrap();
@@ -211,8 +222,8 @@ impl Tape {
         })
     }
 
-    fn wrote(&mut self, block: u64) {
-        let place = self.place(block);
+    fn wrote(&mut self, block: u64, b: &[u8]) {
+        let place = self.place(block, b);
         if place == Place::Page {
             self.page_writes -= 1;
         }
@@ -225,6 +236,7 @@ impl Tape {
         }
         match self.came_back {
             Some(Place::Log) => self.event("\"usync\"".into()),
+            Some(Place::Clear) => self.came_back = None,
             Some(Place::Slot) => {
                 self.in_checkpoint = false;
                 self.pages_synced = false;
@@ -262,7 +274,7 @@ impl Device for Taped {
         }
         let (r, buf) = self.sim.write_at(block, buf).await;
         if r.is_ok() {
-            self.note(|t| t.wrote(block));
+            self.note(|t| t.wrote(block, &buf));
         }
         (r, buf)
     }

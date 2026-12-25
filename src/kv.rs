@@ -412,7 +412,7 @@ pub struct Stats {
     pub page_reads: u64,
     /// Bytes written by checkpoints: tree pages, bitmap pages, root slots.
     pub tree_bytes: u64,
-    /// Bytes written to the log.
+    /// Bytes of the units written to the log, pads included. A block that is only cleared does not count.
     pub log_bytes: u64,
     /// The longest freeze step so far, in microseconds: the one step of a checkpoint that other tasks wait for.
     pub freeze_max_micros: u64,

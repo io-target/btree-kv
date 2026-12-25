@@ -12,6 +12,7 @@
 \* What a real run has and a trace does not, so that nothing here checks it:
 \* - The size of a unit: it takes one block here, and its block is its number in the run. The runs do not fill the ring,
 \*   so nothing wraps, and there is no pad unit: the recorder panics at one.
+\* - The clear of a torn unit, and its sync: a torn unit is no unit here, so the recorder leaves both out.
 \* - A group of records that is cut because a unit is full: no run has one. It would be refused at `unit`.
 \* - Which pages a checkpoint writes, and changes without a log record, such as those of the checkpoint hook.
 \* - The checksum in the position where replay starts: the model has none.

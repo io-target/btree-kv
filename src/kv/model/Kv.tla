@@ -8,11 +8,7 @@
 \* write that no sync covered, each alone, so they land in any order. A sync covers only the writes of its own caller;
 \* the one in `Store::open` covers all.
 \*
-\* The rules do NOT hold for the code in a case that the model leaves out: a torn unit is no unit here. In the code, the
-\* blocks that a crash took from it can be written again by the unit of the next run, if they hold the same bytes there.
-\* If a crash keeps only those, the old unit is whole again.
-\*
-\* Also left out, and why:
+\* Left out, and why:
 \* - Page contents: the tree is the list of batches applied to it. The rules ask which batches are in it, not which
 \*   keys. The page code has tests of its own.
 \* - Leaf deltas, the bitmap, the address of each page: the pages of a checkpoint are one place on the device, and
@@ -20,6 +16,7 @@
 \*   over, and that a page that is not the one named is seen, by its checksum.
 \* - Units of more than one block, and the largest size of a unit, so all waiting records go into one: this keeps the
 \*   ring small. So there is no pad unit at the end of the ring. The code syncs a pad before it writes the next unit.
+\*   A torn unit is no unit here. The code clears its header, and syncs that, before it writes at its place.
 \* - The checksum chain of the units: replay compares the LSN only. It takes more units than the code does.
 \* - Bad reads and a device that breaks its word on `sync`: trusted.
 \* - Errors, the poisoned store, a batch that never fits, the limit of dirty pages: they stop or delay a call, and
