@@ -38,7 +38,7 @@ against the source.
  src/io/file.rs                FileDevice: a plain file, blocking; fill
  src/io/sim.rs                 SimDevice, SimClock, Executor, Rng: the test harness
  src/wal.rs                    Wal: the log ring
- src/wal/proof.rs              what Verus proves about the room rule (feature `verify`)
+ src/wal/proof.rs              what Verus proves about the room rule and the header check (feature `verify`)
  src/wal/tests.rs
  src/tree.rs                   re-exports
  src/tree/page.rs              the slotted page
@@ -154,7 +154,7 @@ And in `tree.rs`:
 | File | Lines | Key items | Notes |
 |---|---|---|---|
 | `wal.rs` | 560 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
-| `wal/proof.rs` | 300 | | What Verus proves about `State::needed` and `State::check_room` |
+| `wal/proof.rs` | 380 | | What Verus proves about `State::needed`, `State::check_room` and `Shape::check_header` |
 | `wal/tests.rs` | 300 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
 
 ### 3.4 `kv`

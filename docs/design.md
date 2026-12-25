@@ -153,6 +153,7 @@ This file describes what is built. It grows with each commit.
   - [42.3 The root slot and the bitmap pages](#423-the-root-slot-and-the-bitmap-pages)
 - [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
 - [44. Verus: a proof of the room rule of the log](#44-verus-a-proof-of-the-room-rule-of-the-log)
+- [45. Verus: a proof of the header check of the log](#45-verus-a-proof-of-the-header-check-of-the-log)
 
 ## 1. `io`: the device and the clock
 
@@ -3460,3 +3461,41 @@ What the proof trusts, besides what section 42 lists:
 | `placed` and `sizes_with` in the proof file describe `next_unit` and `append` | Those two are not under Verus. Change them, and the model must change too |
 
 Test: a wrong body is refused, as in section 42.
+
+## 45. Verus: a proof of the header check of the log
+
+Replay after a crash reads the first block of each unit, and
+`Shape::check_header` decides from it how many blocks to read next. The
+block is whatever the device has. The proof covers `check_header`,
+`u32_at` and `u64_at`, for every content of the block.
+
+| Proved, for a whole block and a position inside the ring | |
+|---|---|
+| Always | No panic, no index out of bounds, no overflow |
+| On `Some(n)`, the ring | `n >= 1` and `at.block + n <= blocks`: the unit does not cross the end of the ring |
+| On `Some(n)`, the bytes | The header states at most `max_unit` bytes of records, and the header and those bytes fit into `n` blocks |
+
+Not proved: that the header of a good unit is accepted; the tests of the
+log replay such units. `read_unit`, `open` and the walk over the records
+are not under Verus, because they hold the generic device.
+
+`read_unit` reads a unit of more than one block, unless it is a pad, a
+second time, as a whole, and takes the number of bytes from that second
+read. The proof is about the first read. It covers the second only if the
+device gives the same header again: if the header and the number of bytes
+there go past the `n` blocks, `read_unit` panics, because it does not
+check that number before it slices (#42).
+
+The contracts and the lemma are in `src/wal/proof.rs`, as in section 44.
+The proof trusts what sections 42 and 44 list for the operations used,
+`vstd`'s contract for `from_le_bytes`, and what `check_header_pre` asks of
+the caller:
+
+| Asked of the caller | Why it holds |
+|---|---|
+| `shape_ok`: blocks of 512 bytes or more, so that a block holds the header, and at most 64 of them in a unit | `Wal::with` refuses smaller blocks and makes no larger unit |
+| `b` is a whole block | `read_unit` allocates one, and relies on the device to give back a buffer of that length |
+| `at.block < blocks` | The first position comes from the root slot, that is, from the device. `read_unit` reads the block at `at.block` first, and a device refuses a block past its end |
+
+Test: a wrong body is refused. Without `blocks <= to_end`, or without the
+check against `max_unit`, Verus says `postcondition not satisfied`.

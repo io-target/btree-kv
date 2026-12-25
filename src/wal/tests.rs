@@ -15,6 +15,13 @@ fn rec(n: u64, len: usize) -> Vec<u8> {
     r
 }
 
+#[test]
+fn numbers_are_little_endian() {
+    let b = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(u32_at(&b, 1), 0x0403_0201);
+    assert_eq!(u64_at(&b, 1), 0x0807_0605_0403_0201);
+}
+
 type Records = Vec<(Lsn, Vec<u8>)>;
 
 /// Open the log and return it with the records replayed from `start`.
