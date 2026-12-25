@@ -102,7 +102,8 @@ pub type IoResult<B> = (Result<()>, B);
 /// A block device, or anything that can stand in for one.
 ///
 /// A write that completed is expected to be durable only after [`Device::sync`] returns. A write-through backend makes
-/// `sync` return at once; the engine calls it at its durability points either way.
+/// `sync` return at once; the engine calls it at its durability points either way. If the run before could leave writes
+/// that are not durable yet, such a backend makes them durable when it is opened: the engine trusts what it reads.
 #[expect(
     async_fn_in_trait,
     reason = "one thread owns a device handle: the futures need not be Send"

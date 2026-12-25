@@ -20,6 +20,7 @@ The first release on crates.io.
   checkpoint hook.
 - Devices: `io::file::FileDevice`, `sim::SimDevice` with faults and crashes
   for tests, and `uring::UringDevice` with the feature `uring` (Linux).
+  Its `open_with` syncs the file once in the modes `WriteThrough` and `Fua`.
 - One flat `Error`; `Error`, `io::Error`, `Config` and `Stats` are
   `#[non_exhaustive]`, and `Config::default()` is the place to start.
 - Rust 1.88 or newer.
