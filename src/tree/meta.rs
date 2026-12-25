@@ -54,7 +54,7 @@ fn u32_at(p: &[u8], at: usize) -> u32 {
 }
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(p, at, 8)))]
-fn u64_at(p: &[u8], at: usize) -> u64 {
+pub(super) fn u64_at(p: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([
         p[at],
         p[at + 1],

@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::tree::meta::u64_at;
+
 #[cfg(feature = "verify")]
 use vstd::prelude::*;
 
@@ -204,26 +206,31 @@ impl Bitmap {
 
     /// The map that [`Bitmap::to_bytes`] wrote. `None`: the bytes do not fit `pages`.
     pub fn from_bytes(bytes: &[u8], pages: u64) -> Option<Bitmap> {
-        if bytes.len() != pages.div_ceil(64) as usize * 8 {
+        let len = pages.div_ceil(64) as usize;
+        if bytes.len() != len * 8 {
             return None;
         }
-        let words: Vec<u64> = bytes
-            .chunks(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        let used = words.iter().map(|w| u64::from(w.count_ones())).sum();
-        let m = Bitmap {
+        let mut words = Vec::with_capacity(len);
+        let mut used = 0;
+        for i in 0..len {
+            let word = u64_at(bytes, i * 8);
+            used += u64::from(word.count_ones());
+            words.push(word);
+        }
+        // no bit past the last page
+        for a in pages..len as u64 * 64 {
+            if words[(a / 64) as usize] >> (a % 64) & 1 == 1 {
+                return None;
+            }
+        }
+        Some(Bitmap {
             marks: vec![0; pages.div_ceil(64 * 64) as usize],
             changed: Vec::new(),
             words,
             pages,
             used,
             hint: 0,
-        };
-        // no bit past the last page
-        (pages..m.words.len() as u64 * 64)
-            .all(|a| m.words[(a / 64) as usize] >> (a % 64) & 1 == 0)
-            .then_some(m)
+        })
     }
 }
 
