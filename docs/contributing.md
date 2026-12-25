@@ -35,10 +35,10 @@ cargo publish --dry-run --allow-dirty   # what crates.io would get; uploads noth
 runs it without, on a clean checkout.
 
 A change to an item with a `verus_spec` attribute line, or to a proof
-file (`proof.rs`), must also pass
-`cargo verus verify --features verify`. It needs Verus:
-[`design.md`](design.md) section 42 says which release. CI runs it
-in a job of its own.
+file (`proof.rs`), must also pass `scripts/verus.sh`, the Verus proofs.
+If the right Verus or its Rust is missing, it says what to install; see
+[`design.md`](design.md) section 42. CI runs the proofs in a job of
+their own.
 
 ## 2. How a change is shaped
 

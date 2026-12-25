@@ -64,6 +64,7 @@ against the source.
  examples/                     the benchmark: bench on the simulated device, bench_uring on a drive
  bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the crate)
  docs/                         plan, design, and these guides
+ scripts/verus.sh              runs the Verus proofs with the release that scripts/verus.env names
  .github/workflows/ci.yml      fmt, clippy, test, with and without all features; a publish dry run; the Verus proof
 ```
 
