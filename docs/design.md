@@ -3230,14 +3230,16 @@ check it.
 | The contract, and what Verus must know of the types | `src/io/device/proof.rs` |
 | The switch | The internal feature `verify`. It brings in `vstd`, the library of Verus; a normal build does not have it. `--all-features` (CI, docs.rs) builds it too |
 
-To run it, install the Verus release `0.2026.12.20.7c69201` and put it on
-the `PATH`, then:
+To run it:
 
 ```sh
-rustup toolchain install 1.100.1     # the Rust this Verus release needs
-cargo verus verify --features verify
+scripts/verus.sh
 #   verification results:: N verified, 0 errors     (for btree-kv; vstd has a line of its own)
 ```
+
+The script checks the Verus on the `PATH` and its Rust against
+`scripts/verus.env`, then runs `cargo verus verify --features verify`. On
+a mismatch it stops and says what to install; it installs nothing.
 
 Verus changes weekly, so its release is fixed. The Verus binary and the
 `vstd` version in `Cargo.toml` move together, by choice. CI runs the
