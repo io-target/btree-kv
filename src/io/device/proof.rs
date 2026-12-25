@@ -1,5 +1,5 @@
-//! What Verus proves about [`Geometry::check`](super::Geometry::check). Only the feature `verify` compiles this
-//! file, and only `cargo verus verify --features verify` reads the contract: a plain build erases it.
+//! What Verus proves about [`Geometry`](super::Geometry). Only the feature `verify` compiles this file, and only
+//! `cargo verus verify --features verify` reads the contracts: a plain build erases them.
 
 use vstd::prelude::*;
 
@@ -36,6 +36,12 @@ pub open spec fn check_post(g: super::Geometry, block: u64, len: usize, r: super
     }
 }
 
+/// The contract of `check_region`: `Ok` exactly when the region ends inside the device. The sum is a plain number, so it
+/// cannot wrap.
+pub open spec fn region_post(g: super::Geometry, start: u64, blocks: u64, r: super::Result<()>) -> bool {
+    r is Ok <==> start + blocks <= g.blocks
+}
+
 /// The contract on plain numbers, so that a slip in `allowed` shows here: 512-byte blocks, 100 of them, 8 at a time.
 proof fn examples() {
     let g = super::Geometry { block_size: 512, blocks: 100, max_transfer: 8 };
@@ -52,6 +58,16 @@ proof fn examples() {
     assert(!allowed(top, u64::MAX, 512));
 }
 
+/// The same for a region: the end of the device, an empty region there, one block past it, and a sum beyond u64.
+proof fn region_examples() {
+    let g = super::Geometry { block_size: 512, blocks: 100, max_transfer: 8 };
+    let past = super::Error::OutOfRange { block: 0, blocks: 0 };
+    assert(region_post(g, 8, 92, Ok(())) && !region_post(g, 8, 92, Err(past)));
+    assert(region_post(g, 100, 0, Ok(())));
+    assert(!region_post(g, 99, 2, Ok(())) && region_post(g, 99, 2, Err(past)));
+    assert(!region_post(super::Geometry { blocks: u64::MAX, ..g }, u64::MAX, 1, Ok(())));
+}
+
 // If `check` loses its contract, Verus refuses this call. Without the call, Verus would pass and verify less.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn check_keeps_its_contract(g: super::Geometry, block: u64, len: usize) -> (r: super::Result<u32>)
@@ -59,6 +75,15 @@ fn check_keeps_its_contract(g: super::Geometry, block: u64, len: usize) -> (r: s
         check_post(g, block, len, r),
 {
     g.check(block, len)
+}
+
+// The same for `check_region`.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn check_region_keeps_its_contract(g: super::Geometry, start: u64, blocks: u64) -> (r: super::Result<()>)
+    ensures
+        region_post(g, start, blocks, r),
+{
+    g.check_region(start, blocks)
 }
 
 } // verus!

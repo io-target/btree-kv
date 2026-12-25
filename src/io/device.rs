@@ -53,6 +53,7 @@ impl Geometry {
     }
 
     /// Whether the `blocks` blocks from `start` on lie inside the device, or why not.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::region_post(*self, start, blocks, r)))]
     pub(crate) fn check_region(&self, start: u64, blocks: u64) -> Result<()> {
         match start.checked_add(blocks) {
             Some(end) if end <= self.blocks => Ok(()),
