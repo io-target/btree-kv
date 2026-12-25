@@ -148,6 +148,7 @@ This file describes what is built. It grows with each commit.
 - [41. What goes to crates.io](#41-what-goes-to-cratesio)
 - [42. Verus: a proof of `Geometry::check`](#42-verus-a-proof-of-geometrycheck)
   - [42.1 `Config::check`](#421-configcheck)
+- [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
 
 ## 1. `io`: the device and the clock
 
@@ -3234,7 +3235,7 @@ the `PATH`, then:
 ```sh
 rustup toolchain install 1.100.1     # the Rust this Verus release needs
 cargo verus verify --features verify
-#   verification results:: 7 verified, 0 errors     (for btree-kv; vstd has a line of its own)
+#   verification results:: 20 verified, 0 errors     (for btree-kv; vstd has a line of its own)
 ```
 
 Verus changes weekly, so its release is fixed. The Verus binary and the
@@ -3281,3 +3282,40 @@ together with the examples. The proof also trusts `vstd`'s contracts for
 
 Test: a wrong range in the body, `0..=100` or `1..=101`, is refused with
 `postcondition not satisfied`.
+
+## 43. Verus: a proof of the batch decoder
+
+At recovery every log record goes through `decode`, so its input is
+bytes read from the device. The proof covers `take`, `take_len`,
+`next_op` and `decode`, for every byte string.
+
+| Proved | |
+|---|---|
+| Always | No panic, no index out of bounds, and the loop of `decode` ends |
+| `take(b, n)` | `Some` exactly when `n <= b.len()`; then the head has the first `n` bytes and `b` is the rest |
+| `next_op(b)` | `Some` exactly when `b` begins with a whole operation; its slices are the bytes right after the lengths, and `b` is the rest |
+| `decode(bytes)` | `Ok` exactly when `bytes` is a payload and then whole operations up to the last byte; payload and operations are those parts of `bytes` |
+| After `Ok` | Every key and value that `next_op` gives lies inside `bytes`, and it never gives `None` before the bytes end. This is the `debug_assert!` in `Ops::next` |
+
+Not proved: that `decode` gives back what `put`, `del` and `del_range`
+wrote, and the body of `Ops::next` itself. A slice in Verus is its bytes and
+not its address, so "lies inside `bytes`" means "is equal to a piece
+of `bytes`".
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each | `src/tree/batch.rs` |
+| The contracts, the format as spec functions, the invariant of the loop | `src/tree/batch/proof.rs` |
+
+The invariant is an attribute on the loop, and stable Rust takes no macro
+attribute there. So that line, and the one nightly feature it needs in
+`lib.rs`, sit behind `cfg(verus_only)`, which `cargo verus` sets. A build
+with `--all-features` does not see them.
+
+It trusts what section 42 lists, and `vstd`'s contracts for
+`split_at_checked`, `is_empty`, `is_none`, `u32::from_le_bytes`, and `?` on
+an `Option`; the proof file also uses `unwrap`.
+
+Test: a wrong body is refused. With `split_at` for `split_at_checked` in
+`take`, Verus says `precondition not satisfied`; if `decode` leaves its loop at a
+bad operation instead of returning the error, `postcondition not satisfied`.

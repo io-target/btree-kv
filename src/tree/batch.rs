@@ -14,9 +14,17 @@
 //! key or value is copied into it exactly once.
 
 use crate::tree::{Error, Result};
+#[cfg(feature = "verify")]
+use vstd::prelude::*;
 
+#[cfg(feature = "verify")]
+mod proof;
+
+#[cfg_attr(feature = "verify", verus_verify)]
 const PUT: u8 = 1;
+#[cfg_attr(feature = "verify", verus_verify)]
 const DEL: u8 = 2;
+#[cfg_attr(feature = "verify", verus_verify)]
 const DEL_RANGE: u8 = 3;
 
 /// One change of a batch.
@@ -118,20 +126,24 @@ impl Batch {
 }
 
 /// The operations of a batch.
+#[cfg_attr(feature = "verify", verus_verify(external_derive))]
 #[derive(Clone, Debug)]
 pub struct Ops<'a>(&'a [u8]);
 
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::take_post(old(b)@, final(b)@, n, r)))]
 fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (head, tail) = b.split_at_checked(n)?;
     *b = tail;
     Some(head)
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::take_len_post(old(b)@, final(b)@, r)))]
 fn take_len(b: &mut &[u8]) -> Option<usize> {
     let l = take(b, 4)?;
     Some(u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize)
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::next_op_post(old(b)@, final(b)@, r)))]
 fn next_op<'a>(b: &mut &'a [u8]) -> Option<Op<'a>> {
     match take(b, 1)?[0] {
         PUT => {
@@ -171,6 +183,7 @@ impl<'a> Iterator for Ops<'a> {
 }
 
 /// Read a batch from the bytes [`Batch::as_bytes`] gave: its payload and its operations. The slices lie in `bytes`.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::decode_post(bytes@, r)))]
 pub fn decode(bytes: &[u8]) -> Result<(&[u8], Ops<'_>)> {
     let bad = Error::BadBatch("the bytes are not a batch");
     let mut b = bytes;
@@ -181,6 +194,7 @@ pub fn decode(bytes: &[u8]) -> Result<(&[u8], Ops<'_>)> {
         return Err(bad);
     };
     let ops = Ops(b);
+    #[cfg_attr(verus_only, verus_spec(invariant proof::decode_inv(bytes@, payload@, ops, b@), decreases b.len()))]
     while !b.is_empty() {
         if next_op(&mut b).is_none() {
             return Err(bad);
