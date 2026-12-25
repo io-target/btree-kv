@@ -123,6 +123,92 @@ fn a_crash_keeps_every_durable_record_and_only_whole_records() {
     }
 }
 
+/// A device with a volatile write cache: a write is on `media` only after a sync. The power goes at the sync after
+/// `syncs` good ones. For writes only: a read does not see what is in the cache.
+struct Cached {
+    media: Rc<SimDevice>,
+    cache: RefCell<Vec<(u64, Vec<u8>)>>,
+    syncs: Cell<u64>,
+}
+
+impl Device for Cached {
+    type Buf = Vec<u8>;
+
+    fn geometry(&self) -> Geometry {
+        self.media.geometry()
+    }
+
+    fn alloc(&self, len: usize) -> Vec<u8> {
+        self.media.alloc(len)
+    }
+
+    async fn read_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        self.media.read_at(block, buf).await
+    }
+
+    async fn write_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        self.cache.borrow_mut().push((block, buf.clone()));
+        (Ok(()), buf)
+    }
+
+    async fn sync(&self) -> crate::io::Result<()> {
+        if self.syncs.get() == 0 {
+            return Err(crate::io::Error::Dead);
+        }
+        self.syncs.set(self.syncs.get() - 1);
+        for (block, buf) in self.cache.take() {
+            self.media.write_at(block, buf).await.0?;
+        }
+        Ok(())
+    }
+}
+
+/// Two runs append a record that needs a pad unit before it, and the power goes in each. Every way in which that can
+/// happen: at the first or the second sync, and any of the writes since the last sync are kept, each whole or
+/// not at all.
+#[test]
+fn a_record_that_is_gone_after_a_crash_does_not_come_back_after_the_next_one() {
+    const LEN: usize = 60 * 512 - HDR - 4;
+    for case in 0..64 {
+        let d = dev(256, 1);
+        let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+        for n in 1..=4 {
+            wal.append(rec(n, LEN)).unwrap();
+            block_on(wal.durable(n)).unwrap();
+            wal.release(wal.position_after(n));
+        }
+        let start = wal.position_after(4);
+        assert_eq!(start.block, 240, "a unit of 60 blocks does not fit before the end");
+
+        let mut had = Records::new();
+        for (run, plan) in [(1, case % 8), (2, case / 8)] {
+            let cached = Rc::new(Cached {
+                media: d.clone(),
+                cache: RefCell::default(),
+                syncs: Cell::new(plan % 2),
+            });
+            let wal = block_on(Wal::open(cached.clone(), ID, start, |_, _| {})).unwrap();
+            let lsn = wal.append(rec(100 * run, LEN)).unwrap();
+            let durable = block_on(wal.durable(lsn)).is_ok();
+            for (i, (block, buf)) in cached.cache.take().into_iter().enumerate() {
+                if plan >> (1 + i) & 1 == 1 {
+                    block_on(d.write_at(block, buf)).0.unwrap();
+                }
+            }
+
+            let (_, got) = replay(&d, start);
+            let least = had.len() + usize::from(durable);
+            had.push((lsn, rec(100 * run, LEN)));
+            assert!(got.len() >= least, "case {case}, run {run}: a durable record is gone");
+            assert!(
+                had.starts_with(&got),
+                "case {case}, run {run}: a record that the run did not have"
+            );
+            had = got;
+        }
+    }
+}
+
 #[test]
 fn the_ring_wraps_and_released_space_is_used_again() {
     let d = dev(300, 1);

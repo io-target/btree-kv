@@ -10,8 +10,8 @@
 \* The rules do NOT hold for the code in two cases that the model leaves out:
 \* - A crash here is a power loss: what `open` reads is durable. If only the process dies, `open` can read a unit or a
 \*   root slot that no sync covered, and it does not sync. A power loss later can still take it away.
-\* - Units here take one block, so there is no pad unit at the end of the ring. If a crash loses a pad and keeps the
-\*   unit after it, a later run writes the same pad again, and after another crash replay can take that old unit.
+\* - A torn unit is no unit here. In the code, the blocks that a crash took from it can be written again by the unit
+\*   of the next run, if they hold the same bytes there. If a crash keeps only those, the old unit is whole again.
 \*
 \* Also left out, and why:
 \* - Page contents: the tree is the list of batches applied to it. The rules ask which batches are in it, not which
@@ -20,7 +20,7 @@
 \*   the root slot says which tree it names. This takes from `tree` that no page of the latest checkpoint is written
 \*   over, and that a page that is not the one named is seen, by its checksum.
 \* - Units of more than one block, and the largest size of a unit, so all waiting records go into one: this keeps the
-\*   ring small.
+\*   ring small. So there is no pad unit at the end of the ring. The code syncs a pad before it writes the next unit.
 \* - The checksum chain of the units: replay compares the LSN only. It takes more units than the code does.
 \* - Bad reads and a device that breaks its word on `sync`: trusted.
 \* - Errors, the poisoned store, a batch that never fits, the limit of dirty pages: they stop or delay a call, and
