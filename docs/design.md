@@ -147,6 +147,7 @@ This file describes what is built. It grows with each commit.
   - [40.2 A log that a smaller cache cannot replay](#402-a-log-that-a-smaller-cache-cannot-replay)
 - [41. What goes to crates.io](#41-what-goes-to-cratesio)
 - [42. Verus: a proof of `Geometry::check`](#42-verus-a-proof-of-geometrycheck)
+  - [42.1 `Config::check`](#421-configcheck)
 
 ## 1. `io`: the device and the clock
 
@@ -3233,7 +3234,7 @@ the `PATH`, then:
 ```sh
 rustup toolchain install 1.100.1     # the Rust this Verus release needs
 cargo verus verify --features verify
-#   verification results:: 3 verified, 0 errors     (for btree-kv; vstd has a line of its own)
+#   verification results:: 7 verified, 0 errors     (for btree-kv; vstd has a line of its own)
 ```
 
 Verus changes weekly, so its release is fixed. The Verus binary and the
@@ -3257,3 +3258,26 @@ Test: a wrong body is refused. With `<` for `<=` in the check against
 also `possible division by zero`. If the attribute line is lost, the
 proof file no longer verifies, because it calls `check` and relies on
 its contract.
+
+### 42.1 `Config::check`
+
+The check of the settings, before a store is created or opened. The
+contract and what Verus must know of the types are in
+`src/kv/proof.rs`.
+
+| Proved | |
+|---|---|
+| `Ok` exactly when | `checkpoint_log_percent` is 1 to 100 and `checkpoint_dirty_percent` is 1 to `100 / DIRTY_LIMIT` |
+| Always | No overflow, no division by zero, no panic |
+
+The constant `DIRTY_LIMIT` has an attribute line too: Verus reads
+nothing outside `verus! { }` that is not marked. The body needs no hint.
+
+Which error comes back is not proved. Its text says "1 to 50", and Verus
+does not read it. The examples in the proof file use that 50, so another
+`DIRTY_LIMIT` fails the proof: change the text and the docs of `Config`
+together with the examples. The proof also trusts `vstd`'s contracts for
+`RangeInclusive::new` and `contains`.
+
+Test: a wrong range in the body, `0..=100` or `1..=101`, is refused with
+`postcondition not satisfied`.
