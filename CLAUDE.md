@@ -105,8 +105,8 @@ These come from `docs/plan.md` and must hold in every commit:
   `docs/plan.md` section 7. The first commit of a feature is its simplest
   shape. Each commit adds its model test (against `BTreeMap`) and, from the
   checkpoint commit on, its crash tests on the simulated device.
-- **Docs move with the code.** A commit that changes the design updates
-  `docs/design.md` in the same commit.
+- **`docs/design.md` is not changed in each commit.** A commit that changes
+  the design leaves it alone; it catches up in a docs commit of its own.
   If a decision in `docs/plan.md` changes, change the plan too.
   `docs/contributing.md` changes only when the way of working changes
   (a command, a tool, a CI step), not for a feature or a proof.

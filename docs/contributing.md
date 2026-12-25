@@ -45,7 +45,7 @@ in a job of its own.
 | Rule | Meaning |
 |---|---|
 | One thing per commit, with its test | The first commit of a feature is its simplest shape |
-| Docs move with the code | A commit that changes the design updates [`design.md`](design.md) in the same commit |
+| `design.md` is not changed in each commit | A commit that changes the design leaves [`design.md`](design.md) alone; it catches up in a docs commit of its own |
 | The plan is kept true | If a decision in [`plan.md`](plan.md) changes, change the plan too |
 | Measure before and after | A performance change comes with its numbers, as in `design.md` from section 18 on |
 | No AI attribution in commit messages | No `Co-Authored-By` trailer or "generated with" line |

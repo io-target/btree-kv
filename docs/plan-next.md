@@ -21,8 +21,8 @@ reason; they are listed at the end.
 | 22 | Housekeeping | Small | - |
 
 Rules that stay as they are: one thing per commit, each with its model
-test and crash test; `design.md` updated in the same commit; no change
-spans an `.await`.
+test and crash test; `design.md` catches up in a docs commit of its own;
+no change spans an `.await`.
 
 ---
 
