@@ -25,7 +25,6 @@ All of these must pass. CI runs them too.
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo publish --dry-run --allow-dirty   # what crates.io would get; uploads nothing
