@@ -154,7 +154,7 @@ This file describes what is built. It grows with each commit.
 - [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
 - [44. Verus: a proof of the room rule of the log](#44-verus-a-proof-of-the-room-rule-of-the-log)
 - [45. Verus: a proof of the header check of the log](#45-verus-a-proof-of-the-header-check-of-the-log)
-- [46. TLA+: a first model of commit](#46-tla-a-first-model-of-commit)
+- [46. TLA+: a model of commit, checkpoint, crash and replay](#46-tla-a-model-of-commit-checkpoint-crash-and-replay)
 - [47. Verus: a proof of the delta page decoders](#47-verus-a-proof-of-the-delta-page-decoders)
 
 ## 1. `io`: the device and the clock
@@ -3510,7 +3510,7 @@ the caller:
 Test: a wrong body is refused. Without `blocks <= to_end`, or without the
 check against `max_unit`, Verus says `postcondition not satisfied`.
 
-## 46. TLA+: a first model of commit
+## 46. TLA+: a model of commit, checkpoint, crash and replay
 
 Verus proves one function at a time. The order in which the tree and the
 log are written is about many tasks and every interleaving, so it gets a
@@ -3520,15 +3520,18 @@ that the model can reach and checks the rules in each.
 | Part | Where |
 |---|---|
 | The model, and what TLC checks | `src/kv/model/Kv.tla` and `Kv.cfg` |
+| Deliberate mistakes that TLC must report | `src/kv/model/Kv.mistakes` |
 | The release of TLC, and the checksum of its `tla2tools.jar` | `scripts/tla.env` |
-| The command | `scripts/tla.sh`: one TLC run for each `src/*/model/*.cfg` |
+| The command | `scripts/tla.sh`: one TLC run for each `src/*/model/*.cfg`, and one for each mistake |
 
 To run it:
 
 ```sh
 scripts/tla.sh
 #   Model checking completed. No error has been found.
-#   17 states generated, 10 distinct states found, 0 states left on queue.
+#   49920 states generated, 18243 distinct states found, 0 states left on queue.
+#   mistake reported by VisibleBeforeDurable: commit returns before its record is durable
+#   ... each mistake with the steps that lead to it
 ```
 
 It needs a Java and the pinned jar, at `~/.cache/tla2tools-<release>.jar`
@@ -3536,23 +3539,62 @@ or where `TLA_JAR` says. If one is missing, it stops and says what to get;
 it installs nothing. No build, test or package sees the models. CI runs
 the same script in the job `tla`, with the jar that `tla.env` names.
 
-The first model has two numbers: the LSN of the last batch in the tree in
-memory, and of the last batch that is durable. One step applies a batch and
-appends it, another makes some of the appended batches durable. The rule is
-"visible before durable": `durable <= applied`.
+### The steps
 
-What the result does not say:
+A step of the model ends where the code awaits. A step of a
+commit, a step of the checkpoint and a crash can follow each other in any
+order that the code allows.
+
+| Step | In the code |
+|---|---|
+| `Apply` | `Store::commit_with`: the batch goes into the tree and gets its place in the log |
+| `StartUnit`, `FinishUnit` | `Wal::durable`: all waiting records go out as one unit; its write and sync come back |
+| `Return` | `commit` returns |
+| `Freeze` | The step that starts a checkpoint: its tree is the tree of now |
+| `WritePages`, `SyncPages` | `Tree::write_pages` |
+| `WriteSlot` | The log is durable up to the checkpoint: `Wal::position_after`, then the write of the root slot |
+| `SyncSlot` | The root slot is durable, and `Wal::release` |
+| `Crash` | A crash, then `Store::open` with its replay |
+
+The device keeps two values for each place: what a read returns, and what a
+sync covered. A crash keeps, loses or tears each write that no sync covered,
+each alone. The simulated device of the tests is stronger: there, a crash
+never loses a write that came back.
+
+### The rules
+
+| Rule | What TLC checks |
+|---|---|
+| `VisibleBeforeDurable` | What is durable is in the tree in memory. A commit that returned is durable |
+| `Order` | The log on the device and the records that wait hold the batches of the tree in the same order, with no gap, also after a replay |
+| `Recovery` | After a crash, the tree is a prefix of the tree before it, and holds every commit that returned |
+| `Release` | Whatever root slot a crash would leave now, the ring still holds the place where its replay starts |
+
+### The mistakes
+
+A rule that nothing can break says nothing. So the script puts each mistake
+of `Kv.mistakes` into a copy of the model, and fails unless TLC reports the
+rule that belongs to it. For the root slot before its pages, the steps are
+`Freeze`, `WritePages`, `SyncPages` (which now makes nothing durable),
+`WriteSlot`, `Crash`: the crash keeps the slot and tears the pages it names.
+
+### What the result does not say
+
+In two cases that the model leaves out, the rules do not hold for the code:
+
+| Case | What can happen |
+|---|---|
+| The process dies, not the power | `Store::open` can read a log unit or a root slot that no sync covered, and does not sync it. A power loss later can take it away: a batch that `Store::durable` reports as durable, or the only checkpoint whose pages are still whole |
+| A crash loses a pad unit and keeps the unit after it | The next run writes the same pad again. After another crash, replay can follow it into the old unit and apply a batch that the run before did not have |
 
 | Not covered | Note |
 |---|---|
-| The code | TLC checks the model. Change `Store::commit`, and the model must change too |
-| More than 3 batches | TLC looks at a small store only |
-| That a batch is applied and appended in one step | The model takes it from `Store::commit`, where no `.await` is between the two |
-| Checkpoint, crash, replay, a full log, errors, changes without a log record (`Store::apply_unlogged`, the checkpoint hook) | Not in this model |
-
-Test: a wrong rule is refused. With `durable = applied` for the rule, TLC
-says `Invariant VisibleBeforeDurable is violated` and prints the two states
-that lead there. If a sync may go one batch past `applied`, it says so too.
+| The code | TLC checks the model. Change the order in `Store`, and the model must change too |
+| A larger store | TLC looks at 3 batches, a ring of 2 units, 2 checkpoints and 2 crashes |
+| That a batch is applied and appended in one step | The model takes it from `Store::commit_with`, where no `.await` is between the two |
+| Page contents, leaf deltas, the bitmap | The pages of a checkpoint are one place on the device, and the tree is a list of batches |
+| Units of more than one block | Each unit takes one block, so none needs a pad |
+| Errors, bad reads, changes without a log record (`Store::apply_unlogged`, the checkpoint hook) | Not in this model. Its header lists all that is left out, and why |
 
 ## 47. Verus: a proof of the delta page decoders
 

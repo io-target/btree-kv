@@ -1,5 +1,6 @@
 #!/bin/bash
-# Checks the TLA+ models with TLC, after a check that this machine has a Java and the tla2tools.jar that tla.env names.
+# Checks the TLA+ models with TLC, and that TLC reports the mistakes in their .mistakes files.
+# First it checks that this machine has a Java and the tla2tools.jar that tla.env names.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/tla.env
@@ -21,6 +22,27 @@ found=$(sha256sum <"$jar" | cut -d' ' -f1)
 # UsePerfData is off because Java would leave a folder in /tmp for it.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# Runs TLC on $1.tla with $1.cfg.
+tlc() {
+    java -XX:+UseParallelGC -XX:-UsePerfData -Djava.io.tmpdir="$tmp" -cp "$jar" tlc2.TLC -metadir "$(mktemp -d -p "$tmp")" -config "$1.cfg" "$1.tla"
+}
 for cfg in src/*/model/*.cfg; do
-    java -XX:+UseParallelGC -XX:-UsePerfData -Djava.io.tmpdir="$tmp" -cp "$jar" tlc2.TLC -metadir "$tmp/states" -config "$cfg" "${cfg%.cfg}.tla"
+    model=${cfg%.cfg}
+    tlc "$model"
+    [[ -f $model.mistakes ]] || continue
+    # each mistake goes into a copy of the model, and TLC must report the rule that the line names
+    bad=$tmp/${model##*/}
+    cp "$cfg" "$bad.cfg"
+    while IFS=$'\t' read -r rule edit || [[ -n $rule ]]; do # also a last line with no newline
+        if [[ $rule == '#'* ]]; then
+            what=${rule#\# }
+            continue
+        fi
+        sed "$edit" "$model.tla" >"$bad.tla"
+        ! cmp -s "$model.tla" "$bad.tla" || die "$model.mistakes: this changes nothing in the model: $edit"
+        out=$(tlc "$bad") || true # TLC fails when a rule is broken
+        grep -qE "(Invariant|Action property) $rule is violated" <<<"$out" || die "$rule does not report this mistake: $what" "$out"
+        printf 'mistake reported by %s: %s\n' "$rule" "$what"
+        sed -nE 's/^(State [0-9]+): <(\w+).*/  \1: \2/p' <<<"$out"
+    done <"$model.mistakes"
 done

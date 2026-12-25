@@ -1,0 +1,17 @@
+# Deliberate mistakes, to show that each rule can fail. scripts/tla.sh puts each into a copy of Kv.tla, and TLC must
+# report the rule. A line is the rule, a tab, and the sed command that makes the mistake; the comment above it says what
+# the mistake is.
+# commit returns before its record is durable
+VisibleBeforeDurable	/returned' = returned \\cup/s/durable}/Len(mem)}/
+# a unit holds its records in another order than they were applied
+Order	s/|-> waiting\[i\].id\]/|-> waiting[Len(waiting) + 1 - i].id]/
+# the root slot is written before its pages are durable
+Recovery	s/safe' = \[safe EXCEPT !.img = dev.img\]/safe' = safe/
+# the root slot is written before the log is durable up to the checkpoint: the next record gets an LSN the tree has
+Order	s/pc = "log" \/\\ durable >= frozen/pc = "log"/
+# replay applies the last batch of the checkpoint again
+Order	s/LAMBDA r : r.lsn > lsn/LAMBDA r : r.lsn >= lsn/
+# the log is released before the root slot is durable
+Release	s/safe' = \[safe EXCEPT !.slot = dev.slot\]/safe' = safe/
+# the log is released up to its end, not up to the checkpoint
+Release	s/Released(ring, start)/Released(ring, head)/
