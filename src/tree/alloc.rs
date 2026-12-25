@@ -5,6 +5,7 @@
 //! as another bitmap and the words that differ from it.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// A set of page addresses.
 #[derive(Clone, Debug)]
@@ -44,6 +45,11 @@ fn run(addr: u64, len: u64) -> u64 {
 /// The address and the length that [`run`] packed.
 pub(crate) fn unpack_run(run: u64) -> (u64, u64) {
     (run & RUN_ADDR, (run >> 48) + 1)
+}
+
+/// Not every bit of `word` is set.
+fn has_free(word: &u64) -> bool {
+    *word != u64::MAX
 }
 
 impl Bitmap {
@@ -138,20 +144,22 @@ impl Bitmap {
         if self.used == self.pages {
             return None;
         }
-        let n = self.words.len();
         let start = (self.hint / 64) as usize;
-        for i in (start..n).chain(0..start) {
-            let free = !self.words[i];
-            if free != 0 {
-                let addr = i as u64 * 64 + u64::from(free.trailing_zeros());
-                if addr < self.pages {
-                    self.set(addr);
-                    self.hint = addr + 1;
-                    return Some(addr);
-                }
-            }
-        }
-        None
+        let addr = match self.first_free(start..self.words.len()) {
+            Some(addr) => addr,
+            None => self.first_free(0..start)?,
+        };
+        self.set(addr);
+        self.hint = addr + 1;
+        Some(addr)
+    }
+
+    /// The first free page in the words of `range`.
+    fn first_free(&self, range: Range<usize>) -> Option<u64> {
+        let i = range.start + self.words[range].iter().position(has_free)?;
+        let addr = i as u64 * 64 + u64::from((!self.words[i]).trailing_zeros());
+        // only the last word has bits past the last page, so no word after this one is left out
+        if addr < self.pages { Some(addr) } else { None }
     }
 
     /// Length of [`Bitmap::to_bytes`], without building it.
