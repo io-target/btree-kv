@@ -291,22 +291,23 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    fn word<'a>(&'a mut self, base: &Bitmap, addr: u64) -> (&'a mut u64, u64) {
+    /// The word of page `addr` in this bitmap: its index, the word, and the bit of the page in it.
+    fn word(&self, base: &Bitmap, addr: u64) -> (usize, u64, u64) {
         assert!(addr < base.pages, "page {addr} is not on the device");
         let i = (addr / 64) as usize;
-        (self.words.entry(i).or_insert(base.words[i]), 1 << (addr % 64))
+        (i, *self.words.get(&i).unwrap_or(&base.words[i]), 1 << (addr % 64))
     }
 
     pub fn set(&mut self, base: &Bitmap, addr: u64) {
-        let (word, bit) = self.word(base, addr);
-        assert!(*word & bit == 0, "page {addr} is in use");
-        *word |= bit;
+        let (i, word, bit) = self.word(base, addr);
+        assert!(word & bit == 0, "page {addr} is in use");
+        self.words.insert(i, word | bit);
     }
 
     pub fn clear(&mut self, base: &Bitmap, addr: u64) {
-        let (word, bit) = self.word(base, addr);
-        assert!(*word & bit != 0, "page {addr} is not in use");
-        *word &= !bit;
+        let (i, word, bit) = self.word(base, addr);
+        assert!(word & bit != 0, "page {addr} is not in use");
+        self.words.insert(i, word & !bit);
     }
 
     /// Where this bitmap differs from its base: runs of pages, each as [`run`] packs it.
@@ -326,7 +327,7 @@ impl Changes {
 
     /// Make the base this bitmap.
     pub fn apply(self, base: &mut Bitmap) {
-        for (i, w) in self.words {
+        for (&i, &w) in self.words.iter() {
             let word = &mut base.words[i];
             base.used = base.used - u64::from(word.count_ones()) + u64::from(w.count_ones());
             *word = w;
