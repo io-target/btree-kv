@@ -149,6 +149,11 @@ impl<D: Device + Clone> Tree<D> {
         }
     }
 
+    /// Whether [`Tree::create`] would take `dev` and `cfg`. Writes nothing.
+    pub fn check_create(dev: D, cfg: Config) -> Result<()> {
+        Core::format(dev, cfg).map(drop)
+    }
+
     /// Format `dev` and return the new, empty tree. The first checkpoint is written here.
     pub async fn create(dev: D, cfg: Config) -> Result<Self> {
         let t = Tree::with(dev.clone(), Core::format(dev, cfg)?);

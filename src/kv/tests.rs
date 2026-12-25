@@ -489,6 +489,38 @@ fn create_refuses_a_device_that_transfers_no_blocks() {
 }
 
 #[test]
+fn a_create_that_the_tree_refuses_keeps_the_log_of_the_old_store() {
+    let mut d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    block_on(s.commit(b)).unwrap(); // only in the log: no checkpoint follows
+    drop(s);
+
+    let small_cache = Config { cache_pages: 10, ..CFG };
+    let large_page = Config {
+        page_size: 65536,
+        ..CFG
+    };
+    // seven pages are left for the tree
+    let large_log = Config {
+        log_blocks: (1 << 17) - SB_BLOCKS - 7 * 8,
+        ..CFG
+    };
+    for (cfg, max_transfer) in [(small_cache, 256), (large_page, 256), (large_log, 256), (CFG, 4)] {
+        Rc::get_mut(&mut d).unwrap().geo.max_transfer = max_transfer;
+        let r = block_on(Store::create(d.clone(), cfg));
+        assert!(matches!(r, Err(Error::BadConfig(_) | Error::NoSpace)), "{:?}", r.err());
+        Rc::get_mut(&mut d).unwrap().geo.max_transfer = 256;
+        assert_eq!(
+            block_on(open(&d).check()),
+            Ok(1),
+            "{cfg:?}, max_transfer {max_transfer}"
+        );
+    }
+}
+
+#[test]
 fn a_new_store_on_an_old_device_does_not_replay_the_old_log() {
     let d = dev(1);
     let old = create(&d);

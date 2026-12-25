@@ -3183,6 +3183,7 @@ likely.
 
 | Step of `Store::create` | Now |
 |---|---|
+| 0. The checks | `Tree::check_create` refuses a bad `Config` or device before the first write, so an older store keeps its log |
 | 1. The log | `Wal::create` writes block 0 of the ring with zeroes and syncs |
 | 2. The tree | Its first checkpoint, then the store's: "nothing to replay" |
 | 3. The superblock | Its copy, then block 0, each with a sync |

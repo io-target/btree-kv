@@ -423,17 +423,16 @@ impl<D: Device + Clone> Store<D> {
             cache_pages: cfg.cache_pages,
             delta_cap: cfg.delta_cap,
         };
+        let tree_dev = Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?;
+        // before the first write: a `create` that is refused must leave an older store with its log
+        Tree::check_create(tree_dev.clone(), tcfg)?;
         // the log first: until its first block is cleared, an older log of the same id could be replayed
         let wal = Wal::create(
             Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?,
             cfg.id,
         )
         .await?;
-        let tree = Tree::create(
-            Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?,
-            tcfg,
-        )
-        .await?;
+        let tree = Tree::create(tree_dev, tcfg).await?;
         // the first checkpoint says: nothing to replay
         tree.checkpoint(&encode_meta(0, Position::START)).await?;
         // the superblock last: a device is a store only once everything else is in place. The copy first, and

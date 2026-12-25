@@ -295,3 +295,13 @@ fn a_device_too_small_for_a_ring_is_refused() {
         Err(Error::BadDevice(_))
     ));
 }
+
+#[test]
+fn a_device_that_transfers_no_blocks_is_refused() {
+    let mut d = SimDevice::new(512, 1024, 1);
+    d.geo.max_transfer = 0;
+    assert!(matches!(
+        block_on(Wal::create(Rc::new(d), ID)),
+        Err(Error::BadDevice(_))
+    ));
+}
