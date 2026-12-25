@@ -43,3 +43,13 @@ jobs:
         run: |
           cargo verus verify --features verify 2>&1 | tee /dev/stderr |
             sed -n '/ Checking btree-kv /,$p' | grep '^verification results::' >> "$GITHUB_STEP_SUMMARY"
+
+  tla:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          . scripts/tla.env
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" "https://github.com/tlaplus/tlaplus/releases/download/v$TLA/tla2tools.jar"
+      # the script checks the jar against the checksum in scripts/tla.env, then runs TLC
+      - run: TLA_JAR="$RUNNER_TEMP/tla2tools.jar" scripts/tla.sh

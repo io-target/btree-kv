@@ -3531,7 +3531,8 @@ scripts/tla.sh
 
 It needs a Java and the pinned jar, at `~/.cache/tla2tools-<release>.jar`
 or where `TLA_JAR` says. If one is missing, it stops and says what to get;
-it installs nothing. No build, test or package sees the models.
+it installs nothing. No build, test or package sees the models. CI runs
+the same script in the job `tla`, with the jar that `tla.env` names.
 
 The first model has two numbers: the LSN of the last batch in the tree in
 memory, and of the last batch that is durable. One step applies a batch and

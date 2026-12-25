@@ -42,7 +42,8 @@ their own.
 
 A change to a TLA+ model (`src/*/model/`) must also pass
 `scripts/tla.sh`, which checks each model with TLC. If Java or the pinned
-`tla2tools.jar` is missing, it says what to get.
+`tla2tools.jar` is missing, it says what to get. CI runs it in a job of
+its own.
 
 ## 2. How a change is shaped
 

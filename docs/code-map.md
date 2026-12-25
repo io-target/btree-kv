@@ -68,7 +68,7 @@ against the source.
  docs/                         plan, design, and these guides
  scripts/verus.sh              runs the Verus proofs with the release that scripts/verus.env names
  scripts/tla.sh                checks the TLA+ models with the TLC that scripts/tla.env names
- .github/workflows/ci.yml      fmt, clippy, test, with and without all features; a publish dry run; the Verus proof
+ .github/workflows/ci.yml      fmt, clippy, test, with and without all features; a publish dry run; the Verus proof; the TLA+ models
 ```
 
 ## 2. Layers
