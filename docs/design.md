@@ -149,6 +149,7 @@ This file describes what is built. It grows with each commit.
 - [42. Verus: a proof of `Geometry::check`](#42-verus-a-proof-of-geometrycheck)
   - [42.1 `Config::check`](#421-configcheck)
   - [42.2 `Layout::of`](#422-layoutof)
+  - [42.3 The root slot and the bitmap pages](#423-the-root-slot-and-the-bitmap-pages)
 - [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
 
 ## 1. `io`: the device and the clock
@@ -3311,6 +3312,43 @@ trusts `vstd`'s contracts for the operations used.
 Test: a wrong body is refused. With `<=` for `<` in the check against
 `blocks`, a log that starts at block 0, or no check of the page size,
 Verus says `postcondition not satisfied`.
+
+### 42.3 The root slot and the bitmap pages
+
+`Slot::decode` reads the first page of the tree at open, and
+`decode_bits` reads every chain page the slot leads to. Both get bytes
+from the device, so no content may make them panic. The tests try random
+damage; the proof covers every content.
+
+| Proved, for a page of at least `MIN_PAGE` bytes | |
+|---|---|
+| Always | No panic, no index out of bounds, no overflow |
+| `Slot::decode` gives `Some(slot)` | `slot.meta.len() <= MAX_META` and `slot.height >= 1` |
+| `decode_bits` gives `Some((bits, next))` | `bits` are the bytes of the page right after the header, at most `bits_per_page` of them |
+
+That a good page is accepted, and that the fields come from the right
+offsets, is not proved; the unit tests in `meta.rs` check it. The callers
+in `tree.rs` are async and not proved: they read pages of
+`Config::page_size`, which `Core::blocks_per_page` has checked, and rely
+on the device to give back a buffer of that length.
+
+| Part | Where |
+|---|---|
+| The contracts | `src/tree/meta/proof.rs` |
+| Trusted: `crc32c_append` of the `crc32c` crate returns for every input. Nothing is said about the value | `src/io/trusted.rs` |
+| Trusted: `to_vec` of a slice gives as many elements. `vstd` has no contract for it | `src/tree/trusted.rs` |
+
+`vstd`'s own contracts, here for `from_le_bytes`, `u8::try_from` and
+slices, are trusted as in section 42.
+
+Verus reads only what is marked for it, so each constant a contract or a
+proved body names has an attribute line too. `decode` sits in an `impl`
+block of its own, because the mark on the block holds for every function
+in it.
+
+Test: without `meta_len > MAX_META` in `Slot::decode`, Verus says
+`precondition not satisfied` at the slice of the meta; without
+`height == 0`, `postcondition not satisfied`.
 
 ## 43. Verus: a proof of the batch decoder
 
