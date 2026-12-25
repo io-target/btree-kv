@@ -29,9 +29,11 @@ use std::fmt;
 #[cfg(feature = "verify")]
 mod proof;
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const MAGIC: u32 = 0x5557_5442; // "BTWU"
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const HDR: usize = 40;
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const PAD: u32 = 1;
 /// Most blocks of one unit.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
@@ -131,6 +133,7 @@ impl Shape {
 
     /// Check the header in `b`, the first block of a unit of log `id` expected at `at`, and return how many blocks the
     /// unit covers.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::check_header_pre(self, b, at) ensures proof::check_header_post(self, b, at, r)))]
     fn check_header(&self, id: u64, b: &[u8], at: Position) -> Option<u64> {
         let (bytes, flags) = (u32_at(b, 28) as usize, u32_at(b, 36));
         let ours = u32_at(b, 4) == MAGIC && u64_at(b, 8) == id;
@@ -228,10 +231,12 @@ impl<D: Device> fmt::Debug for Wal<D> {
     }
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, at, 4) ensures proof::u32_post(b, at, r)))]
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(b, at, 8)))]
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([
         b[at],

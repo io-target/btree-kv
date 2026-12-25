@@ -1,6 +1,7 @@
-//! What Verus proves about the room rule of the log: [`State::needed`](super::State::needed) and
-//! [`State::check_room`](super::State::check_room). Only the feature `verify` compiles this file, and only
-//! `cargo verus verify --features verify` reads the contracts: a plain build erases them.
+//! What Verus proves about the log: the check of a unit's header, [`Shape::check_header`](super::Shape::check_header),
+//! and the room rule, [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room).
+//! Only the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts:
+//! a plain build erases them.
 
 use super::{Error, Group, Position, Result, Shape, State, Unit};
 use vstd::prelude::*;
@@ -77,6 +78,65 @@ pub(super) open spec fn unit_blocks_pre(sh: &Shape, bytes: usize) -> bool {
 
 pub(super) open spec fn unit_blocks_post(sh: &Shape, bytes: usize, r: u64) -> bool {
     r == unit(sh, bytes as int)
+}
+
+// ------------------------------------------------------------ the header of a unit
+
+/// `n` bytes at `at` lie inside `b`.
+pub(super) open spec fn holds(b: &[u8], at: usize, n: int) -> bool {
+    at + n <= b.len()
+}
+
+/// The little-endian number in the four bytes at `at`.
+pub(super) open spec fn u32_in(b: &[u8], at: int) -> u32 {
+    vstd::bytes::spec_u32_from_le_bytes(seq![b@[at], b@[at + 1], b@[at + 2], b@[at + 3]])
+}
+
+pub(super) open spec fn u32_post(b: &[u8], at: usize, r: u32) -> bool {
+    r == u32_in(b, at as int)
+}
+
+/// `b` holds the whole first block, and `at` lies in the ring. `at` can come from the device, and nothing checks it
+/// before: `read_unit` reads the block at `at.block` first, and a device refuses a block past its end.
+pub(super) open spec fn check_header_pre(sh: &Shape, b: &[u8], at: Position) -> bool {
+    &&& shape_ok(sh)
+    &&& b.len() >= sh.bs
+    &&& at.block < sh.blocks
+}
+
+/// The unit states no more bytes than fit into a unit, and does not cross the end of the ring. It is a pad unit, which
+/// has no records and takes the rest of the ring, or has the blocks that its bytes need. `header_is_enough` says what
+/// follows.
+pub(super) open spec fn check_header_post(sh: &Shape, b: &[u8], at: Position, r: Option<u64>) -> bool {
+    r matches Some(n) ==> {
+        let bytes = u32_in(b, 28);
+        &&& bytes <= sh.max_unit
+        &&& at.block + n <= sh.blocks
+        &&& (bytes == 0 && at.block + n == sh.blocks) || n == unit(sh, bytes as int)
+    }
+}
+
+/// A unit that `check_header` accepts has a block, and its blocks hold the header and the bytes of records it states.
+proof fn header_is_enough(sh: &Shape, b: &[u8], at: Position, n: u64)
+    requires
+        check_header_pre(sh, b, at),
+        check_header_post(sh, b, at, Some(n)),
+    ensures
+        1 <= n,
+        super::HDR + u32_in(b, 28) <= n * sh.bs,
+{
+    let used = super::HDR + u32_in(b, 28);
+    let bs = sh.bs as int;
+    assert(1 <= (used + bs - 1) / bs && used <= (used + bs - 1) / bs * bs) by (nonlinear_arith)
+        requires
+            0 < used,
+            0 < bs,
+    ;
+    assert(bs <= n * bs) by (nonlinear_arith)
+        requires
+            1 <= n,
+            0 < bs,
+    ;
 }
 
 // ------------------------------------------------------------ the room rule
@@ -273,6 +333,27 @@ proof fn state_ok_is_enough(st: &State, sh: &Shape)
 }
 
 // If a function loses its contract, Verus refuses these calls. Without them, Verus would pass and verify less.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn check_header_keeps_its_contract(sh: &Shape, id: u64, b: &[u8], at: Position) -> (r: Option<u64>)
+    requires
+        check_header_pre(sh, b, at),
+    ensures
+        r matches Some(n) ==> {
+            &&& 1 <= n
+            &&& at.block + n <= sh.blocks
+            &&& u32_in(b, 28) <= sh.max_unit
+            &&& super::HDR + u32_in(b, 28) <= n * sh.bs
+        },
+{
+    let r = sh.check_header(id, b, at);
+    proof {
+        if let Some(n) = r {
+            header_is_enough(sh, b, at, n);
+        }
+    }
+    r
+}
+
 #[expect(dead_code, reason = "only Verus reads it")]
 fn needed_keeps_its_contract(st: &State, sh: &Shape, len: usize) -> (r: u64)
     requires
