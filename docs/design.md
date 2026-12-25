@@ -32,7 +32,8 @@ This file describes what is built. It grows with each commit.
   - [9.2 Rules](#92-rules)
   - [9.3 Group commit](#93-group-commit)
   - [9.4 Copies](#94-copies)
-  - [9.5 Tests](#95-tests)
+  - [9.5 The room rule](#95-the-room-rule)
+  - [9.6 Tests](#96-tests)
 - [10. `kv`: the store](#10-kv-the-store)
   - [10.1 Commit](#101-commit)
   - [10.2 Visible before durable](#102-visible-before-durable)
@@ -151,6 +152,7 @@ This file describes what is built. It grows with each commit.
   - [42.2 `Layout::of`](#422-layoutof)
   - [42.3 The root slot and the bitmap pages](#423-the-root-slot-and-the-bitmap-pages)
 - [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
+- [44. Verus: a proof of the room rule of the log](#44-verus-a-proof-of-the-room-rule-of-the-log)
 
 ## 1. `io`: the device and the clock
 
@@ -677,7 +679,27 @@ the next unit. With 40 tasks committing at once, the tests see fewer than
 `append` takes the record buffer by value and keeps it. It is copied
 once, into the device buffer of its unit, when the unit is written.
 
-### 9.5 Tests
+### 9.5 The room rule
+
+A commit is applied to the tree only if the log can take its record, so
+`check_room` must never say yes too early. It assumes the worst case:
+
+```
+ used blocks of the ring + needed(len) <= blocks of the ring
+
+ needed(len):  2 * blocks of the unit, for each waiting group,
+               with the new record in the last group, or in a group of its own
+```
+
+Twice, because a unit that does not fit before the end of the ring has a
+pad unit before it, and that pad is shorter than the unit.
+
+`needed` and `check_room` are functions of the plain `State`, which has no
+device and no cell. The sizes they need (block size, blocks, largest unit)
+are in `Shape`. `Wal::check_room` borrows the state, looks for a failed
+log, and calls them.
+
+### 9.6 Tests
 
 - A crash at each of the first 59 writes: replay gives a prefix of what
   was appended, with every durable record in it, and only whole records.
@@ -3386,3 +3408,39 @@ an `Option`; the proof file also uses `unwrap`.
 Test: a wrong body is refused. With `split_at` for `split_at_checked` in
 `take`, Verus says `precondition not satisfied`; if `decode` leaves its loop at a
 bad operation instead of returning the error, `postcondition not satisfied`.
+
+## 44. Verus: a proof of the room rule of the log
+
+A commit is applied only if it can be logged, and `check_room` decides
+that (section 9.5). The proof covers `State::needed` and
+`State::check_room`, and the two helpers they call.
+
+| Proved | |
+|---|---|
+| `check_room(len)` is `Ok` exactly when | The record fits into a unit, and the blocks in use and the worst case for all waiting records, with this one, fit into the ring |
+| It is `TooLarge` or `Full` exactly when | The first, or only the second, does not hold. No other error comes back |
+| `needed` | Is that worst case: twice the blocks of each waiting unit |
+| The worst case is enough | In a model of `next_unit`: wherever the first waiting unit starts, the units and the pads before them take at most `needed` blocks |
+| Always | No overflow, no division by zero, no index out of range |
+
+`append` asks `check_room` first and has no other way to fail. So after an
+`Ok`, an `append` of that length on the same state is not `Full` and not
+`TooLarge`. `Wal::check_room` and `append` themselves are not under Verus:
+they hold the `RefCell` and a generic device.
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, each with one attribute line, and one on the constants `HDR` and `MAX_UNIT_BLOCKS` | `src/wal.rs` |
+| The contracts, the lemmas, and what Verus must know of the types | `src/wal/proof.rs` |
+| One line on the loop of `needed`, which names its invariant | `src/wal.rs`, behind `cfg(verus_only)`, as in section 43 |
+
+What the proof trusts, besides what section 42 lists:
+
+| Trusted | Note |
+|---|---|
+| The contract of `usize::div_ceil` in `src/wal/proof.rs` | `vstd` has none: the quotient, rounded up |
+| `vstd`'s contracts for `VecDeque` (`iter`, `len`, index) | They describe the standard library |
+| `state_ok`: the state that `check_room` finds | Blocks of 512 bytes or more, at most 64 in a unit, no group larger than a unit, and `used` + worst case + 128 is no more than `u64::MAX`. `Wal::with`, `open`, `append`, `next_unit` and `release` keep it, on a device with `max_transfer` above 0 and fewer than `u64::MAX - 128` blocks. The test `the_worst_case_always_fits_into_the_ring` checks it after random steps on a new log |
+| `placed` and `sizes_with` in the proof file describe `next_unit` and `append` | Those two are not under Verus. Change them, and the model must change too |
+
+Test: a wrong body is refused, as in section 42.
