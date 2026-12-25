@@ -35,6 +35,9 @@ use std::fmt;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
+#[cfg(feature = "verify")]
+mod proof;
+
 pub use crate::tree::{Batch as WriteBatch, Cursor as ScanCursor};
 
 /// Why a store call failed.
@@ -201,6 +204,7 @@ impl Config {
     pub const DIRTY_SHARE: u8 = 25;
 
     /// What can be told to be wrong without a device.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::check_post(*self, r)))]
     fn check(&self) -> Result<()> {
         if !(1..=100).contains(&self.checkpoint_log_percent) {
             return Err(Error::BadConfig("checkpoint_log_percent must be 1 to 100"));
@@ -213,6 +217,7 @@ impl Config {
 }
 
 /// A commit waits for a checkpoint when this share of the cache is dirty pages.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)] // so that the contract of `Config::check` can use it
 const DIRTY_LIMIT: usize = 2;
 /// How often [`Store::run`] looks.
 const TICK: Duration = Duration::from_millis(10);
