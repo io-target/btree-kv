@@ -7,7 +7,14 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+#[cfg(feature = "verify")]
+use vstd::prelude::*;
+
+#[cfg(feature = "verify")]
+mod proof;
+
 /// A set of page addresses.
+#[cfg_attr(feature = "verify", verus_verify)]
 #[derive(Clone, Debug)]
 pub(crate) struct Bitmap {
     words: Vec<u64>,
@@ -48,13 +55,18 @@ pub(crate) fn unpack_run(run: u64) -> (u64, u64) {
 }
 
 /// Not every bit of `word` is set.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::has_free_post(*word, r)))]
 fn has_free(word: &u64) -> bool {
     *word != u64::MAX
 }
 
+#[cfg_attr(feature = "verify", verus_verify)]
 impl Bitmap {
     /// A map of `pages` pages, none in use.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::new_pre(pages) ensures proof::new_post(pages, r)))]
     pub fn new(pages: u64) -> Bitmap {
+        #[cfg(feature = "verify")]
+        proof!(proof::zeros_are_free());
         Bitmap {
             words: vec![0; pages.div_ceil(64) as usize],
             pages,
@@ -64,8 +76,12 @@ impl Bitmap {
             marks: vec![0; pages.div_ceil(64 * 64) as usize],
         }
     }
+}
 
+// `new` has an `impl` of its own: Verus needs an attribute on the block for a function without `self`
+impl Bitmap {
     /// Note that word `i` changed.
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::mark_pre(*old(self), i) ensures proof::mark_post(*old(self), *final(self))))]
     fn mark(&mut self, i: usize) {
         let (mark, bit) = (&mut self.marks[i / 64], 1 << (i % 64));
         if *mark & bit == 0 {
@@ -89,23 +105,31 @@ impl Bitmap {
         self.pages
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(*self) ensures proof::free_post(*self, r)))]
     pub fn free(&self) -> u64 {
         self.pages - self.used
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(*self) ensures proof::is_set_post(*self, addr, r)))]
     pub fn is_set(&self, addr: u64) -> bool {
         addr < self.pages && self.words[(addr / 64) as usize] >> (addr % 64) & 1 == 1
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::set_pre(*old(self), addr) ensures proof::set_post(*old(self), *final(self), addr)))]
     pub fn set(&mut self, addr: u64) {
         assert!(!self.is_set(addr) && addr < self.pages, "page {addr} is in use");
+        #[cfg(feature = "verify")]
+        proof!(proof::setting_a_bit(*self, addr));
         self.words[(addr / 64) as usize] |= 1 << (addr % 64);
         self.used += 1;
         self.mark((addr / 64) as usize);
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::clear_pre(*old(self), addr) ensures proof::clear_post(*old(self), *final(self), addr)))]
     pub fn clear(&mut self, addr: u64) {
         assert!(self.is_set(addr), "page {addr} is not in use");
+        #[cfg(feature = "verify")]
+        proof!(proof::clearing_a_bit(*self, addr));
         self.words[(addr / 64) as usize] &= !(1 << (addr % 64));
         self.used -= 1;
         self.mark((addr / 64) as usize);
@@ -140,7 +164,10 @@ impl Bitmap {
     }
 
     /// Take a free page. `None`: there is none.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(*old(self)) ensures proof::alloc_post(*old(self), *final(self), r)))]
     pub fn alloc(&mut self) -> Option<u64> {
+        #[cfg(feature = "verify")]
+        proof!(proof::counts(*self));
         if self.used == self.pages {
             return None;
         }
@@ -155,7 +182,10 @@ impl Bitmap {
     }
 
     /// The first free page in the words of `range`.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::first_free_pre(*self, range) ensures proof::first_free_post(*self, range, r)))]
     fn first_free(&self, range: Range<usize>) -> Option<u64> {
+        #[cfg(feature = "verify")]
+        proof!(proof::lowest_zeros(*self, range));
         let i = range.start + self.words[range].iter().position(has_free)?;
         let addr = i as u64 * 64 + u64::from((!self.words[i]).trailing_zeros());
         // only the last word has bits past the last page, so no word after this one is left out
