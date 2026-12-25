@@ -28,6 +28,8 @@ use std::fmt;
 
 #[cfg(feature = "verify")]
 mod proof;
+#[cfg(feature = "verify")]
+mod trusted;
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const MAGIC: u32 = 0x5557_5442; // "BTWU"

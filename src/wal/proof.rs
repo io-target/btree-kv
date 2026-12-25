@@ -33,14 +33,6 @@ pub struct ExState(State);
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExShape(Shape);
 
-// Trusted: `vstd` has no contract for `div_ceil`. This is what the standard library documents: the quotient, rounded up.
-pub assume_specification[ usize::div_ceil ](a: usize, b: usize) -> (r: usize)
-    requires
-        b != 0,
-    ensures
-        r == (a + b - 1) / b as int,
-;
-
 // ------------------------------------------------------------ blocks
 
 /// What `Wal::with` makes: blocks of at least 512 bytes, and at most `MAX_UNIT_BLOCKS` of them in a unit.

@@ -39,6 +39,7 @@ against the source.
  src/io/sim.rs                 SimDevice, SimClock, Executor, Rng: the test harness
  src/wal.rs                    Wal: the log ring
  src/wal/proof.rs              what Verus proves about the room rule and the header check (feature `verify`)
+ src/wal/trusted.rs            what the proofs of `wal` trust about `std` (feature `verify`)
  src/wal/tests.rs
  src/tree.rs                   re-exports
  src/tree/page.rs              the slotted page
