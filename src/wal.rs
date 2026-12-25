@@ -225,6 +225,9 @@ impl<D: Device> Wal<D> {
         if bs < 512 {
             return Err(Error::BadDevice("blocks of at least 512 bytes are needed"));
         }
+        if geo.max_transfer == 0 {
+            return Err(Error::BadDevice("a transfer must hold at least one block"));
+        }
         let unit_blocks = MAX_UNIT_BLOCKS.min(geo.max_transfer);
         if geo.blocks < 4 * u64::from(unit_blocks) {
             return Err(Error::BadDevice("the ring must hold at least four units"));
