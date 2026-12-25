@@ -933,3 +933,41 @@ fn a_checkpoint_that_starts_the_log_at_lsn_0_is_refused() {
     let r = block_on(Store::open(d, CFG, |_, _| {}));
     assert!(matches!(r, Err(Error::NotAStore(_))));
 }
+
+#[test]
+fn a_checkpoint_that_starts_the_log_near_the_last_lsn_is_refused() {
+    let d = dev(25);
+    let s = create(&d);
+    let start_at = |s: &Store<Dev>, lsn| {
+        let start = Position { lsn, ..Position::START };
+        block_on(s.tree.checkpoint(&encode_meta(0, start))).unwrap();
+    };
+    // the highest start that is taken leaves LSNs for the commits after it
+    start_at(&s, MAX_START_LSN);
+    drop(s);
+    let s = open(&d);
+    assert_eq!(block_on(s.checkpoint()), Ok(()));
+    for n in 0..3 {
+        let mut b = s.batch(&[]);
+        b.put(&key(n), b"v");
+        assert_eq!(block_on(s.commit(b)), Ok(MAX_START_LSN + n));
+    }
+    drop(s);
+    let s = open(&d);
+    assert_eq!(s.last_lsn(), MAX_START_LSN + 2);
+    // a checkpoint now would start the log above the limit: it fails, and the commits stay
+    assert!(matches!(block_on(s.checkpoint()), Err(Error::Corrupt(_))));
+    drop(s);
+    let s = open(&d);
+    assert_eq!(s.last_lsn(), MAX_START_LSN + 2);
+    for n in 0..3 {
+        assert_eq!(block_on(s.get(&key(n))).unwrap().as_deref(), Some(&b"v"[..]));
+    }
+    // a store that counts from 1 never writes these
+    start_at(&s, MAX_START_LSN + 1);
+    let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::NotAStore(_))));
+    start_at(&s, u64::MAX);
+    let r = block_on(Store::open(d, CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::NotAStore(_))));
+}

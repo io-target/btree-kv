@@ -439,10 +439,11 @@ which log records the checkpoint already holds, and where replay starts.
 This is the one place where the tree's format carries a fact about the
 log, and the tree does not know it.
 
-The store needs exactly these 28 bytes, and a `position.lsn` that is not
-0, else open fails with `NotAStore`. Because of group commit the unit at
-the position may also hold records at or below `lsn`. Replay skips them:
-it applies only records with a greater LSN.
+The store needs exactly these 28 bytes, and a `position.lsn` from 1 to
+2^63 - 1, else open fails with `NotAStore`. A checkpoint that would have
+to write a greater one fails, and the one before it stays. Because of
+group commit the unit at the position may also hold records at or below
+`lsn`. Replay skips them: it applies only records with a greater LSN.
 
 #### 5.1.3 Use cases
 
