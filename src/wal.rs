@@ -255,6 +255,26 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     ])
 }
 
+/// Write the header and the records of a unit into `b` and return its checksum.
+fn encode(id: u64, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -> u32 {
+    let mut at = HDR;
+    for r in records {
+        b[at..at + 4].copy_from_slice(&(r.len() as u32).to_le_bytes());
+        b[at + 4..at + 4 + r.len()].copy_from_slice(r);
+        at += 4 + r.len();
+    }
+    b[4..8].copy_from_slice(&MAGIC.to_le_bytes());
+    b[8..16].copy_from_slice(&id.to_le_bytes());
+    b[16..24].copy_from_slice(&unit.at.lsn.to_le_bytes());
+    b[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    b[28..32].copy_from_slice(&((at - HDR) as u32).to_le_bytes());
+    b[32..36].copy_from_slice(&unit.at.prev_crc.to_le_bytes());
+    b[36..40].copy_from_slice(&flags.to_le_bytes());
+    let crc = crc32c(0, &b[4..at]);
+    b[0..4].copy_from_slice(&crc.to_le_bytes());
+    crc
+}
+
 impl<D: Device> Wal<D> {
     fn with(dev: D, id: u64) -> Result<Self> {
         let geo = dev.geometry();
@@ -529,7 +549,7 @@ impl<D: Device> Wal<D> {
                 last: st.head.lsn - 1,
             };
             let mut buf = self.dev.alloc(self.shape.bs);
-            let crc = self.encode(buf.as_mut(), &unit, PAD, &[]);
+            let crc = encode(self.id, buf.as_mut(), &unit, PAD, &[]);
             st.head = self.after(&unit, crc);
             st.push(unit);
             pad = Some(buf);
@@ -541,32 +561,12 @@ impl<D: Device> Wal<D> {
         };
         debug_assert_eq!(unit.at.lsn, group.first);
         let mut buf = self.dev.alloc(blocks as usize * self.shape.bs);
-        let crc = self.encode(buf.as_mut(), &unit, 0, &group.records);
+        let crc = encode(self.id, buf.as_mut(), &unit, 0, &group.records);
         st.head = self.after(&unit, crc);
         st.written += blocks + u64::from(pad.is_some());
         // in the ring from now on, so that a position taken during the write does not skip it
         st.push(unit);
         (pad, unit, buf)
-    }
-
-    /// Write the header and the records of a unit into `b` and return its checksum.
-    fn encode(&self, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -> u32 {
-        let mut at = HDR;
-        for r in records {
-            b[at..at + 4].copy_from_slice(&(r.len() as u32).to_le_bytes());
-            b[at + 4..at + 4 + r.len()].copy_from_slice(r);
-            at += 4 + r.len();
-        }
-        b[4..8].copy_from_slice(&MAGIC.to_le_bytes());
-        b[8..16].copy_from_slice(&self.id.to_le_bytes());
-        b[16..24].copy_from_slice(&unit.at.lsn.to_le_bytes());
-        b[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
-        b[28..32].copy_from_slice(&((at - HDR) as u32).to_le_bytes());
-        b[32..36].copy_from_slice(&unit.at.prev_crc.to_le_bytes());
-        b[36..40].copy_from_slice(&flags.to_le_bytes());
-        let crc = crc32c(0, &b[4..at]);
-        b[0..4].copy_from_slice(&crc.to_le_bytes());
-        crc
     }
 
     async fn write_unit(&self, pad: Option<D::Buf>, unit: Unit, buf: D::Buf) -> crate::io::Result<()> {
