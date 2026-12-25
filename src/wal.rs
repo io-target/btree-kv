@@ -353,6 +353,10 @@ impl<D: Device> Wal<D> {
                 .await;
             r.map_err(Error::Io)?;
             buf = whole;
+            // a device can give other bytes this time: `bytes` must still fit the buffer
+            if self.unit_blocks(buf.as_ref(), at) != Some(blocks) {
+                return Ok(None);
+            }
         }
         let b = buf.as_ref();
         let (records, bytes) = (u64::from(u32_at(b, 24)), u32_at(b, 28) as usize);
