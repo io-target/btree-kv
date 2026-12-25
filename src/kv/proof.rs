@@ -108,12 +108,12 @@ pub open(super) spec fn holds(b: &[u8], at: usize, n: int) -> bool {
 }
 
 /// The number in the 4 bytes at `at`.
-pub open(super) spec fn u32_in(b: &[u8], at: int) -> u32 {
+pub open(super) spec fn u32_in(b: Seq<u8>, at: int) -> u32 {
     vstd::bytes::spec_u32_from_le_bytes(seq![b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
 /// The number in the 8 bytes at `at`.
-pub open(super) spec fn u64_in(b: &[u8], at: int) -> u64 {
+pub open(super) spec fn u64_in(b: Seq<u8>, at: int) -> u64 {
     vstd::bytes::spec_u64_from_le_bytes(
         seq![b[at], b[at + 1], b[at + 2], b[at + 3], b[at + 4], b[at + 5], b[at + 6], b[at + 7]],
     )
@@ -121,42 +121,123 @@ pub open(super) spec fn u64_in(b: &[u8], at: int) -> u64 {
 
 /// The contract of `u32_at`.
 pub open(super) spec fn u32_post(b: &[u8], at: usize, r: u32) -> bool {
-    r == u32_in(b, at as int)
+    r == u32_in(b@, at as int)
 }
 
 /// The contract of `u64_at`.
 pub open(super) spec fn u64_post(b: &[u8], at: usize, r: u64) -> bool {
-    r == u64_in(b, at as int)
+    r == u64_in(b@, at as int)
 }
 
-/// `b` has room for a superblock, and the length it states is from `SB_LEN` to the length of `b`.
+/// `after` is `before` with other bytes in the `n` bytes at `at` only. The last line says of each run of bytes after
+/// them what the line before says of each byte: a checksum is taken of a run.
+pub open(super) spec fn wrote(before: &[u8], after: &[u8], at: int, n: int) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int| 0 <= i < at || at + n <= i < before.len() ==> after[i] == before[i]
+    &&& forall|i: int, j: int|
+        at + n <= i <= j <= before.len() ==> #[trigger] after@.subrange(i, j) =~= before@.subrange(i, j)
+}
+
+/// The contract of `put_u32`: `u32_at` reads `v` there, and no other byte changed.
+pub open(super) spec fn put_u32_post(before: &[u8], after: &[u8], at: usize, v: u32) -> bool {
+    wrote(before, after, at as int, 4) && u32_in(after@, at as int) == v
+}
+
+/// The contract of `put_u64`: `u64_at` reads `v` there, and no other byte changed.
+pub open(super) spec fn put_u64_post(before: &[u8], after: &[u8], at: usize, v: u64) -> bool {
+    wrote(before, after, at as int, 8) && u64_in(after@, at as int) == v
+}
+
+/// `b` is a whole superblock: it has the magic, and its checksum fits the length it states, which is from `SB_LEN`
+/// to the length of `b`.
 pub open(super) spec fn whole(b: &[u8]) -> bool {
-    b.len() >= super::SB_LEN && super::SB_LEN <= u32_in(b, 12) <= b.len()
+    &&& b.len() >= super::SB_LEN
+    &&& super::SB_LEN <= u32_in(b@, 12) <= b.len()
+    &&& u32_in(b@, 4) == super::SB_MAGIC
+    &&& u32_in(b@, 0) == crate::io::trusted::crc_of(0, b@.subrange(4, u32_in(b@, 12) as int))
 }
 
-/// The contract of `superblock_whole`. Nothing is said about the magic and the checksum.
+/// The contract of `superblock_whole`.
 pub open(super) spec fn whole_post(b: &[u8], r: bool) -> bool {
-    r ==> whole(b)
+    r == whole(b)
 }
 
-/// The contract of `read_superblock`: the rule for a new store, whatever the bytes say.
-pub open(super) spec fn read_post(g: Geometry, cfg: super::Config, r: super::Result<super::Layout>) -> bool {
-    r matches Ok(l) ==> fits(g, cfg, l)
+/// The superblock is of a store with these sizes and this layout.
+pub open(super) spec fn states(b: Seq<u8>, cfg: super::Config, block_size: int, l: super::Layout) -> bool {
+    &&& u32_in(b, 8) == super::SB_VERSION
+    &&& b[80] == super::SB_CRC32C
+    &&& u64_in(b, 16) == cfg.id
+    &&& u32_in(b, 48) == block_size
+    &&& u32_in(b, 52) == cfg.page_size
+    &&& l.log == (u64_in(b, 56), u64_in(b, 64))
+    &&& l.tree.0 == u64_in(b, 72)
+}
+
+/// The layout that the superblock gives on a device of shape `g`.
+pub open(super) spec fn layout_in(b: Seq<u8>, g: Geometry) -> super::Layout {
+    super::Layout { log: (u64_in(b, 56), u64_in(b, 64)), tree: (u64_in(b, 72), (g.blocks - u64_in(b, 72)) as u64) }
+}
+
+/// `read_superblock` takes the superblock: it uses no feature this code does not know, it is of a store with this
+/// configuration on blocks of this size, and what it states lies on the device.
+pub open(super) spec fn readable(b: Seq<u8>, g: Geometry, cfg: super::Config) -> bool {
+    &&& states(b, cfg, g.block_size as int, layout_in(b, g))
+    &&& u64_in(b, 32) & !super::SB_RO_COMPAT == 0
+    &&& u64_in(b, 40) & !super::SB_INCOMPAT == 0
+    &&& u64_in(b, 64) == cfg.log_blocks
+    &&& super::SB_BLOCKS <= u64_in(b, 56)
+    &&& u64_in(b, 56) + u64_in(b, 64) <= u64_in(b, 72) < g.blocks
+}
+
+/// The contract of `read_superblock`: `Ok` exactly for a superblock it takes, and then with the layout that one gives,
+/// which keeps the rule for a new store.
+pub open(super) spec fn read_post(b: &[u8], g: Geometry, cfg: super::Config, r: super::Result<super::Layout>) -> bool {
+    match r {
+        Ok(l) => readable(b@, g, cfg) && l == layout_in(b@, g) && fits(g, cfg, l),
+        Err(_) => !readable(b@, g, cfg),
+    }
+}
+
+/// What `superblock` needs: room, and sizes that fit their fields.
+pub open(super) spec fn superblock_pre(b: &[u8], cfg: super::Config) -> bool {
+    super::SB_LEN <= b.len() <= u32::MAX && cfg.page_size <= u32::MAX
+}
+
+/// The contract of `superblock`: `b` is a whole superblock with the feature bits this code knows, of a store with
+/// this configuration and layout on blocks as long as `b`.
+pub open(super) spec fn superblock_post(before: &[u8], b: &[u8], cfg: super::Config, l: super::Layout) -> bool {
+    &&& b.len() == before.len()
+    &&& whole(b)
+    &&& states(b@, cfg, b.len() as int, l)
+    &&& u64_in(b@, 32) == super::SB_RO_COMPAT
+    &&& u64_in(b@, 40) == super::SB_INCOMPAT
+}
+
+/// What the meta of a checkpoint says.
+pub open(super) spec fn meta_in(m: Seq<u8>) -> (Lsn, Position) {
+    (u64_in(m, 0), Position { block: u64_in(m, 8), lsn: u64_in(m, 16), prev_crc: u32_in(m, 24) })
+}
+
+/// The contract of `encode_meta`.
+pub open(super) spec fn meta_written(lsn: Lsn, pos: Position, r: [u8; 28]) -> bool {
+    meta_in(r@) == (lsn, pos)
 }
 
 /// The contract of `decode_meta`: `Some` exactly for 28 bytes that start the log at an LSN from 1 to `MAX_START_LSN`,
-/// and then with the LSN they state.
+/// and then with what they say.
 pub open(super) spec fn meta_post(m: &[u8], r: Option<(Lsn, Position)>) -> bool {
-    &&& r is Some <==> m.len() == 28 && 0 < u64_in(m, 16) <= super::MAX_START_LSN
-    &&& r matches Some((_, pos)) ==> pos.lsn == u64_in(m, 16)
+    let whole = m.len() == 28 && 0 < meta_in(m@).1.lsn <= super::MAX_START_LSN;
+    match r {
+        Some(said) => whole && said == meta_in(m@),
+        None => !whole,
+    }
 }
 
 // If one of the readers loses its contract, Verus refuses these calls, which are the ones of `open`.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn whole_then_read(b: &[u8], g: Geometry, cfg: super::Config) -> (r: super::Result<super::Layout>)
     ensures
-        r is Ok ==> whole(b),
-        read_post(g, cfg, r),
+        r matches Ok(l) ==> whole(b) && readable(b@, g, cfg) && fits(g, cfg, l),
 {
     if super::superblock_whole(b) {
         super::read_superblock(b, g, cfg)
@@ -165,12 +246,58 @@ fn whole_then_read(b: &[u8], g: Geometry, cfg: super::Config) -> (r: super::Resu
     }
 }
 
+// `open` reads the meta from the device: if `decode_meta` asks for anything, Verus refuses this call.
 #[expect(dead_code, reason = "only Verus reads it")]
-fn decode_meta_keeps_its_contract(m: &[u8]) -> (r: Option<(Lsn, Position)>)
+fn decode_meta_takes_any_bytes(m: &[u8]) {
+    let _said = super::decode_meta(m);
+}
+
+/// The feature bits this code writes are bits it knows.
+proof fn known_bits_are_known()
     ensures
-        meta_post(m, r),
+        super::SB_RO_COMPAT & !super::SB_RO_COMPAT == 0,
+        super::SB_INCOMPAT & !super::SB_INCOMPAT == 0,
 {
-    super::decode_meta(m)
+    assert(super::SB_RO_COMPAT & !super::SB_RO_COMPAT == 0) by (bit_vector);
+    assert(super::SB_INCOMPAT & !super::SB_INCOMPAT == 0) by (bit_vector);
+}
+
+/// `open` finds the layout that `create` wrote: `create` takes it from `Layout::of` and writes it into a block of
+/// the device, and `open` reads it as here.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_superblock_round_trips(b: &mut [u8], g: Geometry, cfg: super::Config) -> (r: super::Result<(super::Layout, super::Layout)>)
+    requires
+        old(b).len() == g.block_size,
+        cfg.page_size <= u32::MAX,
+    ensures
+        r matches Ok((written, read)) ==> read == written,
+{
+    let lay = super::Layout::of(g, cfg)?;
+    super::superblock(b, cfg, lay);
+    proof {
+        known_bits_are_known();
+    }
+    let _whole = super::superblock_whole(b);
+    assert(_whole);
+    match super::read_superblock(b, g, cfg) {
+        Ok(read) => Ok((lay, read)),
+        Err(_) => {
+            assert(false);
+            Err(super::Error::NotAStore("no superblock"))
+        },
+    }
+}
+
+/// `open` finds the LSN and the replay position that a checkpoint wrote. `checkpoint_now` writes no higher LSN.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_meta_round_trips(lsn: Lsn, pos: Position) -> (r: Option<(Lsn, Position)>)
+    requires
+        0 < pos.lsn <= super::MAX_START_LSN,
+    ensures
+        r == Some((lsn, pos)),
+{
+    let m = super::encode_meta(lsn, pos);
+    super::decode_meta(&m)
 }
 
 } // verus!

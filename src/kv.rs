@@ -34,6 +34,8 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::time::Duration;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
 mod proof;
@@ -237,6 +239,7 @@ const SB_LEN: usize = 128;
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_BLOCKS: u64 = 2;
 /// The feature bits this code knows.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_COMPAT: u64 = 0;
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_RO_COMPAT: u64 = 0;
@@ -272,6 +275,7 @@ impl Layout {
     }
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::superblock_pre(old(b), cfg) ensures proof::superblock_post(old(b), final(b), cfg, lay)))]
 fn superblock(b: &mut [u8], cfg: Config, lay: Layout) {
     let block_size = b.len() as u32;
     b.fill(0);
@@ -292,10 +296,12 @@ fn superblock(b: &mut [u8], cfg: Config, lay: Layout) {
     put_u32(b, 0, crc);
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(b), at, 4) ensures proof::put_u32_post(old(b), final(b), at, v)))]
 fn put_u32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(b), at, 8) ensures proof::put_u64_post(old(b), final(b), at, v)))]
 fn put_u64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
@@ -330,7 +336,7 @@ fn superblock_whole(b: &[u8]) -> bool {
 }
 
 /// Read a whole superblock: the layout it gives for this device and configuration.
-#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::whole(b) ensures proof::read_post(geo, cfg, r)))]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::whole(b) ensures proof::read_post(b, geo, cfg, r)))]
 fn read_superblock(b: &[u8], geo: Geometry, cfg: Config) -> Result<Layout> {
     if u32_at(b, 8) != SB_VERSION {
         return Err(Error::NotAStore("a superblock of another version"));
@@ -362,6 +368,7 @@ fn read_superblock(b: &[u8], geo: Geometry, cfg: Config) -> Result<Layout> {
 }
 
 /// What a checkpoint stores in the tree's root slot: the LSN it covers and where replay starts.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::meta_written(lsn, pos, r)))]
 fn encode_meta(lsn: Lsn, pos: Position) -> [u8; 28] {
     let mut m = [0; 28];
     m[0..8].copy_from_slice(&lsn.to_le_bytes());
