@@ -11,8 +11,8 @@ readme = "README.md"
 keywords = ["btree", "key-value", "storage", "async", "io-uring"]
 categories = ["database-implementations", "data-structures", "asynchronous"]
 # What goes to crates.io: the code, the README (also the crate docs), the changelog and the licenses. Not docs/
-# (diagrams), bench/ or the repo's tooling.
-include = ["/src/", "/tests/", "/examples/", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+# (diagrams), bench/, the TLA+ models or the repo's tooling.
+include = ["/src/", "!/src/*/model/", "/tests/", "/examples/", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
 [package.metadata.docs.rs]
 # docs.rs builds on Linux, so it shows the io_uring device too.

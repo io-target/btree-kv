@@ -39,6 +39,11 @@ If the right Verus or its Rust is missing, it says what to install; see
 [`design.md`](design.md) section 42. CI runs the proofs in a job of
 their own.
 
+A change to a TLA+ model (`src/*/model/`) must also pass
+`scripts/tla.sh`, which checks each model with TLC. If Java or the pinned
+`tla2tools.jar` is missing, it says what to get. CI runs it in a job of
+its own.
+
 ## 2. How a change is shaped
 
 | Rule | Meaning |

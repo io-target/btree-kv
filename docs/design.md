@@ -154,6 +154,7 @@ This file describes what is built. It grows with each commit.
 - [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
 - [44. Verus: a proof of the room rule of the log](#44-verus-a-proof-of-the-room-rule-of-the-log)
 - [45. Verus: a proof of the header check of the log](#45-verus-a-proof-of-the-header-check-of-the-log)
+- [46. TLA+: a first model of commit](#46-tla-a-first-model-of-commit)
 
 ## 1. `io`: the device and the clock
 
@@ -3225,7 +3226,7 @@ What a release uploads, and what tells a user about it:
 
 | Item | Where | Why |
 |---|---|---|
-| The package | `include` in `Cargo.toml`: `src/`, `tests/`, `examples/`, `README.md`, `CHANGELOG.md`, the licenses | `docs/` holds diagrams and plans; nothing builds from them |
+| The package | `include` in `Cargo.toml`: `src/`, `tests/`, `examples/`, `README.md`, `CHANGELOG.md`, the licenses. Not the TLA+ models (`src/*/model/`) | `docs/` holds diagrams and plans; nothing builds from them, nor from the models |
 | Crate docs | `README.md`, which `lib.rs` includes with `include_str!`, then a table of paths and one of the layers | One text for GitHub, crates.io and docs.rs. Its example is a doctest, so `cargo test` keeps it compiling. Its links are absolute: relative ones break on docs.rs |
 | docs.rs | `all-features = true`, one Linux target | It documents `uring` too |
 | Versions | `CHANGELOG.md`, with a `Format:` line for each release | The on-disk format has its own version (`SB_VERSION`, now 2). A new format is a breaking release, and `Store::open` refuses a store of another format |
@@ -3507,3 +3508,47 @@ the caller:
 
 Test: a wrong body is refused. Without `blocks <= to_end`, or without the
 check against `max_unit`, Verus says `postcondition not satisfied`.
+
+## 46. TLA+: a first model of commit
+
+Verus proves one function at a time. The order in which the tree and the
+log are written is about many tasks and every interleaving, so it gets a
+model in [TLA+](https://github.com/tlaplus/tlaplus). TLC visits every state
+that the model can reach and checks the rules in each.
+
+| Part | Where |
+|---|---|
+| The model, and what TLC checks | `src/kv/model/Kv.tla` and `Kv.cfg` |
+| The release of TLC, and the checksum of its `tla2tools.jar` | `scripts/tla.env` |
+| The command | `scripts/tla.sh`: one TLC run for each `src/*/model/*.cfg` |
+
+To run it:
+
+```sh
+scripts/tla.sh
+#   Model checking completed. No error has been found.
+#   17 states generated, 10 distinct states found, 0 states left on queue.
+```
+
+It needs a Java and the pinned jar, at `~/.cache/tla2tools-<release>.jar`
+or where `TLA_JAR` says. If one is missing, it stops and says what to get;
+it installs nothing. No build, test or package sees the models. CI runs
+the same script in the job `tla`, with the jar that `tla.env` names.
+
+The first model has two numbers: the LSN of the last batch in the tree in
+memory, and of the last batch that is durable. One step applies a batch and
+appends it, another makes some of the appended batches durable. The rule is
+"visible before durable": `durable <= applied`.
+
+What the result does not say:
+
+| Not covered | Note |
+|---|---|
+| The code | TLC checks the model. Change `Store::commit`, and the model must change too |
+| More than 3 batches | TLC looks at a small store only |
+| That a batch is applied and appended in one step | The model takes it from `Store::commit`, where no `.await` is between the two |
+| Checkpoint, crash, replay, a full log, errors, changes without a log record (`Store::apply_unlogged`, the checkpoint hook) | Not in this model |
+
+Test: a wrong rule is refused. With `durable = applied` for the rule, TLC
+says `Invariant VisibleBeforeDurable is violated` and prints the two states
+that lead there. If a sync may go one batch past `applied`, it says so too.

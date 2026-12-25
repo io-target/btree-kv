@@ -57,6 +57,7 @@ against the source.
  src/tree/error.rs             Error
  src/kv.rs                     Store: commit, checkpoint, recovery, run
  src/kv/proof.rs               what Verus proves about Config, Layout and the superblock reader (feature `verify`)
+ src/kv/model/Kv.tla           a TLA+ model of commit; Kv.cfg says what TLC checks
  src/kv/tests.rs
  src/uring.rs                  UringDevice, AlignedBuf, Options, Durability (feature `uring`)
  tests/budget.rs               allocation counts, with a counting global allocator
@@ -66,7 +67,8 @@ against the source.
  bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the crate)
  docs/                         plan, design, and these guides
  scripts/verus.sh              runs the Verus proofs with the release that scripts/verus.env names
- .github/workflows/ci.yml      fmt, clippy, test, with and without all features; a publish dry run; the Verus proof
+ scripts/tla.sh                checks the TLA+ models with the TLC that scripts/tla.env names
+ .github/workflows/ci.yml      fmt, clippy, test, with and without all features; a publish dry run; the Verus proof; the TLA+ models
 ```
 
 ## 2. Layers
