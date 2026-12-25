@@ -1,5 +1,6 @@
 use super::*;
 use crate::io::sim::{Executor, Rng, SimDevice, block_on};
+use crate::io::{Geometry, IoResult};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -286,6 +287,56 @@ fn damaged_bytes_end_the_replay_without_a_panic() {
             assert_eq!((*lsn, r), (i as u64 + 1, &rec(i as u64 + 1, 700)));
         }
     }
+}
+
+/// A device where each read of more than one block gives a first block with `bytes` as the number of bytes of its unit.
+struct DamagedReread {
+    dev: Rc<SimDevice>,
+    bytes: u32,
+}
+
+impl Device for DamagedReread {
+    type Buf = Vec<u8>;
+
+    fn geometry(&self) -> Geometry {
+        self.dev.geometry()
+    }
+
+    fn alloc(&self, len: usize) -> Vec<u8> {
+        self.dev.alloc(len)
+    }
+
+    async fn read_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        let (r, mut buf) = self.dev.read_at(block, buf).await;
+        if buf.len() > 512 {
+            buf[28..32].copy_from_slice(&self.bytes.to_le_bytes());
+        }
+        (r, buf)
+    }
+
+    async fn write_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        self.dev.write_at(block, buf).await
+    }
+
+    async fn sync(&self) -> crate::io::Result<()> {
+        self.dev.sync().await
+    }
+}
+
+#[test]
+fn another_header_in_the_second_read_of_a_unit_ends_the_replay() {
+    let d = dev(1024, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    wal.append(rec(1, 700)).unwrap();
+    block_on(wal.durable(1)).unwrap();
+    // the unit has 2 blocks: 984 bytes fill them, 985 go past them
+    for bytes in [0, 984, 985, u32::MAX] {
+        let bad = DamagedReread { dev: d.clone(), bytes };
+        let mut got = 0;
+        let wal = block_on(Wal::open(bad, ID, Position::START, |_, _| got += 1)).unwrap();
+        assert_eq!((got, wal.last_lsn()), (0, 0), "{bytes} bytes");
+    }
+    assert_eq!(replay(&d, Position::START).1, vec![(1, rec(1, 700))]);
 }
 
 #[test]
