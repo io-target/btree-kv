@@ -29,7 +29,7 @@ against the source.
  src/lib.rs                    the layers; the public API: Store, Config, Error ... at the root
  src/io.rs                     I/O foundation, depends on nothing: re-exports
  src/io/device.rs              Device, IoBuf, Geometry, Error
- src/io/device/proof.rs        what Verus proves about Geometry::check (feature `verify`)
+ src/io/device/proof.rs        what Verus proves about Geometry (feature `verify`)
  src/io/clock.rs               Clock
  src/io/slice.rs               Slice: a block range as a device
  src/io/event.rs               Event: "something changed, look again"

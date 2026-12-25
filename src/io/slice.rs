@@ -1,4 +1,4 @@
-use crate::io::{Device, Error, Geometry, IoResult, Result};
+use crate::io::{Device, Geometry, IoResult, Result};
 
 /// A range of blocks of a device, seen as a device of its own.
 ///
@@ -14,13 +14,8 @@ pub struct Slice<D> {
 impl<D: Device> Slice<D> {
     /// The `blocks` blocks of `dev` that start at `start`.
     pub fn new(dev: D, start: u64, blocks: u64) -> Result<Self> {
-        match start.checked_add(blocks) {
-            Some(end) if end <= dev.geometry().blocks => Ok(Slice { dev, start, blocks }),
-            _ => Err(Error::OutOfRange {
-                block: start,
-                blocks: u32::try_from(blocks).unwrap_or(u32::MAX),
-            }),
-        }
+        dev.geometry().check_region(start, blocks)?;
+        Ok(Slice { dev, start, blocks })
     }
 }
 

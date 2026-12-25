@@ -147,7 +147,7 @@ This file describes what is built. It grows with each commit.
   - [40.1 A store formatted again with the same id](#401-a-store-formatted-again-with-the-same-id)
   - [40.2 A log that a smaller cache cannot replay](#402-a-log-that-a-smaller-cache-cannot-replay)
 - [41. What goes to crates.io](#41-what-goes-to-cratesio)
-- [42. Verus: a proof of `Geometry::check`](#42-verus-a-proof-of-geometrycheck)
+- [42. Verus: the proofs of `Geometry`](#42-verus-the-proofs-of-geometry)
   - [42.1 `Config::check`](#421-configcheck)
   - [42.2 `Layout::of`](#422-layoutof)
   - [42.3 The root slot and the bitmap pages](#423-the-root-slot-and-the-bitmap-pages)
@@ -3231,26 +3231,39 @@ every target with every feature. CI runs `cargo publish --dry-run`,
 which builds the package from its own files, so a file that `include`
 leaves out fails there and not at the release.
 
-## 42. Verus: a proof of `Geometry::check`
+## 42. Verus: the proofs of `Geometry`
 
 [Verus](https://github.com/verus-lang/verus) checks a contract against
-the body of a Rust function, for every input. The first function is
-`Geometry::check`, which every read and write of the crate's own devices
-goes through.
+the body of a Rust function, for every input. Two functions of `Geometry`
+have a proof; sections 42.1 and 42.2 are about `Config::check` and
+`Layout::of`:
 
-| Proved | |
+| Function | What goes through it |
+|---|---|
+| `Geometry::check` | Every read and write of the crate's own devices |
+| `Geometry::check_region` | `Slice::new`: the log and the tree each get a region of one device, and it must end inside that device |
+
+| Proved of `check` | |
 |---|---|
 | `Ok` exactly when | `len > 0`, `block_size > 0`, `len` is a whole number of blocks, the block count is at most `max_transfer`, and `block + count <= blocks`. So a valid transfer is never refused |
 | On `Ok(n)` | `n == len / block_size` |
 | Always | No overflow, no division by zero, no panic |
 
+| Proved of `check_region` | |
+|---|---|
+| `Ok` exactly when | `start + blocks`, a sum that cannot wrap, is at most the device's `blocks` |
+| Always | No overflow, no panic |
+
 Which error comes back is not proved; the unit tests in `device.rs`
-check it.
+check it. `Slice::new` itself is not proved, because Verus cannot read the
+trait `Device` (it has `async fn`s). Its two lines call `check_region`
+and build the slice. `read_at` and `write_at` of a slice are not proved
+either.
 
 | Part | Where |
 |---|---|
-| The function, as it ships, with one attribute line that names the contract | `src/io/device.rs` |
-| The contract, and what Verus must know of the types | `src/io/device/proof.rs` |
+| The functions, as they ship, each with one attribute line that names the contract | `src/io/device.rs` |
+| The contracts, and what Verus must know of the types | `src/io/device/proof.rs` |
 | The switch | The internal feature `verify`. It brings in `vstd`, the library of Verus; a normal build does not have it. `--all-features` (CI, docs.rs) builds it too |
 
 To run it, install the Verus release `0.2026.12.20.7c69201` and put it on
@@ -3271,7 +3284,7 @@ What the proof trusts:
 
 | Trusted | Note |
 |---|---|
-| `vstd`'s contracts for `is_multiple_of`, `checked_add` and `u64::from` | They describe the standard library |
+| `vstd`'s contracts for `is_multiple_of`, `checked_add`, `u64::from`, `u32::try_from` and `Result::unwrap_or` | They describe the standard library |
 | `usize` has 32 or 64 bits | Verus assumes it. With 16 bits, `block_size as usize` would cut the value |
 | Verus, its solver Z3, and rustc | |
 
@@ -3279,10 +3292,10 @@ What the proof trusts:
 alone: format that part by hand, in the style of `verusfmt`.
 
 Test: a wrong body is refused. With `<` for `<=` in the check against
-`blocks`, Verus says `postcondition not satisfied`; without `len == 0`,
-also `possible division by zero`. If the attribute line is lost, the
-proof file no longer verifies, because it calls `check` and relies on
-its contract.
+`blocks`, in either function, Verus says `postcondition not satisfied`;
+without `len == 0` in `check`, also `possible division by zero`. If an
+attribute line is lost, the proof file no longer verifies, because it
+calls both functions and relies on their contracts.
 
 ### 42.1 `Config::check`
 
