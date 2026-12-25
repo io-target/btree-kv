@@ -128,7 +128,8 @@ fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
 }
 
 fn take_len(b: &mut &[u8]) -> Option<usize> {
-    take(b, 4).map(|l| u32::from_le_bytes(l.try_into().unwrap()) as usize)
+    let l = take(b, 4)?;
+    Some(u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize)
 }
 
 fn next_op<'a>(b: &mut &'a [u8]) -> Option<Op<'a>> {
@@ -173,7 +174,10 @@ impl<'a> Iterator for Ops<'a> {
 pub fn decode(bytes: &[u8]) -> Result<(&[u8], Ops<'_>)> {
     let bad = Error::BadBatch("the bytes are not a batch");
     let mut b = bytes;
-    let Some(payload) = take_len(&mut b).and_then(|n| take(&mut b, n)) else {
+    let Some(len) = take_len(&mut b) else {
+        return Err(bad);
+    };
+    let Some(payload) = take(&mut b, len) else {
         return Err(bad);
     };
     let ops = Ops(b);
