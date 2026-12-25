@@ -1765,7 +1765,8 @@ aligned allocations falls to zero only when the last owner of the bytes
 drops them; a write through a view puts the right bytes on the device in
 all four modes; a read into a view and a change of a view leave the
 shared bytes as they were; bytes that are not aligned or not whole
-blocks give `None`. CI runs lints and tests with the feature on and off.
+blocks give `None`. CI runs the lints with the feature on and off, the
+tests with it on.
 
 ## 27. The benchmark on a real device (22)
 
