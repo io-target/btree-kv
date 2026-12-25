@@ -30,7 +30,8 @@
 \* - A crash during `Store::open`: it writes nothing, so it is one step with the crash before it.
 \* - That a call ever returns: only the order is checked.
 \*
-\* TLC checks this model, not the code. When the order in the code changes, change it here too.
+\* TLC checks this model, not the code. When the order in the code changes, change it here too. trace/KvTrace.tla
+\* replays runs of the crash tests against this model: evidence that it is about the code, not a proof.
 EXTENDS Naturals, Sequences
 
 CONSTANTS
