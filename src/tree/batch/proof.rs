@@ -4,7 +4,7 @@
 
 use vstd::prelude::*;
 
-use super::Op;
+use super::{Batch, Op};
 
 verus! {
 
@@ -113,6 +113,41 @@ pub open(super) spec fn decode_inv(bytes: Seq<u8>, payload: Seq<u8>, ops: super:
     parts(bytes, payload, ops.0@) && whole_ops(ops.0@) == whole_ops(rest)
 }
 
+/// The lengths of `a` and `b` fit their fields.
+pub open(super) spec fn fit(a: &[u8], b: &[u8]) -> bool {
+    a.len() <= u32::MAX && b.len() <= u32::MAX
+}
+
+/// The contract of `put`, `del` and `del_range`: the batch is as before, with one whole operation more at its end,
+/// and that one reads as `op`. `after` is the batch that is returned. What the caller does with it is what happens
+/// to the batch the call was made on: `ends` and `ends_as` are the two when the caller is done.
+pub open(super) spec fn added(before: &Batch, after: &Batch, ends: Batch, ends_as: Batch, op: Op) -> bool {
+    let n = before.buf@.len() as int;
+    let new = after.buf@.skip(n);
+    &&& ends == ends_as
+    &&& after.ops_at == before.ops_at
+    &&& n <= after.buf@.len()
+    &&& after.buf@.take(n) =~= before.buf@
+    &&& op_size(new) == Some(new.len() as int)
+    &&& op_reads(op, new)
+}
+
+/// The length of the payload fits its field, and a buffer for it can be asked for.
+pub open(super) spec fn payload_fits(payload: &[u8]) -> bool {
+    payload.len() <= u32::MAX && payload.len() + 68 <= usize::MAX
+}
+
+/// The contract of `with_payload`: a batch with this payload and no operation.
+pub open(super) spec fn new_post(payload: &[u8], r: Batch) -> bool {
+    &&& parts(r.buf@, payload@, Seq::empty())
+    &&& r.ops_at == ops_at(r.buf@)
+}
+
+/// The contract of `as_bytes`.
+pub open(super) spec fn bytes_post(b: &Batch, r: &[u8]) -> bool {
+    r@ == b.buf@
+}
+
 /// The contracts on plain numbers, so that a slip in the format shows here.
 proof fn examples(s: Seq<u8>) {
     assert(!has_payload(seq![0u8, 0, 0]));  // no room for the length
@@ -184,6 +219,223 @@ fn walk_after_decode(bytes: &[u8]) {
             assert(op_inside(_op, bytes@));
             assert(b@ =~= bytes@.skip(bytes.len() - b.len()));
         }
+    }
+}
+
+// ------------------------------------------------------------ what was put comes back
+
+/// An operation as values: what [`Op`] holds, without the bytes it lies in.
+#[expect(dead_code, reason = "only Verus reads it")]
+pub enum Said {
+    Put { key: Seq<u8>, val: Seq<u8> },
+    Del { key: Seq<u8> },
+    DelRange { start: Seq<u8>, end: Seq<u8> },
+}
+
+pub open spec fn said(op: Op) -> Said {
+    match op {
+        Op::Put { key, val } => Said::Put { key: key@, val: val@ },
+        Op::Del { key } => Said::Del { key: key@ },
+        Op::DelRange { start, end } => Said::DelRange { start: start@, end: end@ },
+    }
+}
+
+/// The operation `s` begins with.
+pub open(super) spec fn first(s: Seq<u8>) -> Said {
+    let n = len_at(s, 1);
+    let (a, b) = (s.subrange(9, 9 + n), s.subrange(9 + n, 9 + n + len_at(s, 5)));
+    if s[0] == 2 {
+        Said::Del { key: s.subrange(5, 5 + n) }
+    } else if s[0] == 1 {
+        Said::Put { key: a, val: b }
+    } else {
+        Said::DelRange { start: a, end: b }
+    }
+}
+
+/// The operations in `s`, in order.
+pub open(super) spec fn listed(s: Seq<u8>) -> Seq<Said>
+    decreases s.len(),
+{
+    match op_size(s) {
+        Some(n) if s.len() > 0 => seq![first(s)] + listed(s.skip(n)),
+        _ => Seq::empty(),
+    }
+}
+
+/// The batch is what `decode` takes: a payload, then whole operations from `ops_at` on.
+pub open(super) spec fn checked(b: &Batch) -> bool {
+    has_payload(b.buf@) && b.ops_at == ops_at(b.buf@) && whole_ops(b.buf@.skip(b.ops_at as int))
+}
+
+/// The operations of a batch, in order.
+pub open(super) spec fn ops_of(b: &Batch) -> Seq<Said> {
+    listed(b.buf@.skip(b.ops_at as int))
+}
+
+/// More bytes after a whole operation leave it as it is.
+proof fn first_stays(s: Seq<u8>, t: Seq<u8>)
+    requires
+        op_size(s) is Some,
+    ensures
+        op_size(s + t) == op_size(s),
+        first(s + t) == first(s),
+{
+    let u = s + t;
+    let n = len_at(s, 1);
+    assert(len_at(u, 1) == n);
+    if s[0] == 2 {
+        assert(u.subrange(5, 5 + n) =~= s.subrange(5, 5 + n));
+    } else {
+        let m = len_at(s, 5);
+        assert(len_at(u, 5) == m);
+        assert(u.subrange(9, 9 + n) =~= s.subrange(9, 9 + n));
+        assert(u.subrange(9 + n, 9 + n + m) =~= s.subrange(9 + n, 9 + n + m));
+    }
+}
+
+/// One whole operation `t` after whole operations `s` is the last of the operations then.
+proof fn one_more(s: Seq<u8>, t: Seq<u8>)
+    requires
+        whole_ops(s),
+        op_size(t) == Some(t.len() as int),
+    ensures
+        whole_ops(s + t),
+        listed(s + t) == listed(s).push(first(t)),
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        reveal_with_fuel(listed, 2);
+        reveal_with_fuel(whole_ops, 2);
+        assert(s + t =~= t);
+        assert(t.skip(t.len() as int).len() == 0);
+        assert(listed(t) =~= seq![first(t)]);
+    } else {
+        let n = op_size(s).unwrap();
+        first_stays(s, t);
+        one_more(s.skip(n), t);
+        assert((s + t).skip(n) =~= s.skip(n) + t);
+        assert(listed(s + t) =~= listed(s).push(first(t)));
+    }
+}
+
+/// An operation that reads as `op` is `op`.
+proof fn read_is_first(op: Op, s: Seq<u8>)
+    requires
+        op_size(s) is Some,
+        op_reads(op, s),
+    ensures
+        said(op) == first(s),
+{
+}
+
+/// What `put`, `del` and `del_range` promise is enough: a checked batch stays one, keeps its payload, and has `op`
+/// as its last operation, after the ones it had.
+proof fn added_is_last(before: &Batch, after: &Batch, op: Op)
+    requires
+        checked(before),
+        added(before, after, *after, *after, op),
+    ensures
+        checked(after),
+        after.buf@.take(after.ops_at as int) == before.buf@.take(before.ops_at as int),
+        ops_of(after) == ops_of(before).push(said(op)),
+{
+    let at = before.ops_at as int;
+    let (s, t) = (before.buf@.skip(at), after.buf@.skip(before.buf@.len() as int));
+    read_is_first(op, t);
+    one_more(s, t);
+    assert(after.buf@ =~= before.buf@ + t);
+    assert(after.buf@.skip(at) =~= s + t);
+    assert(after.buf@.take(at) =~= before.buf@.take(at));
+    assert(len_at(after.buf@, 0) == len_at(before.buf@, 0));
+}
+
+/// `next_op` gives the first of the operations, and leaves the others.
+proof fn next_op_is_first(before: Seq<u8>, after: Seq<u8>, op: Op)
+    requires
+        next_op_post(before, after, Some(op)),
+    ensures
+        listed(before) == seq![said(op)] + listed(after),
+{
+}
+
+/// `next_op` gives the operations in `ops` in the order of `listed`, up to the last one. `Ops::next` calls it so.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn next_op_gives_all_in_order(ops: &[u8]) -> (r: Ghost<Seq<Said>>)
+    requires
+        whole_ops(ops@),
+    ensures
+        r@ == listed(ops@),
+{
+    let mut b = ops;
+    let ghost mut got = Seq::<Said>::empty();
+    while !b.is_empty()
+        invariant
+            whole_ops(b@),
+            got + listed(b@) =~= listed(ops@),
+        decreases b.len(),
+    {
+        let ghost before = b@;
+        let _op = super::next_op(&mut b).unwrap();
+        proof {
+            next_op_is_first(before, b@, _op);
+            got = got.push(said(_op));
+        }
+    }
+    Ghost(got)
+}
+
+/// A new batch is a checked one, with its payload and no operation.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_new_batch_is_checked(payload: &[u8]) -> (b: Batch)
+    requires
+        payload_fits(payload),
+    ensures
+        checked(&b),
+        b.buf@.subrange(4, b.ops_at as int) == payload@,
+        ops_of(&b) == Seq::<Said>::empty(),
+{
+    let b = Batch::with_payload(payload);
+    assert(b.buf@.skip(b.ops_at as int).len() == 0);
+    b
+}
+
+/// The round trip of a batch: after `put`, `del` and `del_range`, `decode` takes the bytes and gives the payload, and
+/// `next_op` gives the operations the batch had, then these three in this order.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn put_del_del_range_come_back(b: &mut Batch, key: &[u8], val: &[u8], gone: &[u8], start: &[u8], end: &[u8])
+    requires
+        checked(old(b)),
+        fit(key, val),
+        fit(gone, start),
+        fit(end, end),
+{
+    let ghost had = *b;
+    b.put(key, val);
+    let ghost with_put = *b;
+    proof {
+        added_is_last(&had, &with_put, Op::Put { key, val });
+    }
+    b.del(gone);
+    let ghost with_del = *b;
+    proof {
+        added_is_last(&with_put, &with_del, Op::Del { key: gone });
+    }
+    b.del_range(start, end);
+    proof {
+        added_is_last(&with_del, b, Op::DelRange { start, end });
+    }
+    match super::decode(b.as_bytes()) {
+        Ok((_payload, _ops)) => {
+            assert(_payload@ == had.buf@.subrange(4, had.ops_at as int));
+            let _got = next_op_gives_all_in_order(_ops.0);
+            assert(_got@ == ops_of(&had).push(Said::Put { key: key@, val: val@ }).push(
+                Said::Del { key: gone@ },
+            ).push(Said::DelRange { start: start@, end: end@ }));
+        },
+        Err(_) => {
+            assert(false);
+        },
     }
 }
 
