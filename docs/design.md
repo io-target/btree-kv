@@ -3520,8 +3520,10 @@ that the model can reach and checks the rules in each.
 |---|---|
 | The model, and what TLC checks | `src/kv/model/Kv.tla` and `Kv.cfg` |
 | Deliberate mistakes that TLC must report | `src/kv/model/Kv.mistakes` |
+| What the crash tests did, replayed against the model | `src/kv/model/trace/KvTrace.tla` and `KvTrace.cfg`; `src/kv/tests/tape.rs` records it |
+| Changed traces that TLC must refuse | `src/kv/model/trace/KvTrace.mistakes` |
 | The release of TLC, and the checksum of its `tla2tools.jar` | `scripts/tla.env` |
-| The command | `scripts/tla.sh`: one TLC run for each `src/*/model/*.cfg`, and one for each mistake |
+| The command | `scripts/tla.sh`: one TLC run for each `src/*/model/*.cfg`, one for each mistake, one for the traces of each crash test, and one for each changed trace |
 
 To run it:
 
@@ -3531,12 +3533,17 @@ scripts/tla.sh
 #   49920 states generated, 18243 distinct states found, 0 states left on queue.
 #   mistake reported by VisibleBeforeDurable: commit returns before its record is durable
 #   ... each mistake with the steps that lead to it
+#   accepted by the model: 173 traces of a_crash_at_any_write_keeps_every_acknowledged_commit
+#   ... the traces of each crash test
+#   changed trace refused at <<"ret", 1>>: commit returned before its unit was synced
+#   ... each changed trace
 ```
 
-It needs a Java and the pinned jar, at `~/.cache/tla2tools-<release>.jar`
+It needs cargo, a Java and the pinned jar, at `~/.cache/tla2tools-<release>.jar`
 or where `TLA_JAR` says. If one is missing, it stops and says what to get;
-it installs nothing. No build, test or package sees the models. CI runs
-the same script in the job `tla`, with the jar that `tla.env` names.
+it installs nothing. No build or package sees the models, and the tests
+only write a trace for them when the script asks. CI runs the same script
+in the job `tla`, with the jar that `tla.env` names.
 
 ### The steps
 
@@ -3577,6 +3584,43 @@ rule that belongs to it. For the root slot before its pages, the steps are
 `Freeze`, `WritePages`, `SyncPages` (which now makes nothing durable),
 `WriteSlot`, `Crash`: the crash keeps the slot and tears the pages it names.
 
+### The traces
+
+TLC checks the model, not the code. To tie the two, the three crash tests
+of `kv` record what the store did, and TLC must find each trace to be a
+behavior of the model. A trace that it refuses is a bug in the code or in
+the model.
+
+```text
+Store -> Taped -> SimDevice     Taped notes each write when it is called, and each sync that came back
+  |        |
+  test ----+--> trace --> TLC: is it a behavior of Kv?
+  notes: a batch applied, a commit returned, a store opened
+```
+
+| Event | Recorded | Step of the model, with the numbers of the real run |
+|---|---|---|
+| `apply` | `at_apply` of `commit_with` | `Apply`: the LSN |
+| `unit`, `usync` | A log unit is written, and synced | `StartUnit`: its place, its first LSN, and that it holds all waiting records. `FinishUnit` |
+| `ret` | `commit` returned | `Return`: the LSN |
+| `freeze`, `pages` | Both at the first write or sync of a checkpoint | `Freeze`, `WritePages` |
+| `psync` | The pages are synced | `SyncPages` |
+| `slot`, `ssync` | A root slot is written, and synced | `WriteSlot`: its page, its number, its LSN, and where replay starts. `SyncSlot` |
+| `open` | `Store::open` returned | `Crash`: the LSN of the checkpoint, and the last LSN after the replay |
+
+Each event is one step, or none for a `ret` that came with an earlier
+one, so all that TLC has to choose is the device that a
+crash leaves. TLC checks the four rules on these states too. Each change
+of `KvTrace.mistakes` goes into a real trace, such as a unit without its
+sync, and TLC must refuse it at the event that the line names.
+
+This is evidence, not proof: it speaks of these runs only. A trace does not
+show the blocks of a unit, a pad unit, a ring that wraps, what is in a page
+or a record, the checksum where replay starts, changes without a log
+record, what happens between the freeze and the first write of a
+checkpoint, or when the code calls `Wal::release`. The header of `KvTrace.tla`
+lists this.
+
 ### What the result does not say
 
 In two cases that the model leaves out, the rules do not hold for the code:
@@ -3588,7 +3632,7 @@ In two cases that the model leaves out, the rules do not hold for the code:
 
 | Not covered | Note |
 |---|---|
-| The code | TLC checks the model. Change the order in `Store`, and the model must change too |
+| The code | TLC checks the model; the traces tie it to the code for the runs of the crash tests only. Change the order in `Store`, and the model must change too |
 | A larger store | TLC looks at 3 batches, a ring of 2 units, 2 checkpoints and 2 crashes |
 | That a batch is applied and appended in one step | The model takes it from `Store::commit_with`, where no `.await` is between the two |
 | Page contents, leaf deltas, the bitmap | The pages of a checkpoint are one place on the device, and the tree is a list of batches |
