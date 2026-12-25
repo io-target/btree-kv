@@ -13,6 +13,7 @@
 //!
 
 use crate::io::crc32c;
+use crate::tree::meta::{u32_at, u64_at};
 use crate::tree::page::{self, ChildRef};
 
 const MAGIC: u32 = 0x5044_5442; // "BTDP"
@@ -48,7 +49,8 @@ fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
 }
 
 fn take_u16(b: &mut &[u8]) -> Option<usize> {
-    take(b, 2).map(|l| usize::from(u16::from_le_bytes([l[0], l[1]])))
+    let l = take(b, 2)?;
+    Some(usize::from(u16::from_le_bytes([l[0], l[1]])))
 }
 
 fn next_change<'a>(b: &mut &'a [u8]) -> Option<Change<'a>> {
@@ -173,21 +175,23 @@ pub(crate) fn seal(p: &mut [u8], addr: u64, used: usize) -> u32 {
 
 /// The entries of the delta page that `named` names. `None`: the bytes are not that page, or it is damaged.
 pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
-    let u32_at = |at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
-    let u64_at = |at: usize| u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
-    let used = u32_at(20) as usize;
-    let ours = u32_at(0) == crc32c(0, &p[4..]) && u32_at(0) == named.crc && u32_at(4) == MAGIC;
-    if !ours || u64_at(8) != named.addr || !(HDR..=p.len()).contains(&used) {
+    let used = u32_at(p, 20) as usize;
+    let ours = u32_at(p, 0) == crc32c(0, &p[4..]) && u32_at(p, 0) == named.crc && u32_at(p, 4) == MAGIC;
+    if !ours || u64_at(p, 8) != named.addr || used < HDR || used > p.len() {
         return None;
     }
     let mut out = Vec::new();
     let mut at = HDR;
-    for _ in 0..u32_at(16) {
-        let len = u32_at(at.checked_add(20).filter(|&a| a + 4 <= used)?);
-        let end = at.checked_add(ENTRY_HDR + (len & !RESTART) as usize)?;
-        if end > used {
+    for _ in 0..u32_at(p, 16) {
+        if used - at < ENTRY_HDR {
             return None;
         }
+        let len = u32_at(p, at + 20);
+        let n = (len & !RESTART) as usize;
+        if n > used - at - ENTRY_HDR {
+            return None;
+        }
+        let end = at + ENTRY_HDR + n;
         let changes = &p[at + ENTRY_HDR..end];
         // every change must parse: applying an entry later must not meet damaged bytes
         let mut rest = changes;
@@ -195,18 +199,18 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
             next_change(&mut rest)?;
         }
         let base = ChildRef {
-            addr: u64_at(at),
-            crc: u32_at(at + 8),
+            addr: u64_at(p, at),
+            crc: u32_at(p, at + 8),
         };
         out.push(Entry {
             base,
-            checkpoint: u64_at(at + 12),
+            checkpoint: u64_at(p, at + 12),
             restart: len & RESTART != 0,
             changes,
         });
         at = end;
     }
-    (at == used).then_some(out)
+    if at == used { Some(out) } else { None }
 }
 
 #[cfg(test)]
