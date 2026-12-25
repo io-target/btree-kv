@@ -52,6 +52,7 @@ against the source.
  src/tree/meta/proof.rs        what Verus proves about their decoders (feature `verify`)
  src/tree/trusted.rs           what the proofs of `tree` trust about `std` (feature `verify`)
  src/tree/alloc.rs             the page bitmap in memory
+ src/tree/alloc/proof.rs       what Verus proves about the bitmap (feature `verify`)
  src/tree/addr.rs              hash map and set keyed by page address
  src/tree/error.rs             Error
  src/kv.rs                     Store: commit, checkpoint, recovery, run
@@ -118,7 +119,7 @@ most files. The tests of `core.rs` are in `tree.rs`.
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
 | `delta.rs` | 445 | The changes of a delta entry and the delta page: `apply`, `merge`, `entries` (parse a page), `append`, `seal` | Device content: errors, never panics |
 | `meta.rs` | 310 | root slot, chain pages (bitmap, its change lists, delta directory) | Versioned and checksummed, with feature bits |
-| `alloc.rs` | 405 | the bitmap | One bit per page, a search hint, a free count; the words that changed, and a bitmap given as those words (`Changes`) |
+| `alloc.rs` | 443 | the bitmap | One bit per page, a search hint, a free count; the words that changed, and a bitmap given as those words (`Changes`) |
 | `addr.rs` | 65 | `AddrMap`, `AddrSet` | A cheap hasher for page addresses |
 | `error.rs` | 45 | `Error` | |
 
