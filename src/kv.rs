@@ -222,8 +222,10 @@ const DIRTY_LIMIT: usize = 2;
 /// How often [`Store::run`] looks.
 const TICK: Duration = Duration::from_millis(10);
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_MAGIC: u32 = 0x564b_5442; // "BTKV"
 /// Version 2: feature words, the place of the log and the tree, a copy in block 1. Version 1 is not read.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_VERSION: u32 = 2;
 /// Bytes of the superblock that this code writes; a later one may be longer, and says so in `header_len`.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
@@ -233,8 +235,11 @@ const SB_LEN: usize = 128;
 const SB_BLOCKS: u64 = 2;
 /// The feature bits this code knows.
 const SB_COMPAT: u64 = 0;
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_RO_COMPAT: u64 = 0;
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_INCOMPAT: u64 = 0;
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_CRC32C: u8 = 1;
 
 /// Where the log ring and the tree lie on the device, in blocks.
@@ -284,10 +289,12 @@ fn superblock(b: &mut [u8], cfg: Config, lay: Layout) {
     b[0..4].copy_from_slice(&crc.to_le_bytes());
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, at, 4) ensures proof::u32_post(b, at, r)))]
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, at, 8) ensures proof::u64_post(b, at, r)))]
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([
         b[at],
@@ -302,6 +309,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 /// True if `b` is a whole superblock: its checksum fits the length it states. Nothing else is looked at.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::whole_post(b, r)))]
 fn superblock_whole(b: &[u8]) -> bool {
     if b.len() < SB_LEN {
         return false;
@@ -311,6 +319,7 @@ fn superblock_whole(b: &[u8]) -> bool {
 }
 
 /// Read a whole superblock: the layout it gives for this device and configuration.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::whole(b) ensures proof::read_post(geo, cfg, r)))]
 fn read_superblock(b: &[u8], geo: Geometry, cfg: Config) -> Result<Layout> {
     if u32_at(b, 8) != SB_VERSION {
         return Err(Error::NotAStore("a superblock of another version"));
@@ -351,6 +360,7 @@ fn encode_meta(lsn: Lsn, pos: Position) -> [u8; 28] {
     m
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::meta_post(m, r)))]
 fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
     if m.len() != 28 {
         return None;

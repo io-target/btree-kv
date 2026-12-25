@@ -1,7 +1,9 @@
-//! What Verus proves about `Config::check` and `Layout::of`. Only the feature `verify` compiles this file, and only
-//! `cargo verus verify --features verify` reads the contracts: a plain build erases them.
+//! What Verus proves about `Config::check`, `Layout::of` and the readers of the superblock and of a checkpoint's meta.
+//! Only the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts: a
+//! plain build erases them.
 
 use crate::io::Geometry;
+use crate::wal::{Lsn, Position};
 use vstd::prelude::*;
 
 verus! {
@@ -53,13 +55,13 @@ fn check_keeps_its_contract(c: super::Config) -> (r: super::Result<()>)
 }
 
 /// The superblock and its copy, the log and the tree lie in this order on a device of shape `g`, none over another,
-/// and the tree has a block at least.
+/// and the tree has a block at least and ends where the device ends. `create` and `open` are both held to it.
 pub open(super) spec fn fits(g: Geometry, cfg: super::Config, l: super::Layout) -> bool {
     &&& super::SB_BLOCKS <= l.log.0
     &&& l.log.1 == cfg.log_blocks
     &&& l.log.0 + l.log.1 <= l.tree.0
     &&& l.tree.1 >= 1
-    &&& l.tree.0 + l.tree.1 <= g.blocks
+    &&& l.tree.0 + l.tree.1 == g.blocks
 }
 
 /// A block holds the superblock, and a page is a whole number of blocks.
@@ -84,6 +86,7 @@ proof fn layout_examples(cfg: super::Config)
     assert(!fits(g, cfg, super::Layout { log: (1, 10), tree: (12, 88) }));  // over the superblock's copy
     assert(!fits(g, cfg, super::Layout { log: (2, 10), tree: (11, 88) }));  // the tree over the log
     assert(!fits(g, cfg, super::Layout { log: (2, 10), tree: (12, 89) }));  // past the end
+    assert(!fits(g, cfg, super::Layout { log: (2, 10), tree: (12, 87) }));  // a block left over
     assert(!fits(g, cfg, super::Layout { log: (2, 10), tree: (100, 0) }));  // no tree
     assert(sizes_fit(g, cfg));
     assert(!sizes_fit(Geometry { block_size: 64, ..g }, cfg));  // too small for the superblock
@@ -97,6 +100,75 @@ fn of_keeps_its_contract(g: Geometry, cfg: super::Config) -> (r: super::Result<s
         of_post(g, cfg, r),
 {
     super::Layout::of(g, cfg)
+}
+
+/// `n` bytes at `at` lie inside `b`.
+pub open(super) spec fn holds(b: &[u8], at: usize, n: int) -> bool {
+    at + n <= b.len()
+}
+
+/// The number in the 4 bytes at `at`.
+pub open(super) spec fn u32_in(b: &[u8], at: int) -> u32 {
+    vstd::bytes::spec_u32_from_le_bytes(seq![b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// The number in the 8 bytes at `at`.
+pub open(super) spec fn u64_in(b: &[u8], at: int) -> u64 {
+    vstd::bytes::spec_u64_from_le_bytes(
+        seq![b[at], b[at + 1], b[at + 2], b[at + 3], b[at + 4], b[at + 5], b[at + 6], b[at + 7]],
+    )
+}
+
+/// The contract of `u32_at`.
+pub open(super) spec fn u32_post(b: &[u8], at: usize, r: u32) -> bool {
+    r == u32_in(b, at as int)
+}
+
+/// The contract of `u64_at`.
+pub open(super) spec fn u64_post(b: &[u8], at: usize, r: u64) -> bool {
+    r == u64_in(b, at as int)
+}
+
+/// `b` has room for a superblock, and the length it states is from `SB_LEN` to the length of `b`.
+pub open(super) spec fn whole(b: &[u8]) -> bool {
+    b.len() >= super::SB_LEN && super::SB_LEN <= u32_in(b, 12) <= b.len()
+}
+
+/// The contract of `superblock_whole`. Nothing is said about the magic and the checksum.
+pub open(super) spec fn whole_post(b: &[u8], r: bool) -> bool {
+    r ==> whole(b)
+}
+
+/// The contract of `read_superblock`: the rule for a new store, whatever the bytes say.
+pub open(super) spec fn read_post(g: Geometry, cfg: super::Config, r: super::Result<super::Layout>) -> bool {
+    r matches Ok(l) ==> fits(g, cfg, l)
+}
+
+/// The contract of `decode_meta`: `Some` exactly for 28 bytes.
+pub open(super) spec fn meta_post(m: &[u8], r: Option<(Lsn, Position)>) -> bool {
+    r is Some <==> m.len() == 28
+}
+
+// If one of the readers loses its contract, Verus refuses these calls, which are the ones of `open`.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn whole_then_read(b: &[u8], g: Geometry, cfg: super::Config) -> (r: super::Result<super::Layout>)
+    ensures
+        r is Ok ==> whole(b),
+        read_post(g, cfg, r),
+{
+    if super::superblock_whole(b) {
+        super::read_superblock(b, g, cfg)
+    } else {
+        Err(super::Error::NotAStore("no superblock"))
+    }
+}
+
+#[expect(dead_code, reason = "only Verus reads it")]
+fn decode_meta_keeps_its_contract(m: &[u8]) -> (r: Option<(Lsn, Position)>)
+    ensures
+        meta_post(m, r),
+{
+    super::decode_meta(m)
 }
 
 } // verus!
