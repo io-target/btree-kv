@@ -100,11 +100,66 @@ struct Group {
     bytes: usize,
 }
 
+/// The sizes of a log, fixed when it is opened.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    /// Bytes of a block.
+    bs: usize,
+    /// Blocks of the ring.
+    blocks: u64,
+    /// Most bytes of records in one unit.
+    max_unit: usize,
+}
+
+impl Shape {
+    /// Largest record this log takes.
+    fn max_record(&self) -> usize {
+        self.max_unit - 4
+    }
+
+    /// Blocks of a unit that holds `bytes` bytes of records.
+    fn unit_blocks(&self, bytes: usize) -> u64 {
+        (HDR + bytes).div_ceil(self.bs) as u64
+    }
+}
+
 impl State {
     /// Add a unit at the end of the ring.
     fn push(&mut self, unit: Unit) {
         self.used += unit.blocks;
         self.units.push_back(unit);
+    }
+
+    /// Blocks the waiting records need in the worst case (a pad before each unit), if a record joins that takes `len`
+    /// bytes of its unit.
+    fn needed(&self, shape: &Shape, len: usize) -> u64 {
+        let mut need = 0;
+        for g in self.groups.iter() {
+            need += 2 * shape.unit_blocks(g.bytes);
+        }
+        let n = self.groups.len();
+        if n > 0 && self.groups[n - 1].bytes + len <= shape.max_unit {
+            // the record joins the last group
+            let bytes = self.groups[n - 1].bytes;
+            need - 2 * shape.unit_blocks(bytes) + 2 * shape.unit_blocks(bytes + len)
+        } else {
+            need + 2 * shape.unit_blocks(len)
+        }
+    }
+
+    /// Is there room for a record of `len` bytes?
+    fn check_room(&self, shape: &Shape, len: usize) -> Result<()> {
+        if len > shape.max_record() {
+            return Err(Error::TooLarge {
+                len,
+                max: shape.max_record(),
+            });
+        }
+        if self.used + self.needed(shape, 4 + len) > shape.blocks {
+            Err(Error::Full)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -130,9 +185,7 @@ struct State {
 pub struct Wal<D: Device> {
     dev: D,
     id: u64,
-    bs: usize,
-    blocks: u64,
-    max_unit: usize,
+    shape: Shape,
     st: RefCell<State>,
     changed: Event,
 }
@@ -169,9 +222,11 @@ impl<D: Device> Wal<D> {
         Ok(Wal {
             dev,
             id,
-            bs,
-            blocks: geo.blocks,
-            max_unit: unit_blocks as usize * bs - HDR,
+            shape: Shape {
+                bs,
+                blocks: geo.blocks,
+                max_unit: unit_blocks as usize * bs - HDR,
+            },
             st: RefCell::new(State {
                 units: VecDeque::new(),
                 used: 0,
@@ -195,7 +250,7 @@ impl<D: Device> Wal<D> {
     /// checksum of the one before it, so the first block is the only one to clear.
     pub async fn create(dev: D, id: u64) -> Result<Self> {
         let wal = Wal::with(dev, id)?;
-        let (r, _) = wal.dev.write_at(0, wal.dev.alloc(wal.bs)).await;
+        let (r, _) = wal.dev.write_at(0, wal.dev.alloc(wal.shape.bs)).await;
         r.map_err(Error::Io)?;
         wal.dev.sync().await.map_err(Error::Io)?;
         Ok(wal)
@@ -207,7 +262,7 @@ impl<D: Device> Wal<D> {
         let wal = Wal::with(dev, id)?;
         let mut at = start;
         // a ring of n blocks holds at most n units
-        for _ in 0..wal.blocks {
+        for _ in 0..wal.shape.blocks {
             let Some((unit, buf)) = wal.read_unit(at).await? else {
                 break;
             };
@@ -233,7 +288,7 @@ impl<D: Device> Wal<D> {
     /// Where the unit after `unit` starts.
     fn after(&self, unit: &Unit, crc: u32) -> Position {
         Position {
-            block: (unit.at.block + unit.blocks) % self.blocks,
+            block: (unit.at.block + unit.blocks) % self.shape.blocks,
             lsn: unit.last + 1,
             prev_crc: crc,
         }
@@ -241,7 +296,7 @@ impl<D: Device> Wal<D> {
 
     /// Read the unit that should start at `at`. `None`: what is there is not that unit, so the log ends here.
     async fn read_unit(&self, at: Position) -> Result<Option<(Unit, D::Buf)>> {
-        let (r, mut buf) = self.dev.read_at(at.block, self.dev.alloc(self.bs)).await;
+        let (r, mut buf) = self.dev.read_at(at.block, self.dev.alloc(self.shape.bs)).await;
         r.map_err(Error::Io)?;
         let Some(blocks) = self.unit_blocks(buf.as_ref(), at) else {
             return Ok(None);
@@ -249,7 +304,7 @@ impl<D: Device> Wal<D> {
         if blocks > 1 && u32_at(buf.as_ref(), 36) & PAD == 0 {
             let (r, whole) = self
                 .dev
-                .read_at(at.block, self.dev.alloc(blocks as usize * self.bs))
+                .read_at(at.block, self.dev.alloc(blocks as usize * self.shape.bs))
                 .await;
             r.map_err(Error::Io)?;
             buf = whole;
@@ -283,41 +338,30 @@ impl<D: Device> Wal<D> {
         let (bytes, flags) = (u32_at(b, 28) as usize, u32_at(b, 36));
         let ours = u32_at(b, 4) == MAGIC && u64_at(b, 8) == self.id;
         let next = u64_at(b, 16) == at.lsn && u32_at(b, 32) == at.prev_crc;
-        if !ours || !next || bytes > self.max_unit {
+        if !ours || !next || bytes > self.shape.max_unit {
             return None;
         }
-        let to_end = self.blocks - at.block;
+        let to_end = self.shape.blocks - at.block;
         if flags & PAD != 0 {
             return (bytes == 0 && u32_at(b, 24) == 0).then_some(to_end);
         }
-        let blocks = (HDR + bytes).div_ceil(self.bs) as u64;
+        let blocks = self.shape.unit_blocks(bytes);
         (blocks <= to_end).then_some(blocks)
     }
 
     // ------------------------------------------------------------ append
 
     /// Largest record this log takes.
+    #[cfg(test)]
     pub fn max_record(&self) -> usize {
-        self.max_unit - 4
+        self.shape.max_record()
     }
 
     /// Blocks of the ring that are free.
     pub fn free_blocks(&self) -> u64 {
         let st = self.st.borrow();
         debug_assert_eq!(st.used, st.units.iter().map(|u| u.blocks).sum::<u64>());
-        self.blocks - st.used
-    }
-
-    /// Blocks the waiting records need in the worst case (a pad before each unit), if a record of `len` bytes joins.
-    fn needed(&self, st: &State, len: usize) -> u64 {
-        let blocks = |bytes: usize| 2 * (HDR + bytes).div_ceil(self.bs) as u64;
-        let joins = st.groups.back().is_some_and(|g| g.bytes + len <= self.max_unit);
-        let mut need: u64 = st.groups.iter().map(|g| blocks(g.bytes)).sum();
-        match st.groups.back() {
-            Some(g) if joins => need += blocks(g.bytes + len) - blocks(g.bytes),
-            _ => need += blocks(len),
-        }
-        need
+        self.shape.blocks - st.used
     }
 
     /// Would [`Wal::append`] take a record of `len` bytes right now?
@@ -326,17 +370,7 @@ impl<D: Device> Wal<D> {
         if let Some(e) = &st.failed {
             return Err(e.clone());
         }
-        if len > self.max_record() {
-            return Err(Error::TooLarge {
-                len,
-                max: self.max_record(),
-            });
-        }
-        if st.used + self.needed(&st, 4 + len) > self.blocks {
-            Err(Error::Full)
-        } else {
-            Ok(())
-        }
+        st.check_room(&self.shape, len)
     }
 
     /// Add a record and return its LSN. Nothing waits: the record goes to the device when [`Wal::durable`] is called.
@@ -347,7 +381,7 @@ impl<D: Device> Wal<D> {
         let mut st = self.st.borrow_mut();
         let len = 4 + record.len();
         let lsn = st.next_lsn;
-        if st.groups.back().is_none_or(|g| g.bytes + len > self.max_unit) {
+        if st.groups.back().is_none_or(|g| g.bytes + len > self.shape.max_unit) {
             st.groups.push_back(Group {
                 first: lsn,
                 ..Group::default()
@@ -362,7 +396,7 @@ impl<D: Device> Wal<D> {
 
     /// Bytes written to the device so far.
     pub fn bytes_written(&self) -> u64 {
-        self.st.borrow().written * self.bs as u64
+        self.st.borrow().written * self.shape.bs as u64
     }
 
     /// The LSN of the latest record appended; 0 if there is none.
@@ -423,16 +457,16 @@ impl<D: Device> Wal<D> {
             .pop_front()
             .expect("a record above the durable LSN is waiting");
         st.writing = true;
-        let blocks = (HDR + group.bytes).div_ceil(self.bs) as u64;
+        let blocks = self.shape.unit_blocks(group.bytes);
         let mut pad = None;
-        if st.head.block + blocks > self.blocks {
+        if st.head.block + blocks > self.shape.blocks {
             // the unit does not fit before the end of the ring: a pad unit takes the rest
             let unit = Unit {
                 at: st.head,
-                blocks: self.blocks - st.head.block,
+                blocks: self.shape.blocks - st.head.block,
                 last: st.head.lsn - 1,
             };
-            let mut buf = self.dev.alloc(self.bs);
+            let mut buf = self.dev.alloc(self.shape.bs);
             let crc = self.encode(buf.as_mut(), &unit, PAD, &[]);
             st.head = self.after(&unit, crc);
             st.push(unit);
@@ -444,7 +478,7 @@ impl<D: Device> Wal<D> {
             last: group.first + group.records.len() as u64 - 1,
         };
         debug_assert_eq!(unit.at.lsn, group.first);
-        let mut buf = self.dev.alloc(blocks as usize * self.bs);
+        let mut buf = self.dev.alloc(blocks as usize * self.shape.bs);
         let crc = self.encode(buf.as_mut(), &unit, 0, &group.records);
         st.head = self.after(&unit, crc);
         st.written += blocks + u64::from(pad.is_some());
