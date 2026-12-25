@@ -55,6 +55,15 @@ fn u64_at(p: &[u8], at: usize) -> u64 {
     ])
 }
 
+/// A chain as the root slot names it: its first page, and how many there are.
+fn chain_at(p: &[u8], at: usize) -> (ChildRef, u32) {
+    let head = ChildRef {
+        addr: u64_at(p, at),
+        crc: u32_at(p, at + 8),
+    };
+    (head, u32_at(p, at + 12))
+}
+
 fn seal(p: &mut [u8]) -> u32 {
     let crc = crc32c(0, &p[4..]);
     p[0..4].copy_from_slice(&crc.to_le_bytes());
@@ -127,15 +136,9 @@ impl Slot {
         if u32_at(p, 12) as usize != p.len() || meta_len > MAX_META || height == 0 {
             return None;
         }
-        let chain = |at: usize| {
-            let head = ChildRef {
-                addr: u64_at(p, at),
-                crc: u32_at(p, at + 8),
-            };
-            (head, u32_at(p, at + 12))
-        };
-        let ((bitmap, bitmap_pages), (changes, change_pages), (deltas, delta_pages)) =
-            (chain(56), chain(72), chain(88));
+        let (bitmap, bitmap_pages) = chain_at(p, 56);
+        let (changes, change_pages) = chain_at(p, 72);
+        let (deltas, delta_pages) = chain_at(p, 88);
         Some(Slot {
             seq: u64_at(p, 16),
             root: ChildRef {
@@ -180,11 +183,14 @@ pub(crate) fn decode_bits(p: &[u8], named: ChildRef) -> Option<(&[u8], ChildRef)
         && u32_at(p, 4) == BITS_MAGIC
         && u64_at(p, 8) == named.addr
         && len <= bits_per_page(p.len());
+    if !ok {
+        return None;
+    }
     let next = ChildRef {
         addr: u64_at(p, 16),
         crc: u32_at(p, 24),
     };
-    ok.then(|| (&p[BITS_HDR..BITS_HDR + len], next))
+    Some((&p[BITS_HDR..BITS_HDR + len], next))
 }
 
 #[cfg(test)]
