@@ -144,12 +144,16 @@ impl Bitmap {
     }
 
     /// Turn the bits of `len` pages from `addr` over. `false`: they are not all pages of the map, and nothing changed.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(*old(self)) ensures proof::toggle_post(*old(self), *final(self), addr, len, r)))]
     pub fn toggle(&mut self, addr: u64, len: u64) -> bool {
         let end = match addr.checked_add(len) {
             Some(end) if end <= self.pages => end,
             _ => return false,
         };
+        #[cfg_attr(verus_only, verus_spec(invariant proof::toggle_inv(*old(self), *self, addr, a, end)))]
         for a in addr..end {
+            #[cfg(feature = "verify")]
+            proof!(proof::flipping_a_bit(*self, a));
             let (word, bit) = (&mut self.words[(a / 64) as usize], 1 << (a % 64));
             *word ^= bit;
             if *word & bit == 0 {
