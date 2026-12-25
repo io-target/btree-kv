@@ -4,13 +4,16 @@
 //! The model of a map is the set of the pages in use, `in_use`. `inv` ties the fields to it. Each function has
 //! its contract here, as `<function>_pre` and `<function>_post`; the lemmas they need are at the end.
 //!
+//! [`Changes`] has the same model, through its base: `pages_of`, with `changes_inv`. Its `set` and `clear` do to that
+//! set what those of the map do to `in_use`, and `apply` makes it the `in_use` of the base.
+//!
 //! Not proven yet: which words count as changed, which pages `from_bytes` finds in use and that it takes the bytes of
-//! every map, and every function without a contract. `Changes::apply` also changes a map: that it keeps `inv` is an
-//! assumption.
+//! every map, and every function without a contract. `take_changed` makes the `Changes` of a checkpoint: that they hold
+//! `changes_inv` with the base is an assumption.
 
 use vstd::prelude::*;
 
-use super::{Bitmap, run, unpack_run};
+use super::{Bitmap, Changes, run, unpack_run};
 
 verus! {
 
@@ -191,6 +194,75 @@ pub open(super) spec fn toggle_post(old: Bitmap, new: Bitmap, addr: u64, len: u6
     &&& if r { toggled(old, new, addr, addr + len) } else { new == old }
 }
 
+/// The words of the bitmap that `c` is on `base`: a changed word where `c` has one, else the word of the base.
+pub open(super) spec fn words_of(c: Changes, base: Bitmap) -> Seq<u64> {
+    Seq::new(base.words.len() as nat, |i: int| if c.words@.contains_key(i as usize) { c.words@[i as usize] } else { base.words[i] })
+}
+
+/// The pages in use in the bitmap that `c` is on `base`.
+pub open(super) spec fn pages_of(c: Changes, base: Bitmap) -> Set<int> {
+    set_bits(words_of(c, base), base.pages)
+}
+
+/// What always holds of changed words and their base.
+pub open(super) spec fn changes_inv(c: Changes, base: Bitmap) -> bool {
+    &&& inv(base)
+    &&& vstd::std_specs::btree::btree_map_wf(&c.words)
+    &&& forall|i: usize| c.words@.contains_key(i) ==> i < base.words.len()
+    &&& forall|a: int| base.pages <= a < base.words.len() * 64 ==> !#[trigger] bit(words_of(c, base), a)
+}
+
+pub open(super) spec fn word_pre(c: Changes, base: Bitmap, addr: u64) -> bool {
+    changes_inv(c, base) && addr < base.pages
+}
+
+pub open(super) spec fn word_post(c: Changes, base: Bitmap, addr: u64, r: (usize, u64, u64)) -> bool {
+    r == ((addr / 64) as usize, words_of(c, base)[addr as int / 64], 1u64 << (addr % 64))
+}
+
+pub open(super) spec fn changes_set_pre(c: Changes, base: Bitmap, addr: u64) -> bool {
+    changes_inv(c, base) && addr < base.pages && !pages_of(c, base).contains(addr as int)
+}
+
+pub open(super) spec fn changes_set_post(old: Changes, new: Changes, base: Bitmap, addr: u64) -> bool {
+    changes_inv(new, base) && pages_of(new, base) == pages_of(old, base).insert(addr as int)
+}
+
+pub open(super) spec fn changes_clear_pre(c: Changes, base: Bitmap, addr: u64) -> bool {
+    changes_inv(c, base) && pages_of(c, base).contains(addr as int)
+}
+
+pub open(super) spec fn changes_clear_post(old: Changes, new: Changes, base: Bitmap, addr: u64) -> bool {
+    changes_inv(new, base) && pages_of(new, base) == pages_of(old, base).remove(addr as int)
+}
+
+/// The words of `c` as the loop of `apply` meets them: each word of `c` is in `seq`, and nothing else is.
+pub open(super) spec fn in_order(c: Changes, seq: Seq<(&usize, &u64)>) -> bool {
+    &&& forall|k: int| 0 <= k < seq.len() ==> c.words@.contains_key(*(#[trigger] seq[k]).0) && c.words@[*seq[k].0] == *seq[k].1
+    &&& forall|i: usize| c.words@.contains_key(i) ==> exists|k: int| 0 <= k < seq.len() && *(#[trigger] seq[k]).0 == i
+}
+
+/// In the loop of `apply`, after `n` words: these words are the ones of `c`, the others are still the ones of the
+/// base, and the map is a valid one.
+pub open(super) spec fn apply_inv(c: Changes, old: Bitmap, new: Bitmap, seq: Seq<(&usize, &u64)>, n: int) -> bool {
+    &&& changes_inv(c, old)
+    &&& in_order(c, seq)
+    &&& 0 <= n <= seq.len()
+    &&& inv(new)
+    &&& (new.pages, new.hint, new.words.len(), new.marks.len()) == (old.pages, old.hint, old.words.len(), old.marks.len())
+    &&& forall|j: int|
+        0 <= j < new.words.len() ==> #[trigger] new.words[j] == if exists|k: int| 0 <= k < n && *(#[trigger] seq[k]).0 == j {
+            words_of(c, old)[j]
+        } else {
+            old.words[j]
+        }
+}
+
+/// The base is the bitmap that `c` was on it, with the same hint. Of the notes of what changed this says nothing.
+pub open(super) spec fn apply_post(c: Changes, old: Bitmap, new: Bitmap) -> bool {
+    inv(new) && (new.pages, new.hint) == (old.pages, old.hint) && new.words@ =~= words_of(c, old)
+}
+
 // Uses each contract. Without these calls Verus would say nothing if a function lost its attribute line: it would only
 // verify less. It also shows that the contracts say enough to follow a map of two pages.
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
@@ -241,6 +313,60 @@ fn from_bytes_keeps_its_contract(bytes: &[u8], pages: u64) {
         assert(page.is_some() ==> page.unwrap() < pages);
         assert(free > 0 ==> page.is_some());
     }
+}
+
+// Uses each contract of `Changes`, as `contracts_are_kept` does for the map, and states what they are for: `direct` is
+// the bitmap that `c` is on `base`. The same calls go to both, the short way through `c` and `apply` and the long way
+// to `direct`, and give the same words and the same count. `calls` are the pages of the calls, in order: whether a page
+// is free or in use says which call is allowed, so this is every sequence of allowed calls.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn changes_equal_direct_calls(c: Changes, base: &mut Bitmap, direct: &mut Bitmap, calls: &[u64])
+    requires
+        changes_inv(c, *old(base)),
+        inv(*old(direct)),
+        old(direct).pages == old(base).pages,
+        in_use(*old(direct)) == pages_of(c, *old(base)),
+        forall|i: int| 0 <= i < calls.len() ==> #[trigger] calls[i] < old(base).pages,
+    ensures
+        (final(base).pages, final(base).used, final(base).words@) == (
+            final(direct).pages,
+            final(direct).used,
+            final(direct).words@,
+        ),
+{
+    let mut c = c;
+    for &addr in it: calls.iter()
+        invariant
+            it.seq() == calls@.as_ref(),
+            changes_inv(c, *base),
+            inv(*direct),
+            direct.pages == base.pages,
+            in_use(*direct) == pages_of(c, *base),
+            forall|i: int| 0 <= i < calls.len() ==> #[trigger] calls[i] < base.pages,
+    {
+        if direct.is_set(addr) {
+            c.clear(base, addr);
+            direct.clear(addr);
+        } else {
+            c.set(base, addr);
+            direct.set(addr);
+        }
+    }
+    c.apply(base);
+    proof {
+        same_words(*base, *direct);
+    }
+}
+
+// `changes_inv` can hold: without a changed word, the bitmap is the base itself.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn no_changes_are_the_base(base: &Bitmap)
+    requires
+        inv(*base),
+{
+    let c = Changes { words: std::collections::BTreeMap::new() };
+    assert(words_of(c, *base) =~= base.words@);
+    assert(changes_inv(c, *base) && pages_of(c, *base) == in_use(*base));
 }
 
 /// A map whose words are all zero has no page in use, and no bit set past the last page.
@@ -387,6 +513,172 @@ pub(super) proof fn ones_are_pages(pages: u64)
             words.len() == groups(pages, 64) && none_past(words, pages) ==> #[trigger] set_bits(words, pages) == ones(words, 0),
 {
     assert(ones(Seq::empty(), 0) =~= Set::<int>::empty());
+}
+
+/// A map of changed words with `word` as the word of page `addr`.
+pub open(super) spec fn changed_change(old: Changes, new: Changes, addr: u64, word: u64) -> bool {
+    new.words@ == old.words@.insert((addr / 64) as usize, word) && vstd::std_specs::btree::btree_map_wf(&new.words)
+}
+
+/// Setting the bit of a free page in a changed word is what the contract of `Changes::set` says.
+pub(super) proof fn setting_a_changed_bit(c: Changes, base: Bitmap, addr: u64)
+    requires
+        changes_set_pre(c, base, addr),
+    ensures
+        words_of(c, base)[addr as int / 64] & 1u64 << (addr % 64) == 0,
+        forall|new: Changes|
+            changed_change(c, new, addr, words_of(c, base)[addr as int / 64] | 1u64 << (addr % 64))
+                ==> #[trigger] changes_set_post(c, new, base, addr),
+{
+    let (w, b) = (words_of(c, base)[addr as int / 64], addr % 64);
+    assert(bit(words_of(c, base), addr as int) == pages_of(c, base).contains(addr as int));
+    assert(b < 64 && w >> b & 1 != 1 ==> w & 1u64 << b == 0) by (bit_vector);
+    assert forall|new: Changes| changed_change(c, new, addr, w | 1u64 << b) implies #[trigger] changes_set_post(
+        c,
+        new,
+        base,
+        addr,
+    ) by {
+        assert forall|a: int| 0 <= a < base.words.len() * 64 implies #[trigger] bit(words_of(new, base), a) == (a == addr
+            || bit(words_of(c, base), a)) by {
+            let (x, d) = (words_of(c, base)[a / 64], (a % 64) as u64);
+            assert(b < 64 && d < 64 ==> ((x | 1u64 << b) >> d & 1 == 1 <==> d == b || x >> d & 1 == 1)) by (bit_vector);
+        }
+        assert(pages_of(new, base) =~= pages_of(c, base).insert(addr as int));
+    }
+}
+
+/// Clearing the bit of a page in use in a changed word is what the contract of `Changes::clear` says.
+pub(super) proof fn clearing_a_changed_bit(c: Changes, base: Bitmap, addr: u64)
+    requires
+        changes_clear_pre(c, base, addr),
+    ensures
+        addr < base.pages,
+        words_of(c, base)[addr as int / 64] & 1u64 << (addr % 64) != 0,
+        forall|new: Changes|
+            changed_change(c, new, addr, words_of(c, base)[addr as int / 64] & !(1u64 << (addr % 64)))
+                ==> #[trigger] changes_clear_post(c, new, base, addr),
+{
+    let (w, b) = (words_of(c, base)[addr as int / 64], addr % 64);
+    assert(bit(words_of(c, base), addr as int));
+    assert(b < 64 && w >> b & 1 == 1 ==> w & 1u64 << b != 0) by (bit_vector);
+    assert forall|new: Changes| changed_change(c, new, addr, w & !(1u64 << b)) implies #[trigger] changes_clear_post(
+        c,
+        new,
+        base,
+        addr,
+    ) by {
+        assert forall|a: int| 0 <= a < base.words.len() * 64 implies #[trigger] bit(words_of(new, base), a) == (a != addr
+            && bit(words_of(c, base), a)) by {
+            let (x, d) = (words_of(c, base)[a / 64], (a % 64) as u64);
+            assert(b < 64 && d < 64 ==> ((x & !(1u64 << b)) >> d & 1 == 1 <==> d != b && x >> d & 1 == 1))
+                by (bit_vector);
+        }
+        assert(pages_of(new, base) =~= pages_of(c, base).remove(addr as int));
+    }
+}
+
+/// The pages of word `i` whose bit is set.
+spec fn word_pages(words: Seq<u64>, i: int) -> Set<int> {
+    vstd::set_lib::set_int_range(i * 64, i * 64 + 64).filter(|a: int| bit(words, a))
+}
+
+/// As many pages of a word are in use as `count_ones` says.
+proof fn word_pages_len(words: Seq<u64>, i: int)
+    requires
+        0 <= i < words.len(),
+    ensures
+        word_pages(words, i).len() == vstd::bits::nat_count_ones(words[i] as nat),
+{
+    let (w, upto) = (words[i], words.take(i + 1));
+    counting_ones(upto, 0);
+    assert(word_pages(words, i) =~= ones(upto, i * 64));
+    assert(w >> 0 == w) by (bit_vector);
+}
+
+/// With another word in place of word `i`, one that has no bit past the last page, the count changes by the bits
+/// of the two words, and the map is a valid one.
+pub(super) proof fn replacing_a_word(m: Bitmap, i: int, w: u64)
+    requires
+        inv(m),
+        0 <= i < m.words.len(),
+        forall|a: int| m.pages <= a < m.words.len() * 64 ==> !#[trigger] bit(m.words@.update(i, w), a),
+    ensures
+        ({
+            let (was, now) = (vstd::bits::nat_count_ones(m.words[i] as nat), vstd::bits::nat_count_ones(w as nat));
+            &&& was <= m.used && was <= 64 && now <= 64
+            &&& m.used - was + now <= m.pages
+            &&& forall|new: Bitmap| #[trigger] changed_word(m, new, (i * 64) as u64, w, m.used - was + now) ==> inv(new)
+        }),
+{
+    let (was, now) = (vstd::bits::nat_count_ones(m.words[i] as nat), vstd::bits::nat_count_ones(w as nat));
+    let words = m.words@.update(i, w);
+    let (old_pages, new_pages) = (in_use(m), set_bits(words, m.pages));
+    let rest = old_pages.filter(|a: int| a / 64 != i);
+    vstd::bits::lemma_unsigned_int_max_is_pow2_minus_1();
+    vstd::bits::lemma_nat_count_ones_bound(m.words[i] as nat, 64);
+    vstd::bits::lemma_nat_count_ones_bound(w as nat, 64);
+    word_pages_len(m.words@, i);
+    word_pages_len(words, i);
+    assert(old_pages =~= rest + word_pages(m.words@, i));
+    assert(new_pages =~= rest + word_pages(words, i));
+    vstd::set_lib::lemma_set_disjoint_lens(rest, word_pages(m.words@, i));
+    vstd::set_lib::lemma_set_disjoint_lens(rest, word_pages(words, i));
+    vstd::set_lib::lemma_int_range(0, m.pages as int);
+    vstd::set_lib::lemma_len_subset(new_pages, all_pages(m));
+}
+
+/// One turn of the loop of `apply`: the word is one of the map, the count can be kept, and the loop goes on.
+pub(super) proof fn applying(c: Changes, old: Bitmap, m: Bitmap, seq: Seq<(&usize, &u64)>, n: int)
+    requires
+        apply_inv(c, old, m, seq, n),
+        n < seq.len(),
+    ensures
+        ({
+            let (i, w) = (*seq[n].0, *seq[n].1);
+            let (was, now) = (vstd::bits::nat_count_ones(m.words[i as int] as nat), vstd::bits::nat_count_ones(w as nat));
+            &&& i < m.words.len()
+            &&& was <= m.used && was <= 64 && now <= 64
+            &&& m.used - was + now <= m.pages
+            &&& forall|new: Bitmap, next: int|
+                changed_word(m, new, (i * 64) as u64, w, m.used - was + now) && next == n + 1 ==> #[trigger] apply_inv(
+                    c,
+                    old,
+                    new,
+                    seq,
+                    next,
+                )
+        }),
+{
+    let (i, w) = (*seq[n].0, *seq[n].1);
+    let (was, now) = (vstd::bits::nat_count_ones(m.words[i as int] as nat), vstd::bits::nat_count_ones(w as nat));
+    assert(c.words@.contains_key(i) && words_of(c, old)[i as int] == w);
+    assert forall|a: int| m.pages <= a < m.words.len() * 64 implies !#[trigger] bit(m.words@.update(i as int, w), a) by {
+        assert(!bit(words_of(c, old), a));
+        assert(!bit(m.words@, a));
+    }
+    replacing_a_word(m, i as int, w);
+    assert forall|new: Bitmap| #[trigger] changed_word(m, new, (i * 64) as u64, w, m.used - was + now) implies apply_inv(
+        c,
+        old,
+        new,
+        seq,
+        n + 1,
+    ) by {
+        assert forall|j: int| 0 <= j < new.words.len() implies #[trigger] new.words[j] == if exists|k: int|
+            0 <= k < n + 1 && *(#[trigger] seq[k]).0 == j {
+            words_of(c, old)[j]
+        } else {
+            old.words[j]
+        } by {
+            if j == i {
+                assert(*seq[n].0 == j);
+            } else if exists|k: int| 0 <= k < n + 1 && *(#[trigger] seq[k]).0 == j {
+                let k = choose|k: int| 0 <= k < n + 1 && *(#[trigger] seq[k]).0 == j;
+                assert(k < n);
+            }
+        }
+    }
 }
 
 /// The limits of a run as numbers: 16 bits for the length less one, 48 bits for the address.
