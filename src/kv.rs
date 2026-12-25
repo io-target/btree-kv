@@ -372,6 +372,10 @@ fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
         lsn: u64_at(m, 16),
         prev_crc: u32_at(m, 24),
     };
+    // the first LSN is 1, and opening the log takes 1 from this one
+    if pos.lsn == 0 {
+        return None;
+    }
     Some((u64_at(m, 0), pos))
 }
 

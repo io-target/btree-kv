@@ -918,3 +918,18 @@ fn the_meta_of_a_checkpoint_round_trips() {
     assert_eq!(decode_meta(&m[..27]), None);
     assert_eq!(decode_meta(&[0; 29]), None);
 }
+
+#[test]
+fn a_checkpoint_that_starts_the_log_at_lsn_0_is_refused() {
+    let d = dev(24);
+    let s = create(&d);
+    // no checkpoint of the store says this: the first LSN is 1
+    let start = Position {
+        lsn: 0,
+        ..Position::START
+    };
+    block_on(s.tree.checkpoint(&encode_meta(0, start))).unwrap();
+    drop(s);
+    let r = block_on(Store::open(d, CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::NotAStore(_))));
+}
