@@ -284,6 +284,7 @@ fn runs_of(words: impl Iterator<Item = (u64, u64)>) -> Vec<u64> {
 ///
 /// A checkpoint builds its bitmap like this from the bitmap of the checkpoint before: the work and the memory follow
 /// what changed, not the size of the device.
+#[cfg_attr(feature = "verify", verus_verify)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Changes {
     /// The words that may differ from the base, by index, as they are in this bitmap.
@@ -291,22 +292,30 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    fn word<'a>(&'a mut self, base: &Bitmap, addr: u64) -> (&'a mut u64, u64) {
+    /// The word of page `addr` in this bitmap: its index, the word, and the bit of the page in it.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::word_pre(*self, *base, addr) ensures proof::word_post(*self, *base, addr, r)))]
+    fn word(&self, base: &Bitmap, addr: u64) -> (usize, u64, u64) {
         assert!(addr < base.pages, "page {addr} is not on the device");
         let i = (addr / 64) as usize;
-        (self.words.entry(i).or_insert(base.words[i]), 1 << (addr % 64))
+        (i, *self.words.get(&i).unwrap_or(&base.words[i]), 1 << (addr % 64))
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::changes_set_pre(*old(self), *base, addr) ensures proof::changes_set_post(*old(self), *final(self), *base, addr)))]
     pub fn set(&mut self, base: &Bitmap, addr: u64) {
-        let (word, bit) = self.word(base, addr);
-        assert!(*word & bit == 0, "page {addr} is in use");
-        *word |= bit;
+        #[cfg(feature = "verify")]
+        proof!(proof::setting_a_changed_bit(*self, *base, addr));
+        let (i, word, bit) = self.word(base, addr);
+        assert!(word & bit == 0, "page {addr} is in use");
+        self.words.insert(i, word | bit);
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::changes_clear_pre(*old(self), *base, addr) ensures proof::changes_clear_post(*old(self), *final(self), *base, addr)))]
     pub fn clear(&mut self, base: &Bitmap, addr: u64) {
-        let (word, bit) = self.word(base, addr);
-        assert!(*word & bit != 0, "page {addr} is not in use");
-        *word &= !bit;
+        #[cfg(feature = "verify")]
+        proof!(proof::clearing_a_changed_bit(*self, *base, addr));
+        let (i, word, bit) = self.word(base, addr);
+        assert!(word & bit != 0, "page {addr} is not in use");
+        self.words.insert(i, word & !bit);
     }
 
     /// Where this bitmap differs from its base: runs of pages, each as [`run`] packs it.
@@ -325,8 +334,12 @@ impl Changes {
     }
 
     /// Make the base this bitmap.
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::changes_inv(self, *old(base)) ensures proof::apply_post(self, *old(base), *final(base))))]
     pub fn apply(self, base: &mut Bitmap) {
-        for (i, w) in self.words {
+        #[cfg_attr(verus_only, verus_spec(words => invariant proof::apply_inv(self, *old(base), *base, words.seq(), words.index())))]
+        for (&i, &w) in self.words.iter() {
+            #[cfg(feature = "verify")]
+            proof!(proof::applying(self, *old(base), *base, words.seq(), words.index()));
             let word = &mut base.words[i];
             base.used = base.used - u64::from(word.count_ones()) + u64::from(w.count_ones());
             *word = w;
