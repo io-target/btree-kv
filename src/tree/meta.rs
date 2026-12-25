@@ -39,11 +39,20 @@ const BITS_HDR: usize = 32;
 pub const MAX_META: usize = 256;
 
 fn u32_at(p: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
+    u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
 }
 
 fn u64_at(p: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(p[at..at + 8].try_into().unwrap())
+    u64::from_le_bytes([
+        p[at],
+        p[at + 1],
+        p[at + 2],
+        p[at + 3],
+        p[at + 4],
+        p[at + 5],
+        p[at + 6],
+        p[at + 7],
+    ])
 }
 
 fn seal(p: &mut [u8]) -> u32 {
@@ -197,6 +206,13 @@ mod tests {
             delta_pages: 2,
             meta: b"caller meta".to_vec(),
         }
+    }
+
+    #[test]
+    fn numbers_are_little_endian() {
+        let p = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(u32_at(&p, 1), 0x0403_0201);
+        assert_eq!(u64_at(&p, 1), 0x0807_0605_0403_0201);
     }
 
     #[test]
