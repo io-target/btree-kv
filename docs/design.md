@@ -658,6 +658,7 @@ An LSN is the number of a record: 1, 2, 3, ...
 |---|---|
 | A unit is one device write, and its checksum covers header and records | A torn unit is simply not a unit |
 | `open` reads what is not a whole unit again before the log ends there | The next append writes over that place, so one bad read must not end the log. `Corrupt` if the header fits only the second time, or if it fits and the unit is whole the second time or its header differs. What is behind the header is not compared: in a torn unit it may never have been written, and may read differently each time |
+| If the log ends at a torn unit, the first `durable` clears its first block and syncs, before it writes | The next unit goes to the same place, with the same LSN and chain. If a crash tore that one too and kept only the blocks that the old unit had lost, and they hold the same bytes in both, the old unit would be whole again. `open` itself writes nothing: a store that it refuses is left as it was |
 | Each unit holds the first LSN it carries and the checksum of the unit before it | Replay follows this chain and stops at the first block that is not the next unit. Old bytes left in the ring can never be taken for it |
 | Every unit holds the log id | A log made by an earlier format of the same device is not replayed |
 | A unit never wraps around the ring's end | If it does not fit there, a pad unit fills the rest and the unit goes to block 0. So a unit is always one run of blocks |
@@ -674,7 +675,8 @@ One unit is written at a time. `durable` works like this:
    already durable?          -> return
    a write is in flight?     -> wait for it, look again
    else: take the waiting records, write them as one unit, sync, notify
-         (a pad unit before it is written and synced first)
+         (a pad unit before it is written and synced first;
+         before both, the header of a torn unit is cleared and synced)
 ```
 
 Records appended while a write is in flight wait and go out together in
@@ -713,6 +715,9 @@ log, and calls them.
 - Two runs append a unit that needs a pad, on a device with a write cache,
   and the power goes in each: whichever whole writes the two crashes
   keep, a record that a run did not find does not come back in the next one.
+- Two crashes tear the units of two runs at the same place, and the second
+  keeps only the block that the first one lost: the old record stays gone.
+- A pad unit that goes to the place of a torn unit is not cleared with it.
 - A small ring is written many times over, with releases and restarts in
   between: replay from the tail gives exactly the live records.
 - A position taken while a unit is being written does not skip that unit.
@@ -3610,7 +3615,8 @@ behavior of the model. A trace that it refuses is a bug in the code or in
 the model.
 
 ```text
-Store -> Taped -> SimDevice     Taped notes each write when it is called, and each sync that came back
+Store -> Taped -> SimDevice     Taped notes each write when it is called, and each sync that came back,
+                                but not the clear of a torn unit or the sync in open
   |        |
   test ----+--> trace --> TLC: is it a behavior of Kv?
   notes: a batch applied, a commit returned, a store opened
@@ -3633,19 +3639,13 @@ of `KvTrace.mistakes` goes into a real trace, such as a unit without its
 sync, and TLC must refuse it at the event that the line names.
 
 This is evidence, not proof: it speaks of these runs only. A trace does not
-show the blocks of a unit, a pad unit, a ring that wraps, what is in a page
-or a record, the checksum where replay starts, changes without a log
-record, what happens between the freeze and the first write of a
-checkpoint, or when the code calls `Wal::release`. The header of `KvTrace.tla`
-lists this.
+show the blocks of a unit, the clear of a torn one, a pad unit, a ring that
+wraps, the sync in `open`, what is in a page or a record, the checksum where
+replay starts, changes without a log record, what happens between the freeze
+and the first write of a checkpoint, or when the code calls `Wal::release`.
+The header of `KvTrace.tla` lists this.
 
 ### What the result does not say
-
-In one case that the model leaves out, the rules do not hold for the code:
-
-| Case | What can happen |
-|---|---|
-| A crash tears a unit, and the next one tears the unit written at the same place | If the blocks that the old unit lost hold the same bytes in the new one, and only they are kept, the old unit is whole again. Replay applies a batch that the run before did not have |
 
 | Not covered | Note |
 |---|---|
@@ -3653,7 +3653,7 @@ In one case that the model leaves out, the rules do not hold for the code:
 | A larger store | TLC looks at 3 batches, a ring of 2 units, 2 checkpoints and 2 crashes |
 | That a batch is applied and appended in one step | The model takes it from `Store::commit_with`, where no `.await` is between the two |
 | Page contents, leaf deltas, the bitmap | The pages of a checkpoint are one place on the device, and the tree is a list of batches |
-| Units of more than one block | Each unit takes one block, so none needs a pad |
+| Units of more than one block | Each unit takes one block, so none needs a pad, and no later unit can make a torn one whole |
 | Errors, bad reads, changes without a log record (`Store::apply_unlogged`, the checkpoint hook) | Not in this model. Its header lists all that is left out, and why |
 
 ## 47. Verus: a proof of the delta page decoders
