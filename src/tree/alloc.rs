@@ -137,8 +137,9 @@ impl Bitmap {
 
     /// Turn the bits of `len` pages from `addr` over. `false`: they are not all pages of the map, and nothing changed.
     pub fn toggle(&mut self, addr: u64, len: u64) -> bool {
-        let Some(end) = addr.checked_add(len).filter(|&end| end <= self.pages) else {
-            return false;
+        let end = match addr.checked_add(len) {
+            Some(end) if end <= self.pages => end,
+            _ => return false,
         };
         for a in addr..end {
             let (word, bit) = (&mut self.words[(a / 64) as usize], 1 << (a % 64));
