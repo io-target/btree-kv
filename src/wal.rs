@@ -128,6 +128,24 @@ impl Shape {
     fn unit_blocks(&self, bytes: usize) -> u64 {
         (HDR + bytes).div_ceil(self.bs) as u64
     }
+
+    /// Check the header in `b`, the first block of a unit of log `id` expected at `at`, and return how many blocks the
+    /// unit covers.
+    fn check_header(&self, id: u64, b: &[u8], at: Position) -> Option<u64> {
+        let (bytes, flags) = (u32_at(b, 28) as usize, u32_at(b, 36));
+        let ours = u32_at(b, 4) == MAGIC && u64_at(b, 8) == id;
+        let next = u64_at(b, 16) == at.lsn && u32_at(b, 32) == at.prev_crc;
+        if !ours || !next || bytes > self.max_unit {
+            return None;
+        }
+        let to_end = self.blocks - at.block;
+        if flags & PAD != 0 {
+            let empty = bytes == 0 && u32_at(b, 24) == 0;
+            return if empty { Some(to_end) } else { None };
+        }
+        let blocks = self.unit_blocks(bytes);
+        if blocks <= to_end { Some(blocks) } else { None }
+    }
 }
 
 impl State {
@@ -320,7 +338,7 @@ impl<D: Device> Wal<D> {
     async fn read_unit(&self, at: Position) -> Result<Option<(Unit, D::Buf)>> {
         let (r, mut buf) = self.dev.read_at(at.block, self.dev.alloc(self.shape.bs)).await;
         r.map_err(Error::Io)?;
-        let Some(blocks) = self.unit_blocks(buf.as_ref(), at) else {
+        let Some(blocks) = self.shape.check_header(self.id, buf.as_ref(), at) else {
             return Ok(None);
         };
         if blocks > 1 && u32_at(buf.as_ref(), 36) & PAD == 0 {
@@ -353,22 +371,6 @@ impl<D: Device> Wal<D> {
             last: at.lsn + records - 1,
         };
         Ok(Some((unit, buf)))
-    }
-
-    /// Check the header in the first block of a unit expected at `at`, and return how many blocks the unit covers.
-    fn unit_blocks(&self, b: &[u8], at: Position) -> Option<u64> {
-        let (bytes, flags) = (u32_at(b, 28) as usize, u32_at(b, 36));
-        let ours = u32_at(b, 4) == MAGIC && u64_at(b, 8) == self.id;
-        let next = u64_at(b, 16) == at.lsn && u32_at(b, 32) == at.prev_crc;
-        if !ours || !next || bytes > self.shape.max_unit {
-            return None;
-        }
-        let to_end = self.shape.blocks - at.block;
-        if flags & PAD != 0 {
-            return (bytes == 0 && u32_at(b, 24) == 0).then_some(to_end);
-        }
-        let blocks = self.shape.unit_blocks(bytes);
-        (blocks <= to_end).then_some(blocks)
     }
 
     // ------------------------------------------------------------ append
