@@ -345,6 +345,7 @@ fn errors_inside_map_to_what_a_caller_can_act_on() {
             Error::BatchTooLarge,
         ),
         (Error::from(wal::Error::BadDevice("x")), Error::BadConfig("x")),
+        (Error::from(wal::Error::Corrupt("x".into())), Error::Corrupt("x".into())),
         (
             Error::from(wal::Error::Io(crate::io::Error::Dead)),
             Error::Io(crate::io::Error::Dead),

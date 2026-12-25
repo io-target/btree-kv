@@ -53,6 +53,8 @@ pub enum Error {
     TooLarge { len: usize, max: usize },
     /// The device is too small or its blocks are too small for a log.
     BadDevice(&'static str),
+    /// Two reads of the same blocks do not agree on what is there.
+    Corrupt(String),
 }
 
 impl fmt::Display for Error {
@@ -62,6 +64,7 @@ impl fmt::Display for Error {
             Error::Full => f.write_str("the log is full"),
             Error::TooLarge { len, max } => write!(f, "record of {len} bytes, at most {max}"),
             Error::BadDevice(m) => write!(f, "bad log device: {m}"),
+            Error::Corrupt(m) => f.write_str(m),
         }
     }
 }
@@ -340,15 +343,36 @@ impl<D: Device> Wal<D> {
     }
 
     /// Read the unit that should start at `at`. `None`: what is there is not that unit, so the log ends here.
+    ///
+    /// The next append writes over the place where the log ends. So one bad read must not end it: if the header fits but
+    /// the unit is not whole, it is read again. It is an error if the unit is whole then, or if its header differs.
     async fn read_unit(&self, at: Position) -> Result<Option<(Unit, D::Buf)>> {
         let mut buf = self.read(at.block, self.shape.bs).await?;
         let Some(blocks) = self.shape.check_header(self.id, buf.as_ref(), at) else {
             return Ok(None);
         };
+        let mut same = true;
         if blocks > 1 && u32_at(buf.as_ref(), 36) & PAD == 0 {
-            buf = self.read(at.block, blocks as usize * self.shape.bs).await?;
+            let whole = self.read(at.block, blocks as usize * self.shape.bs).await?;
+            same = whole.as_ref()[..HDR] == buf.as_ref()[..HDR];
+            buf = whole;
         }
-        Ok(self.check_unit(buf.as_ref(), at, blocks).map(|unit| (unit, buf)))
+        if let Some(unit) = self.check_unit(buf.as_ref(), at, blocks) {
+            return Ok(Some((unit, buf)));
+        }
+        if same {
+            // only the header is compared: what is behind it in a torn unit may never have been written, and may give
+            // other bytes each time
+            let again = self.read(at.block, buf.as_ref().len()).await?;
+            let same = again.as_ref()[..HDR] == buf.as_ref()[..HDR];
+            if same && self.check_unit(again.as_ref(), at, blocks).is_none() {
+                return Ok(None);
+            }
+        }
+        Err(Error::Corrupt(format!(
+            "two reads of the log unit at block {} differ",
+            at.block
+        )))
     }
 
     /// Read `len` bytes from `block` on.
