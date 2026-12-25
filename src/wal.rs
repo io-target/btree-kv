@@ -17,7 +17,7 @@
 //! * Units are chained: each holds the checksum of the unit before it and the LSN it starts at. Replay follows the
 //!   chain and stops at the first block that is not the next unit. Old bytes in the ring can never be taken for it.
 //! * A unit never wraps around the end of the ring. If it does not fit there, a pad unit fills the rest and the unit
-//!   goes to block 0.
+//!   goes to block 0, once the pad unit is durable.
 //! * **Group commit.** One unit is written at a time. Records appended meanwhile wait and go out together in the next
 //!   unit.
 
@@ -597,6 +597,9 @@ impl<D: Device> Wal<D> {
                 .at
                 .block;
             self.dev.write_at(at, pad).await.0?;
+            // durable before its unit: a later run can write the same pad again, and an old unit that a crash kept
+            // without its pad would chain to that one
+            self.dev.sync().await?;
         }
         self.dev.write_at(unit.at.block, buf).await.0?;
         self.dev.sync().await

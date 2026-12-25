@@ -661,6 +661,7 @@ An LSN is the number of a record: 1, 2, 3, ...
 | Each unit holds the first LSN it carries and the checksum of the unit before it | Replay follows this chain and stops at the first block that is not the next unit. Old bytes left in the ring can never be taken for it |
 | Every unit holds the log id | A log made by an earlier format of the same device is not replayed |
 | A unit never wraps around the ring's end | If it does not fit there, a pad unit fills the rest and the unit goes to block 0. So a unit is always one run of blocks |
+| A pad unit is synced before the unit after it is written | Else a crash could lose the pad and keep the unit. The next run writes the same pad again, and after another crash replay could follow it into the old unit |
 | `append` fails with `Full` when the ring has no room | The caller makes a checkpoint and releases old units |
 | After a failed write the log takes nothing more | The caller must reopen |
 
@@ -673,6 +674,7 @@ One unit is written at a time. `durable` works like this:
    already durable?          -> return
    a write is in flight?     -> wait for it, look again
    else: take the waiting records, write them as one unit, sync, notify
+         (a pad unit before it is written and synced first)
 ```
 
 Records appended while a write is in flight wait and go out together in
@@ -708,6 +710,9 @@ log, and calls them.
 
 - A crash at each of the first 59 writes: replay gives a prefix of what
   was appended, with every durable record in it, and only whole records.
+- Two runs append a unit that needs a pad, on a device with a write cache,
+  and the power goes in each: whichever whole writes the two crashes
+  keep, a record that a run did not find does not come back in the next one.
 - A small ring is written many times over, with releases and restarts in
   between: replay from the tail gives exactly the live records.
 - A position taken while a unit is being written does not skip that unit.
@@ -3584,7 +3589,7 @@ In two cases that the model leaves out, the rules do not hold for the code:
 | Case | What can happen |
 |---|---|
 | The process dies, not the power | `Store::open` can read a log unit or a root slot that no sync covered, and does not sync it. A power loss later can take it away: a batch that `Store::durable` reports as durable, or the only checkpoint whose pages are still whole |
-| A crash loses a pad unit and keeps the unit after it | The next run writes the same pad again. After another crash, replay can follow it into the old unit and apply a batch that the run before did not have |
+| A crash tears a unit, and the next one tears the unit written at the same place | If the blocks that the old unit lost hold the same bytes in the new one, and only they are kept, the old unit is whole again. Replay applies a batch that the run before did not have |
 
 | Not covered | Note |
 |---|---|
