@@ -275,21 +275,29 @@ impl Layout {
 fn superblock(b: &mut [u8], cfg: Config, lay: Layout) {
     let block_size = b.len() as u32;
     b.fill(0);
-    b[4..8].copy_from_slice(&SB_MAGIC.to_le_bytes());
-    b[8..12].copy_from_slice(&SB_VERSION.to_le_bytes());
-    b[12..16].copy_from_slice(&(SB_LEN as u32).to_le_bytes());
-    b[16..24].copy_from_slice(&cfg.id.to_le_bytes());
-    b[24..32].copy_from_slice(&SB_COMPAT.to_le_bytes());
-    b[32..40].copy_from_slice(&SB_RO_COMPAT.to_le_bytes());
-    b[40..48].copy_from_slice(&SB_INCOMPAT.to_le_bytes());
-    b[48..52].copy_from_slice(&block_size.to_le_bytes());
-    b[52..56].copy_from_slice(&(cfg.page_size as u32).to_le_bytes());
-    b[56..64].copy_from_slice(&lay.log.0.to_le_bytes());
-    b[64..72].copy_from_slice(&lay.log.1.to_le_bytes());
-    b[72..80].copy_from_slice(&lay.tree.0.to_le_bytes());
+    put_u32(b, 4, SB_MAGIC);
+    put_u32(b, 8, SB_VERSION);
+    put_u32(b, 12, SB_LEN as u32);
+    put_u64(b, 16, cfg.id);
+    put_u64(b, 24, SB_COMPAT);
+    put_u64(b, 32, SB_RO_COMPAT);
+    put_u64(b, 40, SB_INCOMPAT);
+    put_u32(b, 48, block_size);
+    put_u32(b, 52, cfg.page_size as u32);
+    put_u64(b, 56, lay.log.0);
+    put_u64(b, 64, lay.log.1);
+    put_u64(b, 72, lay.tree.0);
     b[80] = SB_CRC32C;
     let crc = crc32c(0, &b[4..SB_LEN]);
-    b[0..4].copy_from_slice(&crc.to_le_bytes());
+    put_u32(b, 0, crc);
+}
+
+fn put_u32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, at, 4) ensures proof::u32_post(b, at, r)))]
