@@ -171,6 +171,43 @@ fn a_full_ring_refuses_and_a_release_makes_room() {
     assert_eq!(wal.append(rec(n, 3000)), Ok(n + 1));
 }
 
+/// What the proof of the room rule takes for granted about the state (`state_ok` in `proof.rs`).
+#[test]
+fn the_worst_case_always_fits_into_the_ring() {
+    for seed in 0..20 {
+        let wal = block_on(Wal::create(dev(256, seed), ID)).unwrap();
+        let sh = wal.shape;
+        assert!(
+            sh.bs >= 512 && HDR + sh.max_unit <= MAX_UNIT_BLOCKS as usize * sh.bs,
+            "{sh:?}"
+        );
+        let mut rng = Rng::new(seed);
+        let (mut full, mut most_groups) = (0, 0);
+        for n in 1..=2000 {
+            let len = match rng.below(20) {
+                0 => wal.max_record(),
+                _ => 8 + rng.below(3000) as usize,
+            };
+            let room = wal.check_room(len);
+            assert_eq!(wal.append(rec(n, len)).map(|_| ()), room);
+            if room.is_err() {
+                full += 1;
+            }
+            match rng.below(8) {
+                0 => block_on(wal.durable(wal.last_lsn())).unwrap(),
+                1 => wal.release(wal.position_after(wal.durable_lsn())),
+                _ => {}
+            }
+            let st = wal.st.borrow();
+            let worst: u64 = st.groups.iter().map(|g| 2 * wal.shape.unit_blocks(g.bytes)).sum();
+            assert!(st.used + worst <= wal.shape.blocks, "{} used, {worst} waiting", st.used);
+            assert!(st.groups.iter().all(|g| g.bytes <= wal.shape.max_unit));
+            most_groups = most_groups.max(st.groups.len());
+        }
+        assert!(full > 0 && most_groups > 1, "{full} times full, {most_groups} groups");
+    }
+}
+
 #[test]
 fn a_record_larger_than_a_unit_is_refused() {
     let wal = block_on(Wal::create(dev(1024, 1), ID)).unwrap();

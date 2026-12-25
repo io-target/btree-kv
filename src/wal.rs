@@ -26,10 +26,15 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 
+#[cfg(feature = "verify")]
+mod proof;
+
 const MAGIC: u32 = 0x5557_5442; // "BTWU"
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const HDR: usize = 40;
 const PAD: u32 = 1;
 /// Most blocks of one unit.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const MAX_UNIT_BLOCKS: u32 = 64;
 
 /// The number of a record: 1 for the first record ever appended, then counting up.
@@ -113,11 +118,13 @@ struct Shape {
 
 impl Shape {
     /// Largest record this log takes.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::shape_ok(self) ensures proof::max_record_post(self, r)))]
     fn max_record(&self) -> usize {
         self.max_unit - 4
     }
 
     /// Blocks of a unit that holds `bytes` bytes of records.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::unit_blocks_pre(self, bytes) ensures proof::unit_blocks_post(self, bytes, r)))]
     fn unit_blocks(&self, bytes: usize) -> u64 {
         (HDR + bytes).div_ceil(self.bs) as u64
     }
@@ -132,8 +139,10 @@ impl State {
 
     /// Blocks the waiting records need in the worst case (a pad before each unit), if a record joins that takes `len`
     /// bytes of its unit.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::needed_pre(self, shape, len) ensures proof::needed_post(self, shape, len, r)))]
     fn needed(&self, shape: &Shape, len: usize) -> u64 {
         let mut need = 0;
+        #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::summed(self, shape, len, it.index@, need)))]
         for g in self.groups.iter() {
             need += 2 * shape.unit_blocks(g.bytes);
         }
@@ -148,6 +157,7 @@ impl State {
     }
 
     /// Is there room for a record of `len` bytes?
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::check_room_pre(self, shape) ensures proof::check_room_post(self, shape, len, r)))]
     fn check_room(&self, shape: &Shape, len: usize) -> Result<()> {
         if len > shape.max_record() {
             return Err(Error::TooLarge {
