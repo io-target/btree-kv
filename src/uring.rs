@@ -504,7 +504,12 @@ impl UringDevice {
         let new = !ring.submission().is_empty();
         self.enters.set(self.enters.get() + u64::from(new));
         if wait && in_flight {
-            ring.submit_and_wait(1).map_err(io)?;
+            // a signal only ends the wait early: the requests go on
+            if let Err(e) = ring.submit_and_wait(1)
+                && e.kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(io(e));
+            }
         } else if new {
             // only new requests need the kernel: completions are read from memory the ring shares with it
             ring.submit().map_err(io)?;
@@ -531,7 +536,8 @@ impl UringDevice {
     }
 
     /// Block until a request completes, and wake the task that waits for it. For an executor that sleeps until a
-    /// waker fires: call this when no task is ready to run. It returns at once if nothing is in flight.
+    /// waker fires: call this when no task is ready to run. It returns at once if nothing is in flight, and early if a
+    /// signal arrives.
     pub fn wait(&self) -> Result<()> {
         self.drive(true)
     }
@@ -1011,6 +1017,45 @@ mod tests {
         let before = d.kernel_calls();
         assert_eq!(block_on(d.write_at(20, filled(9, 4096))).0, Ok(()));
         assert_eq!(d.kernel_calls(), before + 1);
+    }
+
+    #[test]
+    fn a_signal_does_not_fail_a_wait() {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // a read from an empty pipe stays in flight until the test writes to it
+        let tmp = Temp::new("signal");
+        let made = std::process::Command::new("mkfifo").arg(&tmp.0).status().unwrap();
+        assert!(made.success());
+        let d = UringDevice::open(&tmp.0, 4096, 64).unwrap();
+        let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+        // the second poll hands the request over: with nothing to submit, the kernel reports the signal
+        for _ in 0..2 {
+            assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+        }
+        let mut pipe = &d.file;
+        // SAFETY: the handler does nothing, and no other test uses this signal.
+        unsafe { libc::signal(libc::SIGUSR1, ignore as *const () as libc::sighandler_t) };
+        // SAFETY: a call without arguments that cannot fail. As a number, because on musl it is a pointer, not `Send`.
+        let waiting = unsafe { libc::pthread_self() } as usize;
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                // SAFETY: the scope keeps the thread alive until this one has ended.
+                assert_eq!(
+                    unsafe { libc::pthread_kill(waiting as libc::pthread_t, libc::SIGUSR1) },
+                    0
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::io::Write::write_all(&mut pipe, &[7; 4096]).unwrap();
+            });
+            let (r, buf) = loop {
+                if let Some(done) = crate::io::sim::poll_once(read.as_mut()) {
+                    break done;
+                }
+                d.wait().unwrap();
+            };
+            assert_eq!((r, buf.as_ref()), (Ok(()), &[7; 4096][..]));
+        });
     }
 
     #[test]
