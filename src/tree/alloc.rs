@@ -41,18 +41,26 @@ impl PartialEq for Bitmap {
 impl Eq for Bitmap {}
 
 /// Longest run of pages one entry of a change list names.
+#[cfg_attr(feature = "verify", verus_spec)]
 const MAX_RUN: u64 = 1 << 16;
-const RUN_ADDR: u64 = (1 << 48) - 1;
+#[cfg_attr(feature = "verify", verus_spec)]
+const RUN_ADDR: u64 = u64::MAX >> 16;
 
 /// A run of `len` pages from `addr` as the 8 bytes of a change list: the address in the low 48 bits, the length
 /// less one above them.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::run_pre(addr, len) ensures proof::run_post(addr, len, r)))]
 fn run(addr: u64, len: u64) -> u64 {
+    #[cfg(feature = "verify")]
+    proof!(proof::packing(addr, len));
     debug_assert!(addr <= RUN_ADDR && (1..=MAX_RUN).contains(&len));
     addr | (len - 1) << 48
 }
 
 /// The address and the length that [`run`] packed.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::unpack_run_post(run, r)))]
 pub(crate) fn unpack_run(run: u64) -> (u64, u64) {
+    #[cfg(feature = "verify")]
+    proof!(proof::unpacking(run));
     (run & RUN_ADDR, (run >> 48) + 1)
 }
 
@@ -138,11 +146,16 @@ impl Bitmap {
     }
 
     /// Turn the bits of `len` pages from `addr` over. `false`: they are not all pages of the map, and nothing changed.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(*old(self)) ensures proof::toggle_post(*old(self), *final(self), addr, len, r)))]
     pub fn toggle(&mut self, addr: u64, len: u64) -> bool {
-        let Some(end) = addr.checked_add(len).filter(|&end| end <= self.pages) else {
-            return false;
+        let end = match addr.checked_add(len) {
+            Some(end) if end <= self.pages => end,
+            _ => return false,
         };
+        #[cfg_attr(verus_only, verus_spec(invariant proof::toggle_inv(*old(self), *self, addr, a, end)))]
         for a in addr..end {
+            #[cfg(feature = "verify")]
+            proof!(proof::flipping_a_bit(*self, a));
             let (word, bit) = (&mut self.words[(a / 64) as usize], 1 << (a % 64));
             *word ^= bit;
             if *word & bit == 0 {
