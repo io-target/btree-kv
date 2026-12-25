@@ -16,7 +16,7 @@ pub(crate) struct Bitmap {
     hint: u64,
     /// The words that changed since [`Bitmap::take_changed`], each once, and a mark for each word that is in the
     /// list (one bit per word).
-    changed: Vec<u32>,
+    changed: Vec<usize>,
     marks: Vec<u64>,
 }
 
@@ -64,7 +64,7 @@ impl Bitmap {
         let (mark, bit) = (&mut self.marks[i / 64], 1 << (i % 64));
         if *mark & bit == 0 {
             *mark |= bit;
-            self.changed.push(i as u32);
+            self.changed.push(i);
         }
     }
 
@@ -73,8 +73,8 @@ impl Bitmap {
     pub fn take_changed(&mut self) -> Changes {
         let mut words = BTreeMap::new();
         for i in std::mem::take(&mut self.changed) {
-            self.marks[i as usize / 64] &= !(1 << (i % 64));
-            words.insert(i, self.words[i as usize]);
+            self.marks[i / 64] &= !(1 << (i % 64));
+            words.insert(i, self.words[i]);
         }
         Changes { words }
     }
@@ -221,14 +221,14 @@ fn runs_of(words: impl Iterator<Item = (u64, u64)>) -> Vec<u64> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Changes {
     /// The words that may differ from the base, by index, as they are in this bitmap.
-    words: BTreeMap<u32, u64>,
+    words: BTreeMap<usize, u64>,
 }
 
 impl Changes {
     fn word<'a>(&'a mut self, base: &Bitmap, addr: u64) -> (&'a mut u64, u64) {
         assert!(addr < base.pages, "page {addr} is not on the device");
         let i = (addr / 64) as usize;
-        (self.words.entry(i as u32).or_insert(base.words[i]), 1 << (addr % 64))
+        (self.words.entry(i).or_insert(base.words[i]), 1 << (addr % 64))
     }
 
     pub fn set(&mut self, base: &Bitmap, addr: u64) {
@@ -246,14 +246,14 @@ impl Changes {
     /// Where this bitmap differs from its base: runs of pages, each as [`run`] packs it.
     pub fn runs(&self, base: &Bitmap) -> Vec<u64> {
         let words = self.words.iter();
-        runs_of(words.map(|(&i, &w)| (u64::from(i), w ^ base.words[i as usize])))
+        runs_of(words.map(|(&i, &w)| (i as u64, w ^ base.words[i])))
     }
 
     /// The whole bitmap as bytes, for the device.
     pub fn to_bytes(&self, base: &Bitmap) -> Vec<u8> {
         let mut bytes = base.to_bytes();
         for (&i, w) in &self.words {
-            bytes[i as usize * 8..][..8].copy_from_slice(&w.to_le_bytes());
+            bytes[i * 8..][..8].copy_from_slice(&w.to_le_bytes());
         }
         bytes
     }
@@ -261,7 +261,7 @@ impl Changes {
     /// Make the base this bitmap.
     pub fn apply(self, base: &mut Bitmap) {
         for (i, w) in self.words {
-            let word = &mut base.words[i as usize];
+            let word = &mut base.words[i];
             base.used = base.used - u64::from(word.count_ones()) + u64::from(w.count_ones());
             *word = w;
         }
@@ -350,6 +350,16 @@ mod tests {
                 assert_eq!(map, saved);
             }
         }
+    }
+
+    #[test]
+    fn words_2_to_the_32_apart_are_noted_as_two() {
+        // the marks alone, without the 32 GiB of words: the kernel gives memory only to the marks that are set
+        let mut m = Bitmap::new(0);
+        m.marks = vec![0; (1 << 26) + 1];
+        m.mark(0);
+        m.mark(1 << 32);
+        assert_ne!(m.changed[0], m.changed[1]);
     }
 
     #[test]
