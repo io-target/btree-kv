@@ -92,3 +92,20 @@ for test in $tests; do
     done
     printf 'accepted by the model: %s traces of %s\n' "$count" "$test"
 done
+
+# each change goes into the last trace of this test, which has everything in it: commits, checkpoints, a crash, an open
+tape=$tmp/traces/a_crash_at_any_write_keeps_every_acknowledged_commit/KvTape.tla
+cut_trace "$tape" "$(grep -c '^<<$' "$tape")" >"$tmp/good"
+while IFS=$'\t' read -r event edit || [[ -n $event ]]; do
+    if [[ $event == '#'* ]]; then
+        what=${event#\# }
+        continue
+    fi
+    sed "$edit" "$tmp/good" >"$tmp/bad"
+    ! cmp -s "$tmp/good" "$tmp/bad" || die "$trace.mistakes: this changes nothing in the trace: $edit"
+    replay "$tmp/replay" <"$tmp/bad"
+    ! grep -q '^<<"accepted"' <<<"$out" || die "the model accepts this changed trace: $what"
+    at=$(refused_at "$tmp/bad")
+    [[ $at == "<<\"$event\""* ]] || die "this changed trace is not refused at $event but at $at: $what"
+    printf 'changed trace refused at %s: %s\n' "$at" "$what"
+done <"$trace.mistakes"
