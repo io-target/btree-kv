@@ -971,3 +971,23 @@ fn a_checkpoint_that_starts_the_log_near_the_last_lsn_is_refused() {
     let r = block_on(Store::open(d, CFG, |_, _| {}));
     assert!(matches!(r, Err(Error::NotAStore(_))));
 }
+
+#[test]
+fn a_checkpoint_ahead_of_the_log_is_refused() {
+    let d = dev(25);
+    let s = create(&d);
+    for n in 1..=3 {
+        let mut b = s.batch(&[]);
+        b.put(&key(n), b"v");
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+    }
+    block_on(s.tree.checkpoint(&encode_meta(3, Position::START))).unwrap();
+    drop(s);
+    let s = open(&d);
+    assert_eq!(s.last_lsn(), 3, "the last record of the log is in the checkpoint");
+    // no checkpoint of the store says this: the next commit would get LSN 4, and the open after it would skip it
+    block_on(s.tree.checkpoint(&encode_meta(4, Position::START))).unwrap();
+    drop(s);
+    let r = block_on(Store::open(d, CFG, |_, _| panic!("nothing to replay")));
+    assert!(matches!(r, Err(Error::Corrupt(_))));
+}

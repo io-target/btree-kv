@@ -306,7 +306,9 @@ flowchart TD
     same -- yes --> slot["Tree::open: the valid root slot<br/>with the greater number"]
     slot --> meta["its meta: L, and the position<br/>where replay starts"]
     meta --> log["Wal::open: read units from that position,<br/>following the chain of unit checksums,<br/>until a block is not the next unit"]
-    log --> rec{"a record<br/>with LSN > L?"}
+    log --> ahead{"the log ends before L?"}
+    ahead -- yes --> corrupt([Corrupt])
+    ahead -- no --> rec{"a record<br/>with LSN > L?"}
     rec -- yes --> redo["decode -> replay(lsn, payload)<br/>-> tree.apply"]
     redo --> rec
     rec -- no more --> ready([the store, as it was at the last durable commit])

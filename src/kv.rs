@@ -517,6 +517,13 @@ impl<D: Device + Clone> Store<D> {
             }
         };
         let wal = Wal::open(log_dev, cfg.id, start, keep).await?;
+        // new batches would get LSNs the checkpoint claims to hold, and the next open would skip them
+        if ckpt > wal.last_lsn() {
+            return Err(Error::Corrupt(format!(
+                "the checkpoint holds batch {ckpt}, but the log ends at {}",
+                wal.last_lsn()
+            )));
+        }
         for (lsn, rec) in &records {
             let (payload, ops) = crate::tree::decode(rec).map_err(in_log)?;
             replay(*lsn, payload);

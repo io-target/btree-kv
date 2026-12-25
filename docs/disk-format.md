@@ -445,6 +445,10 @@ to write a greater one fails, and the one before it stays. Because of
 group commit the unit at the position may also hold records at or below
 `lsn`. Replay skips them: it applies only records with a greater LSN.
 
+The log is durable up to `lsn` before the slot is written, so only damage
+can make `lsn` greater than the last LSN of the log. Open then fails with
+`Corrupt`: new batches would get LSNs that the next replay skips.
+
 #### 5.1.3 Use cases
 
 | Case | What happens |
