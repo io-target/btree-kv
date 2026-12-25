@@ -354,7 +354,7 @@ impl<D: Device> Wal<D> {
             r.map_err(Error::Io)?;
             buf = whole;
             // a device can give other bytes this time: `bytes` must still fit the buffer
-            if self.unit_blocks(buf.as_ref(), at) != Some(blocks) {
+            if self.shape.check_header(self.id, buf.as_ref(), at) != Some(blocks) {
                 return Ok(None);
             }
         }
