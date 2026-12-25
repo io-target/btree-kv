@@ -29,8 +29,9 @@ Never create a `GLOSSARY.md` at the repo root. When `/domain-modeling`
 settles a new term, add a row to the right table of `docs/glossary.md`,
 with its `design.md` section.
 
-A new decision goes into `docs/plan.md` (and `docs/design.md` when the
-code changes), as `CLAUDE.md` says: docs move with the code. Write a file
+A new decision goes into `docs/plan.md`. `docs/design.md` is not changed
+in each commit, as `CLAUDE.md` says: it catches up in a docs commit of
+its own. Write a file
 in `docs/adr/` only when the project owner asks for one.
 
 ## Use the glossary's vocabulary

@@ -394,7 +394,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | Unsafe | Forbidden in the crate without the feature `uring`; with it, allowed only in the module `uring`. `tests/budget.rs` allows it for its counting allocator |
 | Dependencies | Few and small: `crc32c`; `bytes`, `io-uring`, `libc` and `vstd` (for the proofs) only behind features |
 | License | MIT OR Apache-2.0, as the ioutgt project |
-| Docs | This plan, then `docs/design.md`, updated in the same commit as each design change |
+| Docs | This plan, changed with each decision; then `docs/design.md`, which catches up in docs commits of its own |
 
 ## 9. Not in this plan
 
