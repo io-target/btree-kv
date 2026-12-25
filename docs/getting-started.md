@@ -181,7 +181,7 @@ before `commit` returns.
 | Error | Meaning | What to do |
 |---|---|---|
 | `Corrupt(..)` from a read | A page failed its checks | That call fails; other pages keep working |
-| `Corrupt(..)` from `open` | A checkpoint or the log is damaged; the store does not open | Restore the device from a copy |
+| `Corrupt(..)` from `open` | A checkpoint or the log is damaged; the store does not open | Open again: one bad read of the log gives this too. If it stays, restore the device from a copy |
 | `Poisoned` | A device write failed earlier | Open the store again |
 | `KeyTooLong { .. }`, `EntryTooLarge { .. }` | Over the limits above | Split the value |
 | `BatchTooLarge` | The batch touches too many pages, or is larger than one log unit; nothing changed | A smaller batch |

@@ -270,6 +270,7 @@ about what a record means.
 | Rule | Why |
 |---|---|
 | One unit is one device write | A torn unit fails its checksum: it is simply not a unit |
+| What is not a whole unit is read again before the log ends there | A header that fits only the second time was a bad read: the open fails. If it fits both times, and the unit is still not whole, with the same header: a torn unit. Whole, or another header: a bad read of a unit that may be good, so the open fails, and nothing is written over it. What is behind the header is not compared: in a torn unit it may never have been written, and may read differently each time |
 | Units are chained by `first lsn` and `prev crc` | Replay stops at the first block that is not the next unit. Old bytes left in the ring are never taken for it |
 | A unit never wraps round the end of the ring | Reading needs no second I/O |
 | A **pad unit** fills the rest of the ring when the next unit does not fit | `records` and `bytes` are 0; `first lsn` is the LSN of the next record. Only its first block is written. The next unit goes to block 0 and chains to the pad |
@@ -332,7 +333,7 @@ There is no checksum and no magic: the unit's checksum covers it.
 | 40 commits at once | Records that arrive while a unit is being written go out together in the next unit: group commit |
 | Checkpoint done | `release(position)`: units before it are free. Nothing is written |
 | `Store::create` | Block 0 of the ring is written with zeroes and `sync`, before the tree and the superblock. A unit of an earlier store with the same id can then never be read as the first one; every later unit must carry the checksum of the one before |
-| Restart | Read the unit at the stored position; check magic, id, `first lsn`, `prev crc`, checksum; deliver its records; go to the next unit; stop at the first mismatch |
+| Restart | Read the unit at the stored position; check magic, id, `first lsn`, `prev crc`, checksum; deliver its records; go to the next unit; stop at the first mismatch, or fail if a second read shows that the first was bad |
 | Crash in the middle of a unit write | Its checksum fails. Replay ends at the unit before: a prefix of what was appended |
 | Recovery | Each record with an LSN above the checkpoint's is decoded as a batch and applied through the same `apply` as a live commit |
 | A caller's allocator | Its "blocks taken, blocks freed" travel as the payload of the batch and come back at replay |
