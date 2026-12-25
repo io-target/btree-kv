@@ -940,7 +940,7 @@ fn a_checkpoint_that_starts_the_log_near_the_last_lsn_is_refused() {
     let s = create(&d);
     let start_at = |s: &Store<Dev>, lsn| {
         let start = Position { lsn, ..Position::START };
-        block_on(s.tree.checkpoint(&encode_meta(0, start))).unwrap();
+        block_on(s.tree.checkpoint(&encode_meta(lsn - 1, start))).unwrap();
     };
     // the highest start that is taken leaves LSNs for the commits after it
     start_at(&s, MAX_START_LSN);
@@ -989,5 +989,33 @@ fn a_checkpoint_ahead_of_the_log_is_refused() {
     block_on(s.tree.checkpoint(&encode_meta(4, Position::START))).unwrap();
     drop(s);
     let r = block_on(Store::open(d, CFG, |_, _| panic!("nothing to replay")));
+    assert!(matches!(r, Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn a_checkpoint_that_starts_the_log_after_its_next_batch_is_refused() {
+    let d = dev(26);
+    let s = create(&d);
+    let commit = |s: &Store<Dev>, n| {
+        let mut b = s.batch(&[]);
+        b.put(&key(n), b"v");
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+    };
+    commit(&s, 1);
+    let next = s.wal.position_after(1);
+    // replay may start right after the checkpoint
+    block_on(s.tree.checkpoint(&encode_meta(1, next))).unwrap();
+    commit(&s, 2);
+    let late = s.wal.position_after(2);
+    commit(&s, 3);
+    drop(s);
+    let s = open(&d);
+    for n in 1..=3 {
+        assert_eq!(block_on(s.get(&key(n))).unwrap().as_deref(), Some(&b"v"[..]));
+    }
+    // no checkpoint of the store says this: batch 2 would be in neither the tree nor the replay
+    block_on(s.tree.checkpoint(&encode_meta(1, late))).unwrap();
+    drop(s);
+    let r = block_on(Store::open(d, CFG, |_, _| {}));
     assert!(matches!(r, Err(Error::Corrupt(_))));
 }
