@@ -325,7 +325,11 @@ pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
             Some(word) => u64::from_be_bytes(bytes(word, 0)) & !(u64::MAX >> (8 * len)),
             None => head(&p[at..at + len]),
         };
-        match have.cmp(&want).then_with(|| p[at..at + len].cmp(k)) {
+        let order = match have.cmp(&want) {
+            Ordering::Equal => p[at..at + len].cmp(k),
+            decided => decided,
+        };
+        match order {
             Ordering::Equal => return Ok(mid),
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
