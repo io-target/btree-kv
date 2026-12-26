@@ -233,9 +233,68 @@ pub open spec fn shared_inv(a: Seq<u8>, b: Seq<u8>, n: usize) -> bool {
     n <= a.len() && n <= b.len() && a.take(n as int) =~= b.take(n as int)
 }
 
+/// The header is right and the entries are as `valid_page` says: what a search needs. An interior page may be empty
+/// here, as one is before its first entry.
+pub open spec fn sorted_page(p: Seq<u8>) -> bool {
+    header_ok(p) && entries_ok(p, nslots_of(p))
+}
+
 /// `k` starts with the bytes of `pre`.
 pub open spec fn begins(k: Seq<u8>, pre: Seq<u8>) -> bool {
     pre.len() <= k.len() && forall|i: int| 0 <= i < pre.len() ==> pre[i] == k[i]
+}
+
+/// `i` is the place of `k` among the keys of the page: every key before it is below `k`, every key after it is above.
+/// `found`: the key at `i` is `k`; else that one is above `k` too.
+pub open spec fn place(p: Seq<u8>, k: Seq<u8>, i: int, found: bool) -> bool {
+    &&& 0 <= i <= nslots_of(p)
+    &&& found ==> i < nslots_of(p) && key_of(p, i) == k
+    &&& forall|j: int| 0 <= j < i ==> below(#[trigger] key_of(p, j), k)
+    &&& forall|j: int|
+        i + (if found { 1int } else { 0int }) <= j < nslots_of(p) ==> below(k, #[trigger] key_of(p, j))
+}
+
+/// The contract of `search`.
+pub open spec fn search_post(p: &[u8], k: &[u8], r: Result<usize, usize>) -> bool {
+    match r {
+        Ok(i) => place(p@, k@, i as int, true),
+        Err(i) => place(p@, k@, i as int, false),
+    }
+}
+
+/// The contract of `route`: the last entry whose key is not above `k`, or entry 0.
+pub open spec fn route_post(p: &[u8], k: &[u8], r: usize) -> bool {
+    &&& r < nslots_of(p@) || r == 0
+    &&& forall|j: int| 0 <= j < r ==> below(#[trigger] key_of(p@, j), k@)
+    &&& r > 0 ==> key_of(p@, r as int) == k@ || below(key_of(p@, r as int), k@)
+    &&& forall|j: int| r < j < nslots_of(p@) ==> below(k@, #[trigger] key_of(p@, j))
+}
+
+/// What a search leaves out: from entry `first` on, every key (without the prefix of the page) starts with the first
+/// `cut` bytes of `k`. Said of the second and the last key only; `left_out` says it of all between.
+pub open spec fn cut_of(p: Seq<u8>, k: Seq<u8>, first: int, cut: int) -> bool {
+    ||| first == 0 && cut == 0
+    ||| {
+        &&& first == 1 && nslots_of(p) >= 3
+        &&& entry_ok(p, 1) && 0 < cut <= suffix_of(p, 1).len() && cut <= suffix_of(p, nslots_of(p) - 1).len()
+        &&& suffix_of(p, 1).take(cut) == suffix_of(p, nslots_of(p) - 1).take(cut)
+        &&& begins(k, suffix_of(p, 1).take(cut))
+    }
+}
+
+/// The contract of `shared_start`.
+pub open spec fn shared_start_post(p: &[u8], k: &[u8], r: (usize, usize)) -> bool {
+    cut_of(p@, k@, r.0 as int, r.1 as int)
+}
+
+/// What holds in the loop of `search`, where `k` is the key without the prefix of the page: the keys of `first..lo`
+/// are below `k`, those from `hi` on are above, and so is that of entry 0 if it was left out and `lo` has moved.
+#[verifier::opaque]
+pub open spec fn sorted_around(p: Seq<u8>, k: Seq<u8>, first: usize, lo: usize, hi: usize) -> bool {
+    &&& first <= 1 && first <= lo <= hi <= nslots_of(p)
+    &&& forall|j: int| first <= j < lo ==> below(#[trigger] suffix_of(p, j), k)
+    &&& forall|j: int| hi <= j < nslots_of(p) ==> below(k, #[trigger] suffix_of(p, j))
+    &&& first == 1 && lo > 1 ==> below(suffix_of(p, 0), k)
 }
 
 /// Two slices that are the same in their first `j` bytes order as what comes after those does.
@@ -470,6 +529,273 @@ proof fn masked(w: Seq<u8>, len: usize)
             t6 == if len > 6 { w6 } else { 0u8 },
             t7 == 0u8,
     ;
+}
+
+/// `place`, of a page without its prefix and of a key without it.
+#[verifier::opaque]
+pub open spec fn place_cut(p: Seq<u8>, k: Seq<u8>, i: int, found: bool) -> bool {
+    &&& 0 <= i <= nslots_of(p)
+    &&& found ==> i < nslots_of(p) && suffix_of(p, i) == k
+    &&& forall|j: int| 0 <= j < i ==> below(#[trigger] suffix_of(p, j), k)
+    &&& forall|j: int|
+        i + (if found { 1int } else { 0int }) <= j < nslots_of(p) ==> below(k, #[trigger] suffix_of(p, j))
+}
+
+/// What `search` returns after its loop, where `rest` is `k` without the prefix of the page. If the first key was
+/// left out and no key but it can be below `k`, the order of `k` and the first key decides.
+pub open spec fn search_ended(p: Seq<u8>, k: Seq<u8>, rest: Seq<u8>, first: usize, lo: usize) -> bool {
+    if first == 1 && lo == 1 {
+        match order(rest, suffix_of(p, 0)) {
+            core::cmp::Ordering::Equal => place(p, k, 0, true),
+            core::cmp::Ordering::Less => place(p, k, 0, false),
+            core::cmp::Ordering::Greater => place(p, k, 1, false),
+        }
+    } else {
+        place(p, k, lo as int, false)
+    }
+}
+
+/// What `search` knows from its first line on. A key that does not start with the prefix of the page is below all
+/// its keys or above all of them. For one that does, with `rest` for what comes after the prefix: the loop may
+/// start, with the first key left out or not; the place of `rest` among the keys without the prefix is the place of
+/// the key; and when `lo` has met `hi`, the search has ended.
+pub open spec fn search_begun(p: Seq<u8>, k: Seq<u8>) -> bool {
+    let (pre, n) = (prefix_of(p), nslots_of(p));
+    let rest = k.skip(pre.len() as int);
+    &&& !begins(k, pre) ==> place(p, k, if order(k, pre) == core::cmp::Ordering::Less { 0 } else { n }, false)
+    &&& begins(k, pre) ==> {
+        &&& sorted_around(p, rest, 0, 0, n as usize)
+        &&& n >= 3 ==> sorted_around(p, rest, 1, 1, n as usize)
+        &&& forall|i: int| #[trigger] place_cut(p, rest, i, true) ==> place(p, k, i, true)
+        &&& forall|first: usize, lo: usize, hi: usize| #[trigger]
+            sorted_around(p, rest, first, lo, hi) && lo >= hi ==> search_ended(p, k, rest, first, lo)
+    }
+}
+
+/// The place of `rest` among the keys without the prefix is the place of the key that is the prefix and `rest`.
+proof fn place_with_prefix(p: Seq<u8>, k: Seq<u8>, i: int, found: bool)
+    requires
+        begins(k, prefix_of(p)),
+        place_cut(p, k.skip(prefix_of(p).len() as int), i, found),
+    ensures
+        place(p, k, i, found),
+{
+    reveal(place_cut);
+    let pre = prefix_of(p);
+    let rest = k.skip(pre.len() as int);
+    assert(k =~= pre + rest);
+    assert forall|j: int| 0 <= j < nslots_of(p) implies order(k, #[trigger] key_of(p, j)) == order(
+        rest,
+        suffix_of(p, j),
+    ) && order(key_of(p, j), k) == order(suffix_of(p, j), rest) by {
+        assert(key_of(p, j).skip(pre.len() as int) =~= suffix_of(p, j));
+        order_skips(k, key_of(p, j), pre.len() as int);
+        order_skips(key_of(p, j), k, pre.len() as int);
+    }
+}
+
+/// When `lo` has met `hi`, the search has ended.
+proof fn search_ends(p: Seq<u8>, k: Seq<u8>, first: usize, lo: usize, hi: usize)
+    requires
+        begins(k, prefix_of(p)),
+        sorted_around(p, k.skip(prefix_of(p).len() as int), first, lo, hi),
+        lo >= hi,
+    ensures
+        search_ended(p, k, k.skip(prefix_of(p).len() as int), first, lo),
+{
+    reveal(place_cut);
+    reveal(sorted_around);
+    let rest = k.skip(prefix_of(p).len() as int);
+    if first == 1 && lo == 1 {
+        order_equal(rest, suffix_of(p, 0));
+        order_flips(rest, suffix_of(p, 0));
+        match order(rest, suffix_of(p, 0)) {
+            core::cmp::Ordering::Equal => place_with_prefix(p, k, 0, true),
+            core::cmp::Ordering::Less => place_with_prefix(p, k, 0, false),
+            core::cmp::Ordering::Greater => place_with_prefix(p, k, 1, false),
+        }
+    } else {
+        place_with_prefix(p, k, lo as int, false);
+    }
+}
+
+/// The hint at the top of `search`.
+pub proof fn search_begins(p: Seq<u8>, k: Seq<u8>)
+    requires
+        sorted_page(p),
+    ensures
+        search_begun(p, k),
+{
+    let (pre, n) = (prefix_of(p), nslots_of(p));
+    let rest = k.skip(pre.len() as int);
+    if !begins(k, pre) {
+        assert forall|j: int| 0 <= j < n implies order(k, #[trigger] key_of(p, j)) == order(k, pre) by {
+            outside(k, pre, suffix_of(p, j));
+        }
+        assert forall|j: int| 0 <= j < n && order(k, pre) != core::cmp::Ordering::Less implies below(
+            #[trigger] key_of(p, j),
+            k,
+        ) by {
+            outside(k, pre, suffix_of(p, j));
+            order_flips(k, key_of(p, j));
+        }
+    } else {
+        assert(sorted_around(p, rest, 0, 0, n as usize) && (n >= 3 ==> sorted_around(p, rest, 1, 1, n as usize))) by {
+            reveal(sorted_around);
+        }
+        assert forall|i: int| #[trigger] place_cut(p, rest, i, true) implies place(p, k, i, true) by {
+            place_with_prefix(p, k, i, true);
+        }
+        assert forall|first: usize, lo: usize, hi: usize| #[trigger]
+            sorted_around(p, rest, first, lo, hi) && lo >= hi implies search_ended(p, k, rest, first, lo) by {
+            search_ends(p, k, first, lo, hi);
+        }
+    }
+}
+
+/// What one step of `search` knows about entry `mid`, where `k` is the key without the prefix of the page: where
+/// its key is, that the number it reads there is the `head` of that key without the first `cut` bytes, and that the
+/// order of the two keys without those bytes moves `lo` or `hi` rightly, or finds the key.
+pub open spec fn search_stepped(
+    p: Seq<u8>,
+    k: Seq<u8>,
+    first: usize,
+    cut: usize,
+    lo: usize,
+    hi: usize,
+    mid: usize,
+) -> bool {
+    let off = slot_of(p, mid as int);
+    let at = off + cut + if is_leaf_of(p) { 4int } else { 2int };
+    let len = u16_in(p, off) - cut;
+    let (have, want) = (p.subrange(at, at + len), k.skip(cut as int));
+    let word = crate::tree::trusted::be64(p.subrange(at, at + 8).subrange(0, 8));
+    let order = order(have, want);
+    &&& mid < nslots_of(p) && entry_ok(p, mid as int) && len >= 0
+    &&& at + 8 <= p.len() && len >= 8 ==> word == head_of(have)
+    &&& at + 8 <= p.len() && len < 8 ==> word & !(u64::MAX >> ((8 * len) as usize)) == head_of(have)
+    &&& head_of(have) < head_of(want) ==> order == core::cmp::Ordering::Less
+    &&& head_of(have) > head_of(want) ==> order == core::cmp::Ordering::Greater
+    &&& order == core::cmp::Ordering::Less ==> sorted_around(p, k, first, (mid + 1) as usize, hi)
+    &&& order == core::cmp::Ordering::Greater ==> sorted_around(p, k, first, lo, mid)
+    &&& order == core::cmp::Ordering::Equal ==> place_cut(p, k, mid as int, true)
+}
+
+/// Every key from `first` on starts with the first `cut` bytes of `k`, so it orders with `k` as the two do without
+/// those bytes.
+proof fn left_out(p: Seq<u8>, k: Seq<u8>, first: int, cut: int, j: int)
+    requires
+        sorted_page(p),
+        cut_of(p, k, first, cut),
+        first <= j < nslots_of(p),
+    ensures
+        cut <= suffix_of(p, j).len(),
+        order(suffix_of(p, j), k) == order(suffix_of(p, j).skip(cut), k.skip(cut)),
+{
+    let n = nslots_of(p);
+    let (second, key, last) = (suffix_of(p, 1), suffix_of(p, j), suffix_of(p, n - 1));
+    if first == 1 {
+        if 1 < j {
+            keys_rise(p, 1, j);
+        }
+        if j < n - 1 {
+            keys_rise(p, j, n - 1);
+        }
+        assert forall|i: int| 0 <= i < cut implies second[i] == last[i] by {
+            assert(second.take(cut)[i] == last.take(cut)[i]);
+        }
+        between(second, key, last, cut);
+        assert forall|i: int| 0 <= i < cut implies key[i] == k[i] by {
+            assert(second.take(cut)[i] == k[i]);
+        }
+    }
+    order_skips(key, k, cut);
+}
+
+/// The number in the 8 bytes at `at`, with what lies after the first `len` of them set to zero, is the `head` of
+/// the `len` bytes at `at`.
+proof fn word_is_head(p: Seq<u8>, at: int, len: int)
+    requires
+        0 <= at,
+        at + 8 <= p.len(),
+        0 <= len,
+        at + len <= p.len(),
+    ensures
+        ({
+            let word = crate::tree::trusted::be64(p.subrange(at, at + 8));
+            &&& len >= 8 ==> word == head_of(p.subrange(at, at + len))
+            &&& len < 8 ==> word & !(u64::MAX >> ((8 * len) as usize)) == head_of(p.subrange(at, at + len))
+        }),
+{
+    if len < 8 {
+        masked(p.subrange(at, at + 8), len as usize);
+        assert(p.subrange(at, at + 8).take(len) =~= p.subrange(at, at + len));
+    } else {
+        assert(padded(p.subrange(at, at + len)) =~= p.subrange(at, at + 8));
+    }
+}
+
+/// The key of entry `mid` is below `k`, above it, or is `k`: `lo` moves up, `hi` moves down, or the key is found.
+proof fn narrows(p: Seq<u8>, k: Seq<u8>, first: usize, lo: usize, hi: usize, mid: usize)
+    requires
+        entries_ok(p, nslots_of(p)),
+        sorted_around(p, k, first, lo, hi),
+        lo <= mid < hi,
+    ensures
+        match order(suffix_of(p, mid as int), k) {
+            core::cmp::Ordering::Less => sorted_around(p, k, first, (mid + 1) as usize, hi),
+            core::cmp::Ordering::Greater => sorted_around(p, k, first, lo, mid),
+            core::cmp::Ordering::Equal => place_cut(p, k, mid as int, true),
+        },
+{
+    reveal(sorted_around);
+    reveal(place_cut);
+    let key = suffix_of(p, mid as int);
+    order_flips(key, k);
+    order_equal(key, k);
+    assert forall|j: int| 0 <= j < mid implies below(#[trigger] suffix_of(p, j), key) by {
+        keys_rise(p, j, mid as int);
+    }
+    assert forall|j: int| mid < j < nslots_of(p) implies below(key, #[trigger] suffix_of(p, j)) by {
+        keys_rise(p, mid as int, j);
+    }
+    if below(key, k) {
+        assert forall|j: int| 0 <= j < mid implies below(#[trigger] suffix_of(p, j), k) by {
+            below_chains(suffix_of(p, j), key, k);
+        }
+    }
+    if below(k, key) {
+        assert forall|j: int| mid < j < nslots_of(p) implies below(k, #[trigger] suffix_of(p, j)) by {
+            below_chains(k, key, suffix_of(p, j));
+        }
+    }
+}
+
+/// The hint in the loop of `search`.
+pub proof fn search_steps(p: Seq<u8>, k: Seq<u8>, first: usize, cut: usize, lo: usize, hi: usize, mid: usize)
+    requires
+        sorted_page(p),
+        cut_of(p, k, first as int, cut as int),
+        sorted_around(p, k, first, lo, hi),
+        lo <= mid < hi,
+    ensures
+        search_stepped(p, k, first, cut, lo, hi, mid),
+{
+    let off = slot_of(p, mid as int);
+    let at = off + cut + if is_leaf_of(p) { 4int } else { 2int };
+    let len = u16_in(p, off) - cut;
+    assert(first <= mid < nslots_of(p)) by {
+        reveal(sorted_around);
+    }
+    assert(entry_ok(p, mid as int));
+    left_out(p, k, first as int, cut as int, mid as int);
+    assert(p.subrange(at, at + len) =~= suffix_of(p, mid as int).skip(cut as int));
+    head_orders(p.subrange(at, at + len), k.skip(cut as int));
+    if at + 8 <= p.len() {
+        word_is_head(p, at, len);
+        assert(p.subrange(at, at + 8).subrange(0, 8) =~= p.subrange(at, at + 8));
+    }
+    narrows(p, k, first, lo, hi, mid);
 }
 
 /// Bit `at` of `bits` is set.
@@ -738,6 +1064,47 @@ fn validate_keeps_its_contract(p: &[u8], addr: u64) {
             assert(end_of(p@, 0) <= slot_of(p@, 1) || end_of(p@, 1) <= slot_of(p@, 0));
             assert(below(suffix_of(p@, 0), suffix_of(p@, 1)));
         }
+    }
+}
+
+// The contracts as a caller uses them: on a valid page each of them may be called for every entry,
+// and `search` and `route` for any key. If one of them loses its contract, or asks for more than `valid_page` gives,
+// Verus refuses this.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn readers_keep_their_contracts(p: &[u8], k: &[u8], i: usize, out: &mut Vec<u8>)
+    requires
+        valid_page(p@),
+        i < nslots_of(p@),
+{
+    let n = super::nslots(p);
+    let (pre, free, used) = (super::prefix(p), super::free_space(p), super::used(p));
+    assert(pre@.len() == prefix_len_of(p@) && free + used == p.len() - super::HDR);
+    let key = super::key(p, i);
+    super::key_into(p, i, out);
+    assert(key@ == out@ && key@.len() == pre@.len() + suffix_of(p@, i as int).len());
+    if super::is_leaf(p) {
+        let v = super::value(p, i);
+        assert(v@ == value_of(p@, i as int));
+    } else {
+        let c = super::child(p, i);
+        assert(c == child_of(p@, i as int));
+        // an interior page has an entry, so `route` names one
+        let r = super::route(p, k);
+        assert(r < n && (r > 0 ==> key_of(p@, r as int) == k@ || below(key_of(p@, r as int), k@)));
+        assert(r + 1 < n ==> below(k@, key_of(p@, r + 1)));
+        let _ = super::child(p, r);
+    }
+    match super::search(p, k) {
+        Ok(at) => {
+            assert(at < n && key_of(p@, at as int) == k@);
+            assert(at > 0 ==> below(key_of(p@, at - 1), k@));
+            assert(at + 1 < n ==> below(k@, key_of(p@, at + 1)));
+        },
+        Err(at) => {
+            assert(at <= n);
+            assert(at > 0 ==> below(key_of(p@, at - 1), k@));
+            assert(at < n ==> below(k@, key_of(p@, at as int)));
+        },
     }
 }
 

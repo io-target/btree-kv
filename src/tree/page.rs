@@ -332,6 +332,7 @@ fn head(k: &[u8]) -> u64 {
 ///
 /// The keys are sorted, so what the second and the last share, every key between them shares. The first key is not
 /// asked: it is often empty.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::sorted_page(p@) ensures proof::shared_start_post(p, k, r)))]
 fn shared_start(p: &[u8], k: &[u8]) -> (usize, usize) {
     let n = nslots(p);
     if n < 3 {
@@ -353,7 +354,12 @@ fn shared_start(p: &[u8], k: &[u8]) -> (usize, usize) {
 /// The numbers decide nothing where the keys start with the same bytes. A leaf stores such bytes once, as its
 /// prefix. An interior page stores whole keys, so what its keys share is found here and left out of every step: see
 /// [`shared_start`].
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::sorted_page(p@) ensures proof::search_post(p, k, r)))]
 pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
+    #[cfg(feature = "verify")]
+    proof!(crate::tree::trusted::std_orders_bytes());
+    #[cfg(feature = "verify")]
+    proof!(proof::search_begins(p@, k@));
     let pre = prefix(p);
     if !k.starts_with(pre) {
         // every key starts with the prefix and `k` does not: it is below all of them or above all of them
@@ -367,8 +373,11 @@ pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
     let want = head(k);
     let slots = slots_at(p);
     let (mut lo, mut hi) = (first, nslots(p));
+    #[cfg_attr(verus_only, verifier::loop_isolation(false), verus_spec(invariant proof::sorted_around(p@, whole@, first, lo, hi), decreases hi - lo))]
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
+        #[cfg(feature = "verify")]
+        proof!(proof::search_steps(p@, whole@, first, cut, lo, hi, mid));
         let off = u16_at(p, slots + SLOT * mid);
         let (at, len) = (off + key_at, u16_at(p, off) - cut);
         // eight bytes from where the key starts, with what lies after a short key set to zero
@@ -399,6 +408,7 @@ pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
 }
 
 /// The entry of an interior page that leads to `k`.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::sorted_page(p@) ensures proof::route_post(p, k, r)))]
 pub fn route(p: &[u8], k: &[u8]) -> usize {
     match search(p, k) {
         Ok(i) => i,
