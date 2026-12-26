@@ -1130,6 +1130,7 @@ pub open(super) spec fn rebuild_post(old: Seq<u8>, new: Seq<u8>, q: usize) -> bo
     &&& new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old)
     &&& rest_of_header_stays(old, new)
     &&& prefix_len_of(new) == q && holes_of(new) == 0
+    &&& prefix_of(new) == prefix_for(old, q as int)
     &&& used_of(new, nslots_of(new)) == packed_of(old, nslots_of(old), q as int)
     &&& same_entries(old, new)
     &&& view_of(new) == view_of(old)
@@ -1635,6 +1636,7 @@ fn rebuild_takes_any_prefix(p: &mut [u8], q: usize)
         kind_of(final(p)@) == kind_of(old(p)@) && level_of(final(p)@) == level_of(old(p)@),
         rest_of_header_stays(old(p)@, final(p)@),
         prefix_len_of(final(p)@) == q && holes_of(final(p)@) == 0,
+        prefix_of(final(p)@) == prefix_for(old(p)@, q as int),
         used_of(final(p)@, nslots_of(final(p)@)) == packed_of(old(p)@, nslots_of(old(p)@), q as int),
         same_entries(old(p)@, final(p)@),
         view_of(final(p)@) == view_of(old(p)@),

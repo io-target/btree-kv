@@ -481,6 +481,7 @@ fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
 
 /// Write the page again with a prefix of `q` bytes, and with all free space in the gap. Every key must share `q`
 /// bytes, and the result must fit: see [`used_with`].
+#[cfg_attr(feature = "verify", verus_verify(rlimit(40)))]
 #[cfg_attr(feature = "verify", verus_spec(requires proof::rebuild_pre(old(p)@, q) ensures proof::rebuild_post(old(p)@, final(p)@, q)))]
 fn rebuild(p: &mut [u8], q: usize) {
     let (n, old) = (nslots(p), prefix_len(p));
