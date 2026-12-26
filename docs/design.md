@@ -160,6 +160,7 @@ This file describes what is built. It grows with each commit.
 - [49. Verus: a proof of `validate`](#49-verus-a-proof-of-validate)
 - [50. Verus: a proof of the read accessors of a page](#50-verus-a-proof-of-the-read-accessors-of-a-page)
 - [51. Verus: a page as a map, kept by `rebuild` and `clear`](#51-verus-a-page-as-a-map-kept-by-rebuild-and-clear)
+- [52. Verus: `remove` and `set_value` keep a page valid](#52-verus-remove-and-set_value-keep-a-page-valid)
 
 ## 1. `io`: the device and the clock
 
@@ -3832,9 +3833,10 @@ What the callers must keep. Verus does not check them. `validate` and
 A page in memory comes from `validate`, or from `init` and the functions
 of `page.rs` that change it; the device gives it back unchanged after a
 write. That those functions keep it valid is proved only for `rebuild`,
-and for `clear` of a leaf (section 51); for the others, the model tests
-call `validate` after the changes. It is not proved that each caller passes
-`i < nslots(p)`.
+for `clear` of a leaf (section 51), for `set_value`, and for `remove`
+unless it takes the only entry of an interior page (section 52); for the others, the
+model tests call `validate` after the changes. It is not proved that each
+caller passes `i < nslots(p)`.
 
 Test: a wrong body is refused. If `validate` does not look at the result
 of `take`, or lets equal keys pass, Verus says `invariant not satisfied at
@@ -3902,10 +3904,11 @@ kind of the page:
 | `ChildRef::read` | 12 bytes | Only `child` calls it |
 | `shared_start` | As `search` | Only `search` calls it |
 
-That a page stays valid when it changes is proved only for `rebuild`, and
-for `clear` of a leaf (section 51). It is not proved that each caller
-passes an `i` in range and a page of the right kind. `lsn`, `full_used`
-and `split_point` read a page too and have no contract yet.
+That a page stays valid when it changes is proved only for `rebuild`,
+for `clear` of a leaf (section 51), for `set_value`, and for `remove`
+unless it takes the only entry of an interior page (section 52). It is not proved that
+each caller passes an `i` in range and a page of the right kind. `lsn`,
+`full_used` and `split_point` read a page too and have no contract yet.
 `ChildRef::write` is marked `external`: Verus does not look at it, and
 nothing proved here calls it.
 
@@ -3980,9 +3983,9 @@ that has the room for it. `rebuild(p, q)` asks:
 | A longer prefix: every key starts with it | It is not longer | The keys are sorted, so what the first and the last share, all share | The same. With one entry `q` is 0 |
 | The slots and the entries fit | They take what they take now | It counts them on the line before | With two entries or more the prefix gets no shorter, so no entry grows. One entry grows by the bytes that the prefix loses |
 
-Not proved: that the callers keep this, and anything about `init`,
-`remove`, `set_value`, the inserts, `split`, `best_prefix` and
-`used_with`.
+Not proved: that the callers keep this, and anything about `init`, the
+inserts, `split`, `best_prefix` and `used_with`. `remove` and `set_value`
+have section 52.
 
 Test: a wrong body is refused.
 
@@ -3997,3 +4000,75 @@ Test: a wrong body is refused.
 | The contract of `rebuild` promises the entries or the map only if the prefix stays | `postcondition not satisfied` |
 | The contract of `clear` calls an interior page without an entry valid | `postcondition not satisfied` |
 | `view_to` leaves out the last entry | `postcondition not satisfied` |
+
+## 52. Verus: `remove` and `set_value` keep a page valid
+
+The first two changes of entries, on the spec functions of section 51.
+
+| Function | Proved |
+|---|---|
+| `remove(p, i)` | The map loses the key of entry `i` and nothing else |
+| `remove(p, i)`, more than one entry | The entries before `i` keep their index, those after it move down by one. The free space grows by the entry and its slot. Size, kind, level, the prefix and the other header fields stay |
+| `remove(p, i)`, the only entry | The page is as `clear` leaves it: no prefix, the whole body free |
+| `set_value(p, i, v)` gives `true` | `v` is as long as the old value. The map has `v` at the key of entry `i`. No byte outside the value changed, and each entry keeps its index |
+| `set_value(p, i, v)` gives `false` | `v` has another length, and no byte of the page changed |
+
+The page is valid after both, with one exception: an interior page that
+lost its last entry. `valid_page` and `validate` refuse one, so for it the
+contract gives `whole_page`, as that of `clear` does.
+
+Two functions in the proof file use the contracts as a caller does.
+`set_value_and_remove_keep_their_contracts` tries `set_value` on a valid
+leaf and removes the entry if that gives `false`, as `put_in` and
+`delta::apply` do. `remove_takes_any_page` removes any entry of any valid
+page.
+
+How the proof goes:
+
+1. An entry whose bytes did not change, and that starts where it did, has
+   the same key and the same bytes after it, whatever its index is
+   (`stays`).
+2. The slots lie below the heap, and entries share no byte. So `remove`
+   touches no entry, and `set_value` none but entry `i`.
+3. `remove`: each slot from `i` on is the old slot after it. The keys still
+   rise where entry `i` was, because any earlier key is below any later
+   one. If entry `i` was the lowest of the heap, every other entry starts
+   at or above its end, so the heap may start there.
+4. Two entries of a page have different keys, so the map loses or changes
+   one key only.
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each, and four hint lines: three in `remove`, one in `set_value` | `src/tree/page.rs` |
+| The contracts and the lemmas | `src/tree/page/proof.rs` |
+| Trusted, new | Nothing. `copy_within` and `copy_from_slice` have a contract in `vstd` |
+
+What the callers must keep. Verus does not check them. Both ask for a valid
+page and an `i` below `nslots(p)`, and `set_value` for a leaf. A page in
+memory is valid between two changes: it comes from `validate`, or from
+`init` and the functions of `page.rs` (section 49).
+
+| Caller | Why it holds |
+|---|---|
+| `put_in`, both | The path to a key ends at a leaf, and `i` is what `search` found in it. `remove` runs only after `set_value` gave `false`, so the page did not change |
+| `delta::apply`, both | `install` calls it on a page that passed `validate`, and refuses a chain on a page that is not at level 0. `i` is what `search` found. Both are called in the first pass only, where nothing else changes the page. From the second list of a chain on, the page is what the inserts of the first left; that they keep it valid is not proved yet |
+| `del_in` | `i` is what `search` found in the leaf |
+| `del_range_in`, a leaf | `i` goes down from at most `nslots(p)`, so each `i` is still an entry. A leaf without an entry is valid |
+| `del_range_in`, an interior page | `i` goes down from at most `nslots(p)`. The page is on the way to at least one end of the range, and the entry of that child stays, so the page is never without an entry |
+| `add_child` | It has just read entry 0 of the parent. If that was the only one, the page is not valid until `add_entry` puts one in, which is the next step |
+| `merge` | It takes only neighbours below `nslots` of the parent |
+| `unlink` | `index` is the entry through which the path went down, and the page did not change since. If that empties the page, `unlink` drops it |
+
+Not proved: that the callers keep this, and anything about `init`, the
+inserts, `split` and `delta::apply`.
+
+Test: a wrong body or contract is refused.
+
+| Mistake | Verus says |
+|---|---|
+| `remove` does not lower the count, does not move the slots, or moves one slot too few | `precondition not satisfied` |
+| `remove` does not count the hole, does not move the heap start, or takes an entry that is not the lowest for the lowest | The same |
+| `set_value` does not compare the lengths, writes over the key, or gives `true` and writes nothing | The same |
+| `set_value` changes a byte and then gives `false` | `postcondition not satisfied` |
+| The contract of `remove` calls an interior page without an entry valid, or leaves out the entries, the map, the free space or the other header fields | The same |
+| The contract of `set_value` leaves out the map, the entries, or that `false` leaves the page as it was | `assertion failed` |
