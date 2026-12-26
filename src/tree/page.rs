@@ -25,38 +25,53 @@
 use crate::io::crc32c;
 use std::borrow::Cow;
 use std::cmp::Ordering;
+#[cfg(feature = "verify")]
+use vstd::prelude::*;
+
+#[cfg(feature = "verify")]
+mod proof;
 
 /// Bytes of the header.
+#[cfg_attr(feature = "verify", verus_spec)]
 pub const HDR: usize = 32;
 /// The bytes `BT`. Every structure of this format starts its magic with them.
 pub const MAGIC: u16 = 0x5442;
 pub const VERSION: u8 = 2;
 /// Longest prefix a leaf stores once.
 pub const MAX_PREFIX: usize = 255;
+#[cfg_attr(feature = "verify", verus_spec)]
 pub const LEAF: u8 = 1;
 pub const INTERIOR: u8 = 2;
 /// Bytes of one slot.
+#[cfg_attr(feature = "verify", verus_spec)]
 const SLOT: usize = 2;
 
 /// Where each field of the header is. Numbers are little-endian.
 mod field {
     /// `u32`: CRC-32C of every byte after it.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const CRC: usize = 0;
     /// `u16`: [`MAGIC`](super::MAGIC).
     pub const MAGIC: usize = 4;
     /// `u8`: [`VERSION`](super::VERSION), or 1 for a page written without a prefix.
     pub const VERSION: usize = 6;
     /// `u8`: leaf or interior.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const KIND: usize = 7;
     /// `u8`: 0 for a leaf; an interior page is one above its children.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const LEVEL: usize = 8;
     /// `u8`: bytes of the prefix.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const PREFIX_LEN: usize = 9;
     /// `u16`: number of entries.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const NSLOTS: usize = 10;
     /// `u16`: where the heap starts, which is the offset of the lowest entry.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const HEAP: usize = 12;
     /// `u16`: bytes of the heap that no entry uses.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const HOLES: usize = 14;
     /// `u64`: the number the page was sealed with.
     pub const LSN: usize = 16;
@@ -77,6 +92,7 @@ pub struct ChildRef {
 
 impl ChildRef {
     /// Bytes of a reference inside an interior entry.
+    #[cfg_attr(feature = "verify", verus_spec)]
     const LEN: usize = 12;
 
     fn read(b: &[u8]) -> ChildRef {
@@ -93,6 +109,7 @@ impl ChildRef {
 }
 
 /// Longest key a page of `psz` bytes takes.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::max_key_post(psz, r)))]
 pub const fn max_key(psz: usize) -> usize {
     psz / 8
 }
@@ -106,12 +123,14 @@ pub const fn max_entry(psz: usize) -> usize {
 }
 
 /// `N` bytes of `p` from `at` on.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::holds(p, at, N) ensures proof::bytes_post(p, at, r@)))]
 fn bytes<const N: usize>(p: &[u8], at: usize) -> [u8; N] {
     let mut b = [0; N];
     b.copy_from_slice(&p[at..at + N]);
     b
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::holds(p, at, 2) ensures proof::u16_post(p, at, r)))]
 fn u16_at(p: &[u8], at: usize) -> usize {
     u16::from_le_bytes(bytes(p, at)) as usize
 }
@@ -144,18 +163,22 @@ pub fn init(p: &mut [u8], kind: u8, level: u8) {
     put_u16(p, field::HEAP, p.len());
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::kind_of(p@)))]
 pub fn kind(p: &[u8]) -> u8 {
     p[field::KIND]
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::is_leaf_of(p@)))]
 pub fn is_leaf(p: &[u8]) -> bool {
     kind(p) == LEAF
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::level_of(p@)))]
 pub fn level(p: &[u8]) -> u8 {
     p[field::LEVEL]
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::nslots_of(p@)))]
 pub fn nslots(p: &[u8]) -> usize {
     u16_at(p, field::NSLOTS)
 }
@@ -164,20 +187,24 @@ pub fn lsn(p: &[u8]) -> u64 {
     u64::from_le_bytes(bytes(p, field::LSN))
 }
 
+#[cfg_attr(feature = "verify", verus_spec(requires proof::has_header(p)))]
 pub fn stored_crc(p: &[u8]) -> u32 {
     u32::from_le_bytes(bytes(p, field::CRC))
 }
 
 /// Where the heap starts.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::heap_of(p@)))]
 fn heap(p: &[u8]) -> usize {
     u16_at(p, field::HEAP)
 }
 
 /// Bytes of the heap that no entry uses.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::holes_of(p@)))]
 fn holes(p: &[u8]) -> usize {
     u16_at(p, field::HOLES)
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::prefix_len_of(p@)))]
 fn prefix_len(p: &[u8]) -> usize {
     p[field::PREFIX_LEN] as usize
 }
@@ -188,10 +215,12 @@ pub fn prefix(p: &[u8]) -> &[u8] {
 }
 
 /// Where the slot array starts.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::slots_at_of(p@)))]
 fn slots_at(p: &[u8]) -> usize {
     HDR + prefix_len(p)
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::slot_pre(p, i) ensures r == proof::slot_of(p@, i as int)))]
 fn slot(p: &[u8], i: usize) -> usize {
     u16_at(p, slots_at(p) + SLOT * i)
 }
@@ -201,6 +230,7 @@ fn gap(p: &[u8]) -> usize {
     heap(p) - (slots_at(p) + SLOT * nslots(p))
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::entry_len_pre(p, off) ensures r == proof::entry_len_of(p@, off as int)))]
 fn entry_len(p: &[u8], off: usize) -> usize {
     let klen = u16_at(p, off);
     if is_leaf(p) {
@@ -211,6 +241,7 @@ fn entry_len(p: &[u8], off: usize) -> usize {
 }
 
 /// The key of entry `i` without the prefix of the page.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::suffix_pre(p, i) ensures r@ == proof::suffix_of(p@, i as int)))]
 pub fn suffix(p: &[u8], i: usize) -> &[u8] {
     let off = slot(p, i);
     let klen = u16_at(p, off);
