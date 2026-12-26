@@ -1766,14 +1766,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_leaf_in_the_wrong_place_that_splits_below_the_first_separator_is_no_panic() {
+    fn a_put_into_a_leaf_below_the_first_separator_of_a_wrong_page_is_an_error() {
         let mut t = tree();
         for i in 0..400 {
             t.put(&key(i, 8), &[0; 300]).unwrap();
-        }
-        // room in the first leaf, so that it splits only after a few puts
-        for i in 2..6 {
-            t.del(&key(i, 8));
         }
         let mut t = t.reopen();
         t.get(&key(399, 8));
@@ -1790,15 +1786,91 @@ pub(crate) mod tests {
             assert!(page::insert_child(root, 0, &key(second - 1, 8), third));
             end
         };
-        let leaves = page::nslots(t.0.core.borrow_mut().root_page_mut());
-        for i in (end - 8..end).rev() {
-            t.put(&key(i, 8), &[1; 300]).unwrap();
-        }
-        assert!(
-            page::nslots(t.0.core.borrow_mut().root_page_mut()) > leaves,
-            "the leaf was split"
-        );
+        let bad = t.put(&key(end - 1, 8), &[1; 300]);
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
         assert!(matches!(t.check(), Err(Error::Corrupt(_))), "the damage is still found");
+    }
+
+    #[test]
+    fn a_put_of_the_separator_of_a_leaf_in_the_wrong_place_is_an_error() {
+        let mut t = tree();
+        let mut keys = 0;
+        while t.height() < 3 {
+            t.put(&key(keys, 8), &[0; 300]).unwrap();
+            keys += 1;
+        }
+        // one key less: the root is full and not split yet
+        let mut t = tree();
+        for i in 0..keys - 1 {
+            t.put(&key(i, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        t.get(&key(0, 8));
+        let seps = {
+            // two leaves change places: one lies above its range, the other below
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            let n = page::nslots(root);
+            let (low, high) = (page::child(root, 1), page::child(root, n - 2));
+            page::set_child(root, 1, high);
+            page::set_child(root, n - 2, low);
+            [1, n - 2].map(|i| page::key(root, i).into_owned())
+        };
+        for sep in seps {
+            let bad = t.put(&sep, &[1; 300]);
+            assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        }
+        t.put(&key(0, 8), &[1; 300]).unwrap();
+    }
+
+    #[test]
+    fn a_put_below_an_interior_page_in_the_wrong_place_is_an_error() {
+        let (mut t, model) = filled(3000, &mut Rng::new(36));
+        let mut t = t.reopen();
+        for k in model.keys() {
+            t.get(k);
+        }
+        assert_eq!(t.height(), 3);
+        let (first, second) = {
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            let (a, b) = (page::child(root, 0), page::child(root, 1));
+            page::set_child(root, 0, b);
+            page::set_child(root, 1, a);
+            (model.keys().next().unwrap(), page::key(root, 1).into_owned())
+        };
+        // One way ends in the first leaf of its page, the other in the last: by the separators of that page alone,
+        // the leaf is in its place.
+        for k in [first, &second] {
+            let bad = t.put(k, &[1; 300]);
+            assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_delete_between_two_names_of_one_leaf_is_an_error() {
+        for empty in [false, true] {
+            let mut t = tree();
+            for i in 0..100 {
+                t.put(&key(i, 8), &[0; 300]).unwrap();
+            }
+            let mut t = t.reopen();
+            for i in 0..100 {
+                t.get(&key(i, 8));
+            }
+            let (from, to) = {
+                let mut core = t.0.core.borrow_mut();
+                let (leaf, child, _) = core.clean_pages(0)[1].clone();
+                if empty {
+                    page::init(core.page_mut(leaf), page::LEAF, 0);
+                }
+                let root = core.root_page_mut();
+                page::set_child(root, 3, child);
+                (page::key(root, 1).into_owned(), page::key(root, 3).into_owned())
+            };
+            let bad = block_on(t.0.del_range(&from, &to));
+            assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        }
     }
 
     #[test]

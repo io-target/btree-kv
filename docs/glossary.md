@@ -62,7 +62,7 @@ section of [`design.md`](design.md).
 |---|---|---|
 | Batch | A list of puts, deletes and range deletes, applied all or nothing | 5 |
 | Payload | Opaque bytes of the caller in a batch. They come back at replay | 10.4 |
-| Prepare | The first phase of `apply`: check sizes, make every needed page resident. May fail, and then nothing changed | 5 |
+| Prepare | The first phase of `apply`: check sizes, make every needed page resident, and check that each is in its place. May fail, and then nothing changed | 5 |
 | Apply | The second phase: change the pages in one step. Cannot fail | 5 |
 | Dirty | Changed in memory since it was last written | 6.3 |
 | Clean | The same in memory as on the device. Only a clean page can be evicted | 12.1 |
