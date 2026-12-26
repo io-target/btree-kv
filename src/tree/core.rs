@@ -542,6 +542,12 @@ impl<D: Device> Core<D> {
         self.buf_mut(f)
     }
 
+    /// Let the next checkpoint write every dirty page whole.
+    #[cfg(test)]
+    pub fn write_whole(&mut self) {
+        self.frames.iter_mut().flatten().for_each(|f| f.whole |= f.dirty);
+    }
+
     /// The clean pages in memory at `level`, in key order: the frame, what the parent names, and the first key.
     #[cfg(test)]
     pub fn clean_pages(&self, level: u8) -> Vec<(u32, ChildRef, Vec<u8>)> {
@@ -702,12 +708,28 @@ impl<D: Device> Core<D> {
                 self.frame(f).referenced.set(true);
                 Ok(f)
             }
-            _ => Err(Stop::Want(Want {
-                child,
-                level,
-                scan: false,
-            })),
+            _ => {
+                self.is_in_use(child)?;
+                Err(Stop::Want(Want {
+                    child,
+                    level,
+                    scan: false,
+                }))
+            }
         }
+    }
+
+    /// Check that the page `child` names, which is not usable now, is one to wait for. Within a step the tree and the
+    /// pages in use agree, so a parent that names a page not in use is damaged. A read would not help:
+    /// [`Core::install`] keeps such a page out, and the step would want it again without end.
+    fn is_in_use(&self, child: ChildRef) -> Result<()> {
+        let addr = child.addr;
+        if self.given_up(addr) {
+            return Err(Error::Corrupt(format!(
+                "page {addr}: a parent names it, but it is not in use"
+            )));
+        }
+        Ok(())
     }
 
     /// Check the page in frame `f` against what its parent says about it. [`Core::install`] checked it against the
@@ -733,11 +755,14 @@ impl<D: Device> Core<D> {
                 self.is_named(f, child, 0)?;
                 Ok(f)
             }
-            _ => Err(Stop::Want(Want {
-                child,
-                level: 0,
-                scan: true,
-            })),
+            _ => {
+                self.is_in_use(child)?;
+                Err(Stop::Want(Want {
+                    child,
+                    level: 0,
+                    scan: true,
+                }))
+            }
         }
     }
 

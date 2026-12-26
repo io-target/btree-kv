@@ -1645,6 +1645,77 @@ pub(crate) mod tests {
         assert_eq!(block_on(t.0.get(first)).unwrap().as_ref(), Some(v));
     }
 
+    /// A tree of three levels, reopened, with every page in memory and clean. A read of it that does not end panics in
+    /// `block_on`, because each read waits.
+    fn loaded() -> (T, Model) {
+        let (mut t, model) = filled(3000, &mut Rng::new(36));
+        let mut t = t.reopen();
+        assert_eq!(t.height(), 3);
+        for k in model.keys() {
+            t.get(k);
+        }
+        t.dev().delay_up_to(2);
+        (t, model)
+    }
+
+    #[test]
+    fn a_child_at_an_address_that_is_not_in_use_is_an_error_for_every_call() {
+        let (t, model) = loaded();
+        let (first, _) = model.iter().next().unwrap();
+        for addr in [60000, 1 << 40] {
+            let mut core = t.0.core.borrow_mut();
+            page::set_child(core.root_page_mut(), 0, ChildRef { addr, crc: 7 });
+            drop(core);
+            let corrupt = |r: Result<()>| assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
+            corrupt(block_on(t.0.get(first)).map(drop));
+            corrupt(block_on(t.0.get_le_with(first, |_, _| ())).map(drop));
+            let mut all = Cursor::new(b"", None);
+            corrupt(block_on(t.0.scan(&mut all, |_, _| ControlFlow::Continue(()))));
+            corrupt(block_on(t.0.put(first, b"v")));
+            corrupt(block_on(t.0.check()).map(drop));
+        }
+        // a scan looks for a leaf in its own way
+        let (t, _) = loaded();
+        {
+            let mut core = t.0.core.borrow_mut();
+            let above = core.clean_pages(1)[0].0;
+            page::set_child(core.page_mut(above), 0, ChildRef { addr: 60000, crc: 7 });
+        }
+        let r = block_on(t.0.scan(&mut Cursor::new(b"", None), |_, _| ControlFlow::Continue(())));
+        assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
+        let (last, v) = model.iter().next_back().unwrap();
+        assert_eq!(
+            block_on(t.0.get(last)).unwrap().as_ref(),
+            Some(v),
+            "other pages still work"
+        );
+    }
+
+    #[test]
+    fn a_child_at_an_address_the_tree_gave_up_is_an_error() {
+        let (mut t, _) = loaded();
+        let (first, second) = {
+            // the second leaf entry names the first leaf too
+            let mut core = t.0.core.borrow_mut();
+            let above = core.clean_pages(1)[0].0;
+            let p = core.page_mut(above);
+            let keys = (page::key(p, 0).into_owned(), page::key(p, 1).into_owned());
+            page::set_child(p, 1, page::child(p, 0));
+            keys
+        };
+        // the change moves the first leaf: its old address is given up
+        t.put(&first, b"v").unwrap();
+        let bad = block_on(t.0.get(&second));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        // the same while a checkpoint is written, which holds that address until it is durable
+        t.0.core.borrow_mut().write_whole();
+        block_on(t.0.checkpoint_begin(|| ())).unwrap();
+        let bad = block_on(t.0.get(&second));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        block_on(t.0.checkpoint_end(b"")).unwrap();
+        assert_eq!(t.get(&first).as_deref(), Some(&b"v"[..]));
+    }
+
     #[test]
     fn a_range_delete_while_a_checkpoint_writes_gives_up_every_dead_page() {
         for seed in 0..12 {
