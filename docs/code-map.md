@@ -43,6 +43,7 @@ against the source.
  src/wal/tests.rs
  src/tree.rs                   re-exports
  src/tree/page.rs              the slotted page
+ src/tree/page/proof.rs        what Verus proves about `validate` (feature `verify`)
  src/tree/core.rs              Core: every step that does not wait
  src/tree/core/scan.rs         Cursor, one scan step, predecessor
  src/tree/tree.rs              Tree: the async layer
@@ -120,7 +121,7 @@ most files. The tests of `core.rs` are in `tree.rs`.
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `page.rs` | 1,285 | `search`, `route`, `insert_leaf`, `insert_child`, `remove`, `split`, `seal`, `validate`, `ChildRef` | Plain functions over `&[u8]`. After `validate` returns `Ok`, no accessor can panic |
+| `page.rs` | 1,333 | `search`, `route`, `insert_leaf`, `insert_child`, `remove`, `split`, `seal`, `validate`, `ChildRef` | Plain functions over `&[u8]`. After `validate` returns `Ok`, no accessor can panic |
 | `core.rs` | 2,215 | `Core`, `Frame`, `Want`, `Stop`, `PageState`, `Base`, `Ckpt` | The heart. See the table below |
 | `core/scan.rs` | 135 | `Cursor`, `Core::scan_leaf`, predecessor | A cursor is a key |
 | `tree.rs` | 2,595 | `Tree`, `Config` | Two thirds of the file are tests. `make_available` turns a `Want` into a read or a wait |
