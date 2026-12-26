@@ -1803,6 +1803,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_checkpoint_does_not_follow_an_entry_to_a_dirty_page_of_another_level() {
+        let (mut t, model) = loaded();
+        let (first, _) = model.iter().next().unwrap();
+        let above = t.0.core.borrow().clean_pages(1)[0].0;
+        t.put(first, b"v").unwrap();
+        {
+            // entry 1 names an address that was free, and that the root got since
+            let mut core = t.0.core.borrow_mut();
+            let addr = core.root_addr();
+            page::set_child(core.page_mut(above), 1, ChildRef { addr, crc: 0 });
+        }
+        t.flush();
+        assert_eq!(t.reopen().get(first).as_deref(), Some(&b"v"[..]));
+    }
+
+    #[test]
     fn a_dead_leaf_entry_that_names_a_page_of_no_tree_does_not_give_it_up() {
         for slot in [true, false] {
             let (mut t, model) = loaded();

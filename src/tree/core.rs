@@ -545,6 +545,11 @@ impl<D: Device> Core<D> {
         self.buf_mut(f)
     }
 
+    #[cfg(test)]
+    pub fn root_addr(&self) -> u64 {
+        self.root.addr
+    }
+
     /// Let the next checkpoint write every dirty page whole.
     #[cfg(test)]
     pub fn write_whole(&mut self) {
@@ -1621,10 +1626,7 @@ impl<D: Device> Core<D> {
         let leaf = page::is_leaf(self.buf(f));
         if !leaf {
             for i in 0..page::nslots(self.buf(f)) {
-                let addr = page::child(self.buf(f), i).addr;
-                if let Some(&c) = self.map.get(&addr)
-                    && self.frame(c).dirty
-                {
+                if let Some(c) = self.dirty_child(f, i) {
                     child_written |= self.settle(c, Some((f, i)), entries);
                 }
             }
@@ -2037,14 +2039,22 @@ impl<D: Device> Core<D> {
         out
     }
 
+    /// The frame of the child that entry `i` of the interior page in frame `f` names, if it is dirty. A page that is
+    /// not of the level below is not that child: a damaged entry can name any page, also one above.
+    fn dirty_child(&self, f: u32, i: usize) -> Option<u32> {
+        let p = self.buf(f);
+        let named = page::child(p, i);
+        let &child = self.map.get(&named.addr)?;
+        let dirty = self.frame(child).dirty && self.is_named(child, named, page::level(p) - 1).is_ok();
+        dirty.then_some(child)
+    }
+
     fn dirty_below(&self, frame: u32, parent: Option<(u64, usize)>, order: &mut Vec<Frozen>) {
         let (p, addr) = (self.buf(frame), self.frame(frame).addr);
         if !page::is_leaf(p) {
             for i in 0..page::nslots(p) {
                 // the way from the root to a dirty page is dirty, so a clean or absent child has nothing dirty below
-                if let Some(&child) = self.map.get(&page::child(p, i).addr)
-                    && self.frame(child).dirty
-                {
+                if let Some(child) = self.dirty_child(frame, i) {
                     self.dirty_below(child, Some((addr, i)), order);
                 }
             }
