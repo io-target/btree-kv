@@ -19,6 +19,7 @@ use crate::tree::delta;
 use crate::tree::meta::{self, Slot};
 use crate::tree::page::{self, ChildRef, INTERIOR, LEAF};
 use crate::tree::{Config, Error, Result};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -116,6 +117,15 @@ pub(crate) type Pending = (Base, Vec<u8>, bool);
 
 /// A delta page of a checkpoint that is not filled yet: its address, and the leaf versions with an entry in it.
 type DeltaPlan = (u64, Vec<(Base, bool)>);
+
+/// The first key of the page `p`; the empty key if it has none.
+fn first_key(p: &[u8]) -> Cow<'_, [u8]> {
+    if page::nslots(p) > 0 {
+        page::key(p, 0)
+    } else {
+        Cow::Borrowed(b"")
+    }
+}
 
 /// Bytes of one entry of the directory of delta pages: checkpoint, address, checksum.
 const DIR_ENTRY: usize = 20;
@@ -2009,12 +2019,7 @@ impl<D: Device> Core<D> {
         if live {
             // the tree in memory still uses this page: its parent there must name the written version too
             let p = buf.as_ref();
-            let key = if page::nslots(p) > 0 {
-                page::key(p, 0).into_owned()
-            } else {
-                Vec::new()
-            };
-            self.name_in_parent(&key, page::level(p), named);
+            self.name_in_parent(&first_key(p), page::level(p), named);
         }
         self.ckpt = Some(ck);
         (addr, buf, live)
@@ -2026,24 +2031,24 @@ impl<D: Device> Core<D> {
             self.root = named;
             return;
         }
-        let Ok(mut f) = self.resident(self.root, self.height - 1) else {
-            return;
-        };
+        if let Ok(Some((f, i))) = self.parent_of(key, level)
+            && page::child(self.buf(f), i).addr == named.addr
+        {
+            page::set_child(self.buf_mut(f), i, named);
+        }
+    }
+
+    /// The page above `level` on the way to `key`, and its entry that leads on. `None`: the root is not above that
+    /// level.
+    fn parent_of(&self, key: &[u8], level: u8) -> Try<Option<(u32, usize)>> {
+        let (mut child, mut parent) = (self.root, None);
         for lv in (level + 1..self.height).rev() {
+            let f = self.resident(child, lv)?;
             let p = self.buf(f);
             let i = page::route(p, key);
-            let child = page::child(p, i);
-            if lv == level + 1 {
-                if child.addr == named.addr {
-                    page::set_child(self.buf_mut(f), i, named);
-                }
-                return;
-            }
-            match self.resident(child, lv - 1) {
-                Ok(next) => f = next,
-                Err(_) => return,
-            }
+            (child, parent) = (page::child(p, i), Some((f, i)));
         }
+        Ok(parent)
     }
 
     /// After the write of a page from [`Core::ckpt_take`]: give the buffer back; `written`: the page is clean now.
