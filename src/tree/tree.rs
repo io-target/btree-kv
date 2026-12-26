@@ -317,7 +317,8 @@ impl<D: Device + Clone> Tree<D> {
                 let core = self.core.borrow();
                 match core.find(key) {
                     Ok(pos) => return Ok(pos.map(|pos| f(core.value(pos)))),
-                    Err(want) => want,
+                    Err(Stop::Want(want)) => want,
+                    Err(Stop::Err(e)) => return Err(e),
                 }
             };
             self.make_available(want).await?;
@@ -349,7 +350,8 @@ impl<D: Device + Clone> Tree<D> {
                             r
                         }));
                     }
-                    Err(want) => want,
+                    Err(Stop::Want(want)) => want,
+                    Err(Stop::Err(e)) => return Err(e),
                 }
             };
             self.make_available(want).await?;
@@ -368,7 +370,8 @@ impl<D: Device + Clone> Tree<D> {
             match step {
                 Ok(ControlFlow::Break(())) => break,
                 Ok(ControlFlow::Continue(())) => {}
-                Err(want) => self.make_available(want).await?,
+                Err(Stop::Want(want)) => self.make_available(want).await?,
+                Err(Stop::Err(e)) => return Err(e),
             }
         }
         Ok(())
@@ -531,8 +534,14 @@ impl<D: Device + Clone> Tree<D> {
         if let Some(want) = core.reap() {
             return Ok(Freeze::Dead(want));
         }
-        if let Err(want) = core.fold() {
-            return Ok(Freeze::Fold(want));
+        loop {
+            match core.fold() {
+                Ok(()) => break,
+                Err(Stop::Want(want)) => return Ok(Freeze::Fold(want)),
+                // the way to the leaf is damaged: leave that chain as it is, like one whose leaf does not load
+                Err(Stop::Err(Error::Corrupt(_))) => core.skip_fold(),
+                Err(Stop::Err(e)) => return Err(e),
+            }
         }
         // the hook must be free to look at its own things, not at a tree that is borrowed
         drop(core);
@@ -1480,6 +1489,52 @@ pub(crate) mod tests {
             dev.flip_byte(page * (PSZ as u64 / 4096), 40);
         }
         open(t.dev()).check().unwrap();
+    }
+
+    #[test]
+    fn a_child_that_names_a_page_in_memory_at_another_level_is_an_error() {
+        let (mut t, model) = filled(3000, &mut Rng::new(36));
+        let mut t = t.reopen();
+        assert!(t.height() > 1);
+        let (first, _) = model.iter().next().unwrap();
+        t.get(first);
+        {
+            // the first child of the root is the root: its address and its checksum, so only the level is wrong
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            let addr = u64::from_le_bytes(root[24..32].try_into().unwrap());
+            let crc = page::stored_crc(root);
+            page::set_child(root, 0, page::ChildRef { addr, crc });
+        }
+        let bad = block_on(t.0.get(first));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        // no key is missing without an error
+        for (k, v) in &model {
+            match block_on(t.0.get(k)) {
+                Ok(got) => assert_eq!(got.as_ref(), Some(v)),
+                Err(e) => assert!(matches!(e, Error::Corrupt(_)), "{e:?}"),
+            }
+        }
+        let (last, v) = model.iter().next_back().unwrap();
+        assert_eq!(t.get(last).as_ref(), Some(v), "other pages still work");
+    }
+
+    #[test]
+    fn a_child_that_names_another_version_of_a_page_in_memory_is_an_error() {
+        let (mut t, model) = filled(3000, &mut Rng::new(37));
+        let mut t = t.reopen();
+        let (first, v) = model.iter().next().unwrap();
+        assert_eq!(t.get(first).as_ref(), Some(v));
+        {
+            // the right address at the right level, with a checksum that the page in memory does not have
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            let mut child = page::child(root, 0);
+            child.crc ^= 1;
+            page::set_child(root, 0, child);
+        }
+        let bad = block_on(t.0.get(first));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
     }
 
     #[test]
@@ -2584,7 +2639,9 @@ pub(crate) mod tests {
         // find the leaf of a key without loading it: load only what the way to it needs above the leaf
         let k = key(2500, 8);
         let want = loop {
-            let want = tree.core.borrow().find(&k).unwrap_err();
+            let Err(Stop::Want(want)) = tree.core.borrow().find(&k) else {
+                panic!("the leaf is in memory");
+            };
             if want.level == 0 {
                 break want;
             }
