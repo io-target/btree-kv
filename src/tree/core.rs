@@ -164,6 +164,8 @@ struct Ckpt<B> {
     generation: u64,
     /// Its pages, every child before its parent, the root last.
     order: Vec<Frozen>,
+    /// More entries that name a page of `order`: only a damaged page has one.
+    also: Vec<Frozen>,
     /// Its delta pages, not filled yet: the address of each, and the leaf versions whose entry of this checkpoint
     /// goes into it (with the mark of a chain written again). The addresses are given in the freeze, the bytes are
     /// copied and summed while the checkpoint writes, so that the freeze does not wait for them.
@@ -1582,17 +1584,18 @@ impl<D: Device> Core<D> {
         self.fold_queue.clear();
         let (plan, dir_due) = self.plan_delta_pages(entries);
         // the dirty pages that are left, every child before its parent, the root last
-        let mut order = Vec::new();
+        let (mut order, mut also) = (Vec::new(), Vec::new());
         if let Some(&root) = self.map.get(&self.root.addr)
             && self.frame(root).dirty
         {
-            self.dirty_below(root, None, &mut order);
+            self.dirty_below(root, None, (&mut order, &mut also), &mut vec![false; self.frames.len()]);
         }
         let retired = std::mem::take(&mut self.retired);
         let clean = order.is_empty() && retired.is_empty() && plan.is_empty() && !dir_due && self.seq > 0;
         let ckpt = Ckpt {
             generation: self.generation,
             order,
+            also,
             plan,
             dir_due,
             images: AddrMap::default(),
@@ -2049,13 +2052,26 @@ impl<D: Device> Core<D> {
         dirty.then_some(child)
     }
 
-    fn dirty_below(&self, frame: u32, parent: Option<(u64, usize)>, order: &mut Vec<Frozen>) {
+    /// Put the dirty page in frame `frame` and the dirty pages below it into `order`. `seen`: a mark for each frame
+    /// the walk came to. A damaged page can name a page that another one names too: it is written once, and the
+    /// second entry goes into `also`.
+    fn dirty_below(
+        &self,
+        frame: u32,
+        parent: Option<(u64, usize)>,
+        (order, also): (&mut Vec<Frozen>, &mut Vec<Frozen>),
+        seen: &mut [bool],
+    ) {
         let (p, addr) = (self.buf(frame), self.frame(frame).addr);
+        if std::mem::replace(&mut seen[frame as usize], true) {
+            also.push(Frozen { addr, parent });
+            return;
+        }
         if !page::is_leaf(p) {
             for i in 0..page::nslots(p) {
                 // the way from the root to a dirty page is dirty, so a clean or absent child has nothing dirty below
                 if let Some(child) = self.dirty_child(frame, i) {
-                    self.dirty_below(child, Some((addr, i)), order);
+                    self.dirty_below(child, Some((addr, i)), (order, also), seen);
                 }
             }
         }
@@ -2086,12 +2102,15 @@ impl<D: Device> Core<D> {
             // the number of this checkpoint: a page written later at this address never repeats the checksum
             crc: page::seal(buf.as_mut(), addr, self.seq + 1),
         };
-        match parent {
-            None => ck.root = named,
-            Some((pa, index)) => match ck.images.get_mut(&pa) {
+        if parent.is_none() {
+            ck.root = named;
+        }
+        let also = ck.also.iter().filter(|a| a.addr == addr).filter_map(|a| a.parent);
+        for (pa, index) in parent.into_iter().chain(also) {
+            match ck.images.get_mut(&pa) {
                 Some(image) => page::set_child(image.as_mut(), index, named),
                 None => page::set_child(self.buf_mut(self.map[&pa]), index, named),
-            },
+            }
         }
         if live {
             // the tree in memory still uses this page: its parent there must name the written version too

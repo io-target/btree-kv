@@ -1819,6 +1819,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dirty_page_that_two_entries_name_is_written_once() {
+        // the damaged entry comes after the true one, or before it
+        for (entry, damaged) in [(0, 1), (1, 0)] {
+            let (mut t, _) = loaded();
+            let above = t.0.core.borrow().clean_pages(1)[0].0;
+            let before = t.0.core.borrow().loaded_leaves();
+            let key_of = |i| page::key(t.0.core.borrow_mut().page_mut(above), i).into_owned();
+            let (k, other) = (key_of(entry), key_of(2));
+            t.put(&k, b"v").unwrap();
+            {
+                // it names an address that was free, and that the leaf of the other entry got since
+                let mut core = t.0.core.borrow_mut();
+                let addr = core.loaded_leaves().into_iter().find(|a| !before.contains(a)).unwrap();
+                page::set_child(core.page_mut(above), damaged, ChildRef { addr, crc: 0 });
+                core.write_whole();
+            }
+            // a change right after the freeze: the checkpoint writes a copy of the page with the two entries
+            let mut b = Batch::new();
+            b.put(&other, b"later");
+            let change = || assert!(t.0.core.borrow_mut().apply(b.ops()).is_ok());
+            block_on(t.0.checkpoint_begin(change)).unwrap();
+            block_on(t.0.checkpoint_end(b"")).unwrap();
+            assert_eq!(t.get(&k).as_deref(), Some(&b"v"[..]));
+            assert_eq!(open(t.dev()).get(&k).as_deref(), Some(&b"v"[..]), "{entry}");
+        }
+    }
+
+    #[test]
     fn a_dead_leaf_entry_that_names_a_page_of_no_tree_does_not_give_it_up() {
         for slot in [true, false] {
             let (mut t, model) = loaded();
