@@ -783,6 +783,13 @@ impl<D: Device> Core<D> {
             || self.ckpt.as_ref().is_some_and(|ck| ck.retired.contains(&addr))
     }
 
+    /// The pages in use that no parent names, but for the delta pages: the root slots, and the pages of the bitmap, of
+    /// the change lists and of the delta directory.
+    fn own_pages(&self) -> AddrSet {
+        let lists = self.chain.iter().chain(&self.changes).chain(&self.dir);
+        [0, 1].iter().chain(lists).copied().collect()
+    }
+
     /// Take a page read from the device into memory, after checking it against what its parent says about it.
     pub fn install(&mut self, want: Want, mut buf: D::Buf) -> Result<()> {
         let addr = want.child.addr;
@@ -1199,6 +1206,8 @@ impl<D: Device> Core<D> {
     /// alone, unread. An interior page must be in memory to name its children: `Some(want)` asks for the first one
     /// that is not, and the rest waits.
     pub fn reap(&mut self) -> Option<Want> {
+        // made once, for the first page not in memory: a large device has thousands of them
+        let mut own = None;
         while let Some((child, level)) = self.dead.pop() {
             match self.map.get(&child.addr) {
                 Some(&f) if self.frame(f).buf.is_some() => {
@@ -1216,7 +1225,9 @@ impl<D: Device> Core<D> {
                     self.drop_page(f);
                 }
                 // a damaged page named it: there is no page to give up
-                None if self.given_up(child.addr) => {}
+                None if self.given_up(child.addr)
+                    || self.dpages.contains_key(&child.addr)
+                    || own.get_or_insert_with(|| self.own_pages()).contains(&child.addr) => {}
                 None if level == 0 => drop(self.retired.insert(child.addr)),
                 _ => {
                     self.dead.push((child, level));

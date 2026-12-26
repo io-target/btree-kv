@@ -1768,6 +1768,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dead_leaf_entry_that_names_a_page_of_no_tree_does_not_give_it_up() {
+        for slot in [true, false] {
+            let (mut t, model) = loaded();
+            let (from, to) = {
+                // the second leaf entry names a root slot, or a page of the bitmap
+                let mut core = t.0.core.borrow_mut();
+                let addr = if slot { 0 } else { core.bitmap_pages().0[0] };
+                let above = core.clean_pages(1)[0].0;
+                let p = core.page_mut(above);
+                page::set_child(p, 1, ChildRef { addr, crc: 7 });
+                (page::key(p, 1).into_owned(), page::key(p, 2).into_owned())
+            };
+            block_on(t.0.del_range(&below(&from), &to)).unwrap();
+            // enough checkpoints to write the whole bitmap again, which gives up its old pages
+            let (first, _) = model.iter().next().unwrap();
+            for _ in 0..8 {
+                t.put(first, b"v").unwrap();
+                t.flush();
+            }
+            assert_eq!(t.reopen().get(first).as_deref(), Some(&b"v"[..]), "slot {slot}");
+        }
+    }
+
+    #[test]
     fn a_range_delete_while_a_checkpoint_writes_gives_up_every_dead_page() {
         for seed in 0..12 {
             let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));
