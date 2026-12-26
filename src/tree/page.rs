@@ -633,13 +633,14 @@ pub fn split(left: &mut [u8], right: &mut [u8], at: usize) {
     // with the same prefix the entries move as they are
     right[field::PREFIX_LEN] = q as u8;
     right[HDR..HDR + q].copy_from_slice(&left[HDR..HDR + q]);
+    let mut moved = 0;
     for i in at..n {
         let off = slot(left, i);
         let len = entry_len(left, off);
         let to = open_entry(right, i - at, len).expect("an empty page takes what a page held");
         right[to..to + len].copy_from_slice(&left[off..off + len]);
+        moved += len;
     }
-    let moved: usize = (at..n).map(|i| entry_len(left, slot(left, i))).sum();
     put_u16(left, field::NSLOTS, at);
     put_u16(left, field::HOLES, holes(left) + moved);
     for p in [left, right] {
