@@ -1809,6 +1809,166 @@ fn a_prefix_is_counted_then_written(p: &mut [u8], k: &[u8])
     }
 }
 
+/// What `open_entry` needs: a whole page, an index up to the number of entries, and a length that can be added to.
+pub open(super) spec fn open_entry_pre(p: Seq<u8>, i: usize, len: usize) -> bool {
+    whole_page(p) && i <= nslots_of(p) && len + super::SLOT <= usize::MAX
+}
+
+/// Entry `j` of `old` is in `new`: at index `j` below `i`, at `j + 1` from `i` on, and not below `floor`.
+pub open spec fn kept(old: Seq<u8>, new: Seq<u8>, i: int, j: int, floor: int) -> bool {
+    let j2 = if j < i { j } else { j + 1 };
+    &&& floor <= slot_of(new, j2)
+    &&& entry_ok(new, j2)
+    &&& key_of(new, j2) == key_of(old, j) && rest_of(new, j2) == rest_of(old, j)
+}
+
+/// `new` is `old` with room of `len` bytes at `off` for a new entry `i`. Its slot is there, its bytes are not written
+/// yet: the page is not whole before they are.
+pub open(super) spec fn opened(old: Seq<u8>, new: Seq<u8>, i: int, len: int, off: int) -> bool {
+    let n = nslots_of(old);
+    &&& header_ok(new) && new.len() == old.len()
+    &&& kind_of(new) == kind_of(old) && level_of(new) == level_of(old) && rest_of_header_stays(old, new)
+    &&& prefix_len_of(new) == prefix_len_of(old) && prefix_of(new) == prefix_of(old)
+    &&& nslots_of(new) == n + 1
+    &&& heap_of(new) == off && slot_of(new, i) == off && off + len <= new.len()
+    &&& holes_of(new) + used_of(old, n) + len == new.len() - off
+    &&& forall|j: int| 0 <= j < n ==> #[trigger] kept(old, new, i, j, off + len)
+    &&& forall|a: int, b: int| 0 <= a < b <= n && a != i && b != i ==> #[trigger] apart(new, a, b)
+}
+
+/// The contract of `open_entry`: `None` exactly if the room is not there, and then nothing changed.
+pub open(super) spec fn open_entry_post(old: Seq<u8>, new: Seq<u8>, i: usize, len: usize, r: Option<usize>) -> bool {
+    match r {
+        None => new == old && free_space_of(old) < len + super::SLOT,
+        Some(off) => free_space_of(old) >= len + super::SLOT && opened(old, new, i as int, len as int, off as int),
+    }
+}
+
+/// What the last lines of `open_entry` do to the bytes of `mid`: the slots from `i` on move up by one, slot `i` and the
+/// heap start are `off`, and the number of entries is one more.
+pub open(super) spec fn shifted(mid: Seq<u8>, new: Seq<u8>, i: int, off: int) -> bool {
+    let (n, at) = (nslots_of(mid), slots_at_of(mid));
+    let (here, end) = (at + super::SLOT * i, at + super::SLOT * n);
+    &&& new.len() == mid.len()
+    &&& forall|x: int| 0 <= x < here && !(super::field::NSLOTS <= x < super::field::HEAP + 2) ==> new[x] == mid[x]
+    &&& forall|x: int| here + super::SLOT <= x < end + super::SLOT ==> new[x] == mid[x - super::SLOT]
+    &&& forall|x: int| end + super::SLOT <= x < mid.len() ==> new[x] == mid[x]
+    &&& u16_in(new, here) == off && nslots_of(new) == n + 1 && heap_of(new) == off
+}
+
+/// An entry whose bytes did not change, and whose slot holds the same offset, is the same entry.
+proof fn entry_stays(a: Seq<u8>, b: Seq<u8>, ja: int, jb: int, lo: int)
+    requires
+        a.len() == b.len(),
+        is_leaf_of(a) == is_leaf_of(b),
+        prefix_of(a) == prefix_of(b),
+        slot_of(b, jb) == slot_of(a, ja),
+        0 <= lo <= slot_of(a, ja),
+        end_of(a, ja) <= a.len(),
+        forall|x: int| lo <= x < a.len() ==> a[x] == b[x],
+    ensures
+        u16_in(b, slot_of(b, jb)) == u16_in(a, slot_of(a, ja)),
+        end_of(b, jb) == end_of(a, ja),
+        suffix_of(b, jb) == suffix_of(a, ja),
+        rest_of(b, jb) == rest_of(a, ja),
+        key_of(b, jb) == key_of(a, ja),
+{
+    let s = slot_of(a, ja);
+    assert(b.subrange(s, s + 2) =~= a.subrange(s, s + 2));
+    if is_leaf_of(a) {
+        assert(b.subrange(s + 2, s + 4) =~= a.subrange(s + 2, s + 4));
+    }
+    assert(suffix_of(b, jb) =~= suffix_of(a, ja));
+    assert(rest_of(b, jb) =~= rest_of(a, ja));
+}
+
+/// The hint in `open_entry`, where `mid` is the page after it was rebuilt, or as it was: the room is in the gap, and
+/// the last lines make it the room of the new entry.
+pub proof fn opens(old: Seq<u8>, mid: Seq<u8>, i: usize, len: usize)
+    requires
+        open_entry_pre(old, i, len),
+        free_space_of(old) >= len + 2,
+        mid == old && gap_of(old) >= len + 2 || rebuild_post(old, mid, prefix_len_of(old) as usize),
+    ensures
+        header_ok(mid),
+        nslots_of(mid) == nslots_of(old) && prefix_len_of(mid) == prefix_len_of(old),
+        gap_of(mid) >= len + 2,
+        nslots_of(mid) < u16::MAX,
+        forall|new: Seq<u8>, off: int|
+            shifted(mid, new, i as int, off) && off == heap_of(mid) - len ==> #[trigger] opened(
+                old,
+                new,
+                i as int,
+                len as int,
+                off,
+            ),
+{
+    let n = nslots_of(old);
+    packed_as_is(old, n);
+    if mid != old {
+        packed_as_is(mid, n);
+        assert(prefix_of(mid) =~= prefix_of(old));
+    }
+    assert(whole_page(mid) && used_of(mid, n) == used_of(old, n));
+    let at = slots_at_of(mid);
+    assert forall|new: Seq<u8>, off: int|
+        shifted(mid, new, i as int, off) && off == heap_of(mid) - len implies #[trigger] opened(
+        old,
+        new,
+        i as int,
+        len as int,
+        off,
+    ) by {
+        assert(new.subrange(14, 16) =~= mid.subrange(14, 16));
+        assert(prefix_of(new) =~= prefix_of(mid));
+        assert forall|j: int| 0 <= j < n implies slot_of(new, if j < i { j } else { j + 1 })
+            == #[trigger] slot_of(mid, j) by {
+            let j2 = if j < i { j } else { j + 1 };
+            assert(new.subrange(at + 2 * j2, at + 2 * j2 + 2) =~= mid.subrange(at + 2 * j, at + 2 * j + 2));
+        }
+        assert forall|j: int| 0 <= j < n implies #[trigger] kept(old, new, i as int, j, off + len) by {
+            let j2 = if j < i { j } else { j + 1 };
+            assert(entry_ok(mid, j));
+            assert(slot_of(new, j2) == slot_of(mid, j));
+            entry_stays(mid, new, j, j2, heap_of(mid));
+            assert(key_of(mid, j) == key_of(old, j) && rest_of(mid, j) == rest_of(old, j));
+        }
+        assert forall|a: int, b: int| 0 <= a < b <= n && a != i && b != i implies #[trigger] apart(new, a, b) by {
+            let (ja, jb) = (if a < i { a } else { a - 1 }, if b < i { b } else { b - 1 });
+            assert(apart(mid, ja, jb) && entry_ok(mid, ja) && entry_ok(mid, jb));
+            assert(slot_of(new, a) == slot_of(mid, ja) && slot_of(new, b) == slot_of(mid, jb));
+            entry_stays(mid, new, ja, a, heap_of(mid));
+            entry_stays(mid, new, jb, b, heap_of(mid));
+        }
+    }
+}
+
+// `open_entry` as an insert uses it. If its contract says less, Verus refuses this.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn open_entry_keeps_its_contract(p: &mut [u8], i: usize, len: usize)
+    requires
+        valid_page(old(p)@),
+        i <= nslots_of(old(p)@),
+        len <= super::MAX_PAGE,
+{
+    let n = super::nslots(p);
+    if let Some(off) = super::open_entry(p, i, len) {
+        assert(header_ok(p@) && nslots_of(p@) == nslots_of(old(p)@) + 1);
+        assert(slot_of(p@, i as int) == off && heap_of(p@) == off && off + len <= p.len());
+        assert(rest_of_header_stays(old(p)@, p@) && prefix_of(p@) == prefix_of(old(p)@));
+        if i > 0 {
+            assert(kept(old(p)@, p@, i as int, 0, off + len));
+            assert(key_of(p@, 0) == key_of(old(p)@, 0) && off + len <= slot_of(p@, 0));
+        }
+        if i < n {
+            assert(kept(old(p)@, p@, i as int, i as int, off + len));
+            assert(rest_of(p@, i + 1) == rest_of(old(p)@, i as int));
+        }
+    } else {
+        assert(p@ == old(p)@ && free_space_of(p@) < len + super::SLOT);
+    }
+}
+
 /// The contract of `validate`.
 pub open spec fn validate_post(p: &[u8], r: Result<(), &'static str>) -> bool {
     r is Ok ==> valid_page(p@)

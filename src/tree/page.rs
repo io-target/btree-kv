@@ -542,6 +542,7 @@ fn clear(p: &mut [u8]) {
 }
 
 /// Make room for an entry of `len` bytes at index `i` and return where its bytes go. `None`: the page is full.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::open_entry_pre(old(p)@, i, len) ensures proof::open_entry_post(old(p)@, final(p)@, i, len, r)))]
 fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
     let need = len + SLOT;
     if free_space(p) < need {
@@ -549,8 +550,12 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
     }
     if gap(p) < need {
         // the room is there, but a part of it is holes: move the entries together
+        #[cfg(feature = "verify")]
+        proof!(proof::packed_as_is(p@, proof::nslots_of(p@)));
         rebuild(p, prefix_len(p));
     }
+    #[cfg(feature = "verify")]
+    proof!(proof::opens(old(p)@, p@, i, len));
     // the entry goes right below the heap; the slots from `i` on make way for its slot
     let off = heap(p) - len;
     let (n, at) = (nslots(p), slots_at(p));
