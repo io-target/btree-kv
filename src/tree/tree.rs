@@ -2989,4 +2989,35 @@ pub(crate) mod tests {
         assert_eq!(block_on(tree.get(&k)), Ok(None));
         assert!(block_on(tree.check()).is_ok());
     }
+
+    #[test]
+    fn a_page_that_arrives_after_the_freeze_that_gave_it_up_is_not_installed() {
+        let (mut t, _) = filled(3000, &mut Rng::new(130));
+        let t = t.reopen();
+        let tree = &t.0;
+        let k = key(2500, 8);
+        let want = loop {
+            let Err(Stop::Want(want)) = tree.core.borrow().find(&k) else {
+                panic!("the leaf is in memory");
+            };
+            if want.level == 0 {
+                break want;
+            }
+            block_on(tree.make_available(want)).unwrap();
+        };
+        // its read is "in flight" while a range delete drops the leaf and a checkpoint starts
+        let block = tree.core.borrow().block_of(want.child.addr);
+        let (r, buf) = block_on(tree.dev.read_at(block, tree.dev.alloc(PSZ)));
+        r.unwrap();
+        block_on(tree.del_range(&key(1000, 8), &key(4000, 8))).unwrap();
+        block_on(tree.checkpoint_begin(|| ())).unwrap();
+        tree.core.borrow_mut().install(want, buf).unwrap();
+        assert_eq!(
+            tree.core.borrow().state_of(want.child.addr),
+            PageState::Absent,
+            "the end of the checkpoint frees this address"
+        );
+        block_on(tree.checkpoint_end(b"")).unwrap();
+        assert!(block_on(tree.check()).is_ok());
+    }
 }

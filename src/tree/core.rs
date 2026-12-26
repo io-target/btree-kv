@@ -166,7 +166,7 @@ struct Ckpt<B> {
     /// ([`Core::saved`]). Nothing is copied or compared that did not change.
     bitmap: Changes,
     /// Pages its tree had given up before the freeze: free once it is durable.
-    retired: Vec<u64>,
+    retired: AddrSet,
     root: ChildRef,
     height: u8,
     /// Nothing changed since the checkpoint before: only the root slot is written.
@@ -740,6 +740,14 @@ impl<D: Device> Core<D> {
         }
     }
 
+    /// True if no page of the tree is at `addr`: the address is free, or it will be when the running checkpoint or the
+    /// next one is durable.
+    fn given_up(&self, addr: u64) -> bool {
+        !self.alloc.is_set(addr)
+            || self.retired.contains(&addr)
+            || self.ckpt.as_ref().is_some_and(|ck| ck.retired.contains(&addr))
+    }
+
     /// Take a page read from the device into memory, after checking it against what its parent says about it.
     pub fn install(&mut self, want: Want, mut buf: D::Buf) -> Result<()> {
         let addr = want.child.addr;
@@ -749,7 +757,7 @@ impl<D: Device> Core<D> {
         // The read may have started before the tree gave this page up (a range delete, or a change that moved it):
         // what arrives is then a version nothing names any more. It must not enter memory under an address that a
         // page of the tree may come back to. The caller runs its step again and asks for what it needs now.
-        if self.retired.contains(&addr) || !self.alloc.is_set(addr) {
+        if self.given_up(addr) {
             return Ok(());
         }
         let p = buf.as_ref();
@@ -1498,7 +1506,7 @@ impl<D: Device> Core<D> {
         {
             self.dirty_below(root, None, &mut order);
         }
-        let retired: Vec<u64> = std::mem::take(&mut self.retired).into_iter().collect();
+        let retired = std::mem::take(&mut self.retired);
         let clean = order.is_empty() && retired.is_empty() && plan.is_empty() && !dir_due && self.seq > 0;
         let ckpt = Ckpt {
             generation: self.generation,
