@@ -1111,6 +1111,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_batch_may_name_keys_of_a_leaf_that_it_empties_and_unlinks() {
+        // After the batch, every key of an unlinked leaf leads to another leaf, which is not in memory if the batch
+        // names no key of it: to the leaf before it, or to the next one if it was the first leaf of its parent.
+        // `again`: a put and a delete empty the first leaf of the batch a second time.
+        for (from, again) in (0..14).flat_map(|from| [(from, false), (from, true)]) {
+            for n in 1..30 {
+                let mut t = tree();
+                let mut model = Model::new();
+                for i in 0..100 {
+                    t.put(&key(i, 8), &[0; 300]).unwrap();
+                    model.insert(key(i, 8), vec![0; 300]);
+                }
+                let mut t = t.reopen();
+                let mut b = Batch::new();
+                for i in from..from + n {
+                    b.del(&key(i, 8));
+                    model.remove(&key(i, 8));
+                }
+                if again {
+                    b.put(&key(from, 8), b"x").del(&key(from, 8));
+                }
+                t.apply(&b).unwrap();
+                assert_same(&mut t, &model);
+                assert_same(&mut t.reopen(), &model);
+            }
+        }
+    }
+
+    #[test]
     fn a_batch_that_splits_pages_on_its_way_still_finds_every_key() {
         // The apply phase goes the ways the prepare phase found, as long as the shape of the tree is the same. This
         // batch changes the shape many times: its puts split leaves and interior pages, and the operations after

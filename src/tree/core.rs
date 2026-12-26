@@ -1019,7 +1019,7 @@ impl<D: Device> Core<D> {
             (self.plan, self.plan_leaf) = (plan, plan_leaf);
             return Err(want);
         }
-        // Prepared. From here on no page can be missing. Applying only splits pages that are in memory into pages
+        // Prepared. From here on, up to `finish`, no page can be missing. Applying only splits pages that are in memory into pages
         // that are in memory. A range delete unlinks subtrees, but only keys inside its range were routed there, and
         // no later operation of the batch uses such a key. Empty pages are unlinked only in `finish`. So no key is
         // routed to a page that was not prepared.
@@ -1296,14 +1296,18 @@ impl<D: Device> Core<D> {
     /// It runs after the change and not inside it, so that the way to a key does not move while a change is applied.
     fn finish(&mut self) {
         while let Some(key) = self.emptied.pop() {
-            let leaf = self.locate(&key).expect("prepared");
-            // another key of the same leaf may have unlinked it already, or a put may have filled it again
+            // Another key of the same leaf may have unlinked it already. This key then leads to another leaf, which the
+            // prepare phase did not ask for: if the way there ends at a page not in memory, or a bad one, there is
+            // nothing to do.
+            let Ok(leaf) = self.locate(&key) else { continue };
+            // a put may have filled the leaf again
             if page::nslots(self.buf(leaf)) == 0 && self.height > 1 {
                 self.unlink(leaf);
             }
         }
         while let Some(key) = self.thinned.pop() {
-            let leaf = self.locate(&key).expect("prepared");
+            // as above: the leaf may be unlinked
+            let Ok(leaf) = self.locate(&key) else { continue };
             self.merge(leaf);
         }
     }
