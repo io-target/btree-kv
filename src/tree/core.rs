@@ -1519,8 +1519,9 @@ impl<D: Device> Core<D> {
             let Some(&of) = self.map.get(&named.addr) else {
                 continue;
             };
-            // a page that is not the leaf the parent names is left alone: the call that goes to it gets the error
-            if self.frame(of).buf.is_none() || self.is_named(of, named, 0).is_err() {
+            // A page that is not the leaf the parent names is left alone: the call that goes to it gets the error. In a
+            // damaged parent the entry can also name `leaf` itself.
+            if of == leaf || self.frame(of).buf.is_none() || self.is_named(of, named, 0).is_err() {
                 continue;
             }
             if used + page::full_used(self.buf(of)) > room {

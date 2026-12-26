@@ -1995,6 +1995,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_leaf_that_its_parent_names_as_its_own_neighbour_is_not_merged() {
+        // the leaf is entry 3 of the root, and the damaged entry is the one before it, or after it
+        for damaged in [2, 4] {
+            let mut t = tree();
+            for i in 0..100 {
+                t.put(&key(i, 8), &[0; 300]).unwrap();
+            }
+            let mut t = t.reopen();
+            t.get(&key(0, 8));
+            let (from, to) = {
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                (page::key(root, 3).into_owned(), page::key(root, 4).into_owned())
+            };
+            let mut keys = (0..100).map(|i| key(i, 8)).filter(|k| (&from..&to).contains(&k));
+            assert!(t.del(&keys.next().unwrap()));
+            {
+                // it names an address that was free, and that the leaf got since
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                let addr = page::child(root, 3).addr;
+                page::set_child(root, damaged, ChildRef { addr, crc: 7 });
+            }
+            // the leaf gets thin, and then empty
+            for k in keys {
+                assert!(t.del(&k), "entry {damaged}");
+            }
+            assert_eq!(t.get(&key(0, 8)).as_deref(), Some(&[0; 300][..]), "entry {damaged}");
+            let bad = t.check();
+            assert!(matches!(bad, Err(Error::Corrupt(_))), "entry {damaged}: {bad:?}");
+        }
+    }
+
+    #[test]
     fn a_chain_that_names_an_interior_page_is_an_error_not_a_panic() {
         let (mut t, model) = filled(3000, &mut Rng::new(35));
         let mut t = t.reopen();
