@@ -532,6 +532,18 @@ impl<D: Device> Core<D> {
         self.buf_mut(f)
     }
 
+    /// Give the root, which must be in memory, an entry of a delta chain, as a wrong delta page would: for the test
+    /// of [`Core::install`].
+    #[cfg(test)]
+    pub fn chain_on_root(&mut self, changes: Vec<u8>) {
+        let checkpoint = page::lsn(self.root_page_mut());
+        let base = Base {
+            at: self.root,
+            checkpoint,
+        };
+        self.chain_add(base, changes, 0);
+    }
+
     /// The pages of the latest whole bitmap, and of the change lists written since.
     #[cfg(test)]
     pub fn bitmap_pages(&self) -> (Vec<u64>, Vec<u64>) {
@@ -647,30 +659,49 @@ impl<D: Device> Core<D> {
     }
 
     /// The frame of the page `child` names, if it is in memory and its buffer is not out for a write.
-    fn resident(&self, child: ChildRef, level: u8) -> std::result::Result<u32, Want> {
+    fn resident(&self, child: ChildRef, level: u8) -> Try<u32> {
         match self.map.get(&child.addr) {
             Some(&f) if self.frame(f).buf.is_some() => {
+                self.is_named(f, child, level)?;
                 self.frame(f).referenced.set(true);
                 Ok(f)
             }
-            _ => Err(Want {
+            _ => Err(Stop::Want(Want {
                 child,
                 level,
                 scan: false,
-            }),
+            })),
         }
+    }
+
+    /// Check the page in frame `f` against what its parent says about it. [`Core::install`] checked it against the
+    /// parent that asked for it; a damaged page can name the same address, at another level or as another version.
+    fn is_named(&self, f: u32, child: ChildRef, level: u8) -> Result<()> {
+        let frame = self.frame(f);
+        // a dirty page has no checksum yet
+        let other = !frame.dirty && frame.base.is_none_or(|base| base.at.crc != child.crc);
+        if other || page::level(self.buf(f)) != level {
+            let addr = child.addr;
+            return Err(Error::Corrupt(format!(
+                "page {addr}: in memory, but not the page its parent names"
+            )));
+        }
+        Ok(())
     }
 
     /// Like [`Core::resident`] for a leaf a scan reads: the use is not noted, so a long scan does not push out the
     /// pages of point reads.
-    fn resident_for_scan(&self, child: ChildRef) -> std::result::Result<u32, Want> {
+    fn resident_for_scan(&self, child: ChildRef) -> Try<u32> {
         match self.map.get(&child.addr) {
-            Some(&f) if self.frame(f).buf.is_some() => Ok(f),
-            _ => Err(Want {
+            Some(&f) if self.frame(f).buf.is_some() => {
+                self.is_named(f, child, 0)?;
+                Ok(f)
+            }
+            _ => Err(Stop::Want(Want {
                 child,
                 level: 0,
                 scan: true,
-            }),
+            })),
         }
     }
 
@@ -713,6 +744,10 @@ impl<D: Device> Core<D> {
         };
         // the leaf is this version plus the entries written for exactly this version
         if let Some(chain) = self.chains.get(&addr).and_then(|v| v.iter().find(|c| c.base == base)) {
+            // the entries are leaf entries: on an interior page they would be written over child references
+            if want.level != 0 {
+                return Err(bad("a delta chain names a page that is not a leaf"));
+            }
             for (changes, _) in &chain.entries {
                 delta::apply(buf.as_mut(), changes).map_err(bad)?;
             }
@@ -789,7 +824,7 @@ impl<D: Device> Core<D> {
     // ------------------------------------------------------------ descent
 
     /// The frame of the leaf that holds `key`.
-    fn find_leaf(&self, key: &[u8]) -> std::result::Result<u32, Want> {
+    fn find_leaf(&self, key: &[u8]) -> Try<u32> {
         let mut f = self.resident(self.root, self.height - 1)?;
         for level in (1..self.height).rev() {
             let p = self.buf(f);
@@ -799,7 +834,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Like [`Core::find_leaf`], and remember the way in `self.path`.
-    fn locate(&mut self, key: &[u8]) -> std::result::Result<u32, Want> {
+    fn locate(&mut self, key: &[u8]) -> Try<u32> {
         self.path.clear();
         let mut f = self.resident(self.root, self.height - 1)?;
         for level in (1..self.height).rev() {
@@ -869,7 +904,7 @@ impl<D: Device> Core<D> {
     // ------------------------------------------------------------ reads
 
     /// Where the entry of `key` is. `None`: there is no such key.
-    pub fn find(&self, key: &[u8]) -> std::result::Result<Option<Pos>, Want> {
+    pub fn find(&self, key: &[u8]) -> Try<Option<Pos>> {
         let frame = self.find_leaf(key)?;
         let found = page::search(self.buf(frame), key).ok();
         Ok(found.map(|index| Pos { frame, index }))
@@ -944,7 +979,7 @@ impl<D: Device> Core<D> {
         plan.clear();
         plan_leaf.clear();
         let hops = usize::from(self.height) - 1;
-        let mut note = |core: &mut Self, key: &[u8]| -> std::result::Result<(), Want> {
+        let mut note = |core: &mut Self, key: &[u8]| -> Try<()> {
             let found = core.locate(key);
             if let Ok(leaf) = found {
                 plan.extend_from_slice(&core.path);
@@ -982,7 +1017,7 @@ impl<D: Device> Core<D> {
         };
         if let Err(want) = prepared {
             (self.plan, self.plan_leaf) = (plan, plan_leaf);
-            return Err(want.into());
+            return Err(want);
         }
         // Prepared. From here on no page can be missing. Applying only splits pages that are in memory into pages
         // that are in memory. A range delete unlinks subtrees, but only keys inside its range were routed there, and
@@ -1634,7 +1669,7 @@ impl<D: Device> Core<D> {
     ///   every dirty leaf that finds no room is written whole, however short its chain is.
     /// * When the delta pages pass half their bound: the oldest chains first, at most [`FOLD_OLDEST`], because a
     ///   delta page is free only when all its entries are dead.
-    pub fn fold(&mut self) -> std::result::Result<(), Want> {
+    pub fn fold(&mut self) -> Try<()> {
         let mark = self.delta_cap / 100 * FOLD_AT;
         let long = self.chain_bytes.saturating_sub(self.fold_freed) > mark && self.folded < FOLD_LONGEST;
         let old = self.dpages.len() * 2 > self.max_delta_pages() && self.folded < FOLD_OLDEST;
@@ -1685,7 +1720,7 @@ impl<D: Device> Core<D> {
                             level: 0,
                             scan: false,
                         };
-                        return Err(want);
+                        return Err(want.into());
                     }
                 };
                 let frame = self.frame(f);
@@ -2142,7 +2177,9 @@ impl<D: Device> Core<D> {
 
     fn absent_below(&self, child: ChildRef, level: u8, out: &mut Vec<Want>) {
         match self.resident(child, level) {
-            Err(want) => out.push(want),
+            Err(Stop::Want(want)) => out.push(want),
+            // the operation that goes this way gets the error
+            Err(Stop::Err(_)) => {}
             Ok(f) if level > 0 => {
                 let p = self.buf(f);
                 for i in 0..page::nslots(p) {

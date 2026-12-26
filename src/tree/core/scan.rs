@@ -1,6 +1,6 @@
 //! Ordered reads: one step of a forward scan, and the predecessor lookup.
 
-use super::{Core, Pos, Want};
+use super::{Core, Pos, Try};
 use crate::io::Device;
 use crate::tree::page;
 use std::ops::ControlFlow;
@@ -46,7 +46,7 @@ impl<D: Device> Core<D> {
         &self,
         cur: &mut Cursor,
         f: &mut impl FnMut(&[u8], &[u8]) -> ControlFlow<()>,
-    ) -> Result<ControlFlow<()>, Want> {
+    ) -> Try<ControlFlow<()>> {
         // descend, and note the lowest key of the next leaf on the way: the nearest separator to the right
         let mut has_fence = false;
         let mut frame = self.resident(self.root, self.height - 1)?;
@@ -95,7 +95,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Where the greatest entry with a key of at most `key` is. `None`: every key is greater.
-    pub fn find_le(&self, key: &[u8]) -> Result<Option<Pos>, Want> {
+    pub fn find_le(&self, key: &[u8]) -> Try<Option<Pos>> {
         // descend, and note the nearest subtree to the left: the answer is its last key if this leaf has none
         let mut left = None;
         let mut frame = self.resident(self.root, self.height - 1)?;
