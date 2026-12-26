@@ -29,7 +29,8 @@
 \* - A crash during `Store::open`: it writes nothing, so it is one step with the crash before it.
 \* - That a call ever returns: only the order is checked.
 \*
-\* TLC checks this model, not the code. When the order in the code changes, change it here too.
+\* TLC checks this model, not the code. When the order in the code changes, change it here too. trace/KvTrace.tla
+\* replays runs of the crash tests against this model: evidence that it is about the code, not a proof.
 EXTENDS Naturals, Sequences
 
 CONSTANTS
@@ -179,10 +180,12 @@ SyncSlot ==
 \* ---------------------------------------------------------------- crash and open
 
 \* What a write that no sync covered can leave: itself, what was there before, or neither.
-Left(new, old, torn) == IF new = old THEN {new} ELSE {new, old, torn}
+Left(new, old, torn) == {new, old, torn}
 Places(new, old, torn) ==
-    {f \in [DOMAIN new -> UNION {Left(new[p], old[p], torn) : p \in DOMAIN new}] :
-        \A p \in DOMAIN new : f[p] \in Left(new[p], old[p], torn)}
+    LET open == {p \in DOMAIN new : new[p] # old[p]} \* only these have a choice: a ring can be large
+        left == {f \in [open -> UNION {Left(new[p], old[p], torn) : p \in open}] :
+                    \A p \in open : f[p] \in Left(new[p], old[p], torn)}
+    IN {[p \in DOMAIN new |-> IF p \in open THEN f[p] ELSE new[p]] : f \in left}
 \* Every device a crash can leave now. Each place is decided alone: the writes land in any order.
 Outcomes ==
     {[log |-> l, img |-> i, slot |-> s] : l \in Places(dev.log, safe.log, NoUnit),

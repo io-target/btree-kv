@@ -5,9 +5,12 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
+use tape::Taped;
+
+mod tape;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-type Dev = Rc<SimDevice>;
+type Dev = Rc<Taped>;
 
 const CFG: Config = Config {
     page_size: 4096,
@@ -21,7 +24,7 @@ const CFG: Config = Config {
 };
 
 fn dev(seed: u64) -> Dev {
-    Rc::new(SimDevice::new(512, 1 << 17, seed))
+    Rc::new(Taped::new(SimDevice::new(512, 1 << 17, seed)))
 }
 
 fn create(d: &Dev) -> Store<Dev> {
@@ -29,7 +32,16 @@ fn create(d: &Dev) -> Store<Dev> {
 }
 
 fn open(d: &Dev) -> Store<Dev> {
-    block_on(Store::open(d.clone(), CFG, |_, _| {})).unwrap()
+    let s = block_on(Store::open(d.clone(), CFG, |_, _| {})).unwrap();
+    d.opened(&s);
+    s
+}
+
+/// Commit, and put it on the tape of the device.
+async fn commit(d: &Dev, s: &Store<Dev>, b: Batch) -> Result<Lsn> {
+    let lsn = s.commit_with(b, |lsn| d.applied(lsn)).await?;
+    d.returned(lsn);
+    Ok(lsn)
 }
 
 fn key(n: u64) -> Vec<u8> {
@@ -136,9 +148,10 @@ fn a_batch_is_visible_before_it_is_durable() {
 
 /// The same commits and checkpoints, with a crash at the `nth` write. Returns the device after the crash, the model
 /// after each commit, and how many commits were acknowledged; `None` if no crash happened.
-fn crash_run(nth: u64) -> Option<(SimDevice, Vec<Model>, usize)> {
+fn crash_run(nth: u64) -> Option<(Taped, Vec<Model>, usize)> {
     let d = dev(nth);
     let s = create(&d);
+    d.record(CFG);
     d.crash_at_write(nth);
     let (mut rng, mut model) = (Rng::new(3), Model::new());
     let mut states = vec![model.clone()];
@@ -146,7 +159,7 @@ fn crash_run(nth: u64) -> Option<(SimDevice, Vec<Model>, usize)> {
     for n in 0..120 {
         let b = batch(&s, &mut rng, &mut model, 200);
         states.push(model.clone());
-        if block_on(s.commit(b)).is_err() {
+        if block_on(commit(&d, &s, b)).is_err() {
             break;
         }
         acked = n + 1;
@@ -159,12 +172,11 @@ fn crash_run(nth: u64) -> Option<(SimDevice, Vec<Model>, usize)> {
 
 #[test]
 fn a_crash_at_any_write_keeps_every_acknowledged_commit() {
-    let mut crashes = 0;
+    let mut traces = Vec::new();
     for nth in 1.. {
         let Some((after, states, acked)) = crash_run(nth) else {
             break;
         };
-        crashes += 1;
         let d = Rc::new(after);
         let s = open(&d);
         // the store holds the commits 1..=m for some m: all acknowledged ones, and maybe one that was not
@@ -179,12 +191,14 @@ fn a_crash_at_any_write_keeps_every_acknowledged_commit() {
         let mut rng = Rng::new(nth);
         for _ in 0..10 {
             let b = batch(&s, &mut rng, &mut model, 200);
-            block_on(s.commit(b)).unwrap();
+            block_on(commit(&d, &s, b)).unwrap();
         }
         block_on(s.checkpoint()).unwrap();
         assert_same(&open(&d), &model);
+        traces.push(d.trace());
     }
-    assert!(crashes > 100, "{crashes} crash points");
+    assert!(traces.len() > 100, "{} crash points", traces.len());
+    tape::save("a_crash_at_any_write_keeps_every_acknowledged_commit", &traces);
 }
 
 #[test]
@@ -510,10 +524,10 @@ fn a_create_that_the_tree_refuses_keeps_the_log_of_the_old_store() {
         ..CFG
     };
     for (cfg, max_transfer) in [(small_cache, 256), (large_page, 256), (large_log, 256), (CFG, 4)] {
-        Rc::get_mut(&mut d).unwrap().geo.max_transfer = max_transfer;
+        Rc::get_mut(&mut d).unwrap().sim.geo.max_transfer = max_transfer;
         let r = block_on(Store::create(d.clone(), cfg));
         assert!(matches!(r, Err(Error::BadConfig(_) | Error::NoSpace)), "{:?}", r.err());
-        Rc::get_mut(&mut d).unwrap().geo.max_transfer = 256;
+        Rc::get_mut(&mut d).unwrap().sim.geo.max_transfer = 256;
         assert_eq!(
             block_on(open(&d).check()),
             Ok(1),
@@ -540,22 +554,23 @@ fn a_new_store_on_an_old_device_does_not_replay_the_old_log() {
 /// number 0, 1, 2, ... in order, so after a restart its keys must be a run from 0 with every acknowledged one in it.
 #[test]
 fn a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commit() {
-    let mut crashes = 0;
+    let mut traces = Vec::new();
     for nth in (1..2000).step_by(7) {
         let d = dev(nth);
         let s = create(&d);
+        d.record(CFG);
         // requests in flight end in any order, so the crash finds any subset of them done
         d.delay_up_to(1 + nth % 7);
         d.crash_at_write(nth);
         let acked = RefCell::new([0u64; 4]);
         let mut ex = Executor::new(nth);
         for w in 0..4usize {
-            let (s, acked) = (&s, &acked);
+            let (d, s, acked) = (&d, &s, &acked);
             ex.spawn(async move {
                 for i in 0..60u64 {
                     let mut b = s.batch(&[]);
                     b.put(format!("task{w}-{i:04}").as_bytes(), &[w as u8; 300]);
-                    if s.commit(b).await.is_err() {
+                    if commit(d, s, b).await.is_err() {
                         return;
                     }
                     acked.borrow_mut()[w] = i + 1;
@@ -573,8 +588,8 @@ fn a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commi
         if !d.is_dead() {
             break;
         }
-        crashes += 1;
         let after = open(&Rc::new(d.restart()));
+        traces.push(d.trace());
         let mut found = [0u64; 4];
         let count = |k: &[u8], _: &[u8]| {
             let (w, i) = (
@@ -594,7 +609,11 @@ fn a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commi
         }
         assert!(block_on(after.check()).is_ok());
     }
-    assert!(crashes > 30, "{crashes} crash points");
+    assert!(traces.len() > 30, "{} crash points", traces.len());
+    tape::save(
+        "a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commit",
+        &traces,
+    );
 }
 
 #[test]
@@ -664,12 +683,19 @@ fn with_sums(s: &Store<Dev>) -> Rc<RefCell<Sums>> {
     sums
 }
 
-async fn sum_commit(s: &Store<Dev>, sums: &RefCell<Sums>, w: u64, i: u64) -> Result<Lsn> {
+async fn sum_commit(d: &Dev, s: &Store<Dev>, sums: &RefCell<Sums>, w: u64, i: u64) -> Result<Lsn> {
     let (bucket, amount) = ((w * 7 + i * 5) % BUCKETS, i + 1);
     let mut b = s.batch(&[bucket as u8, amount as u8]);
     b.put(format!("{bucket:02}-task{w}-{i:04}").as_bytes(), &[w as u8; 300]);
     // the state changes in the step that applies the batch
-    s.commit_with(b, |_| sums.borrow_mut().add(bucket, amount)).await
+    let lsn = s
+        .commit_with(b, |lsn| {
+            d.applied(lsn);
+            sums.borrow_mut().add(bucket, amount)
+        })
+        .await?;
+    d.returned(lsn);
+    Ok(lsn)
 }
 
 /// Open after a crash or a stop, as the caller would: the sums in the tree, plus the payloads of the replayed batches.
@@ -681,6 +707,7 @@ fn assert_sums_match_keys(d: &Dev, cfg: Config, what: &str) -> Store<Dev> {
         replayed.push((u64::from(p[0]), u64::from(p[1])))
     }))
     .unwrap();
+    d.opened(&s);
     let mut want = BTreeMap::new();
     let read = |k: &[u8], v: &[u8]| {
         let k = std::str::from_utf8(k).unwrap();
@@ -712,10 +739,10 @@ fn the_state_a_hook_puts_matches_the_batches_of_its_checkpoint() {
         let sums = with_sums(&s);
         let mut ex = Executor::new(seed);
         for w in 0..4u64 {
-            let (s, sums) = (&s, &sums);
+            let (d, s, sums) = (&d, &s, &sums);
             ex.spawn(async move {
                 for i in 0..200 {
-                    sum_commit(s, sums, w, i).await.unwrap();
+                    sum_commit(d, s, sums, w, i).await.unwrap();
                 }
             });
         }
@@ -745,19 +772,20 @@ fn the_state_a_hook_puts_matches_the_batches_of_its_checkpoint() {
 #[test]
 fn a_crash_at_any_write_keeps_the_state_of_a_hook_in_step_with_its_checkpoint() {
     let cfg = Config { cache_pages: 64, ..CFG };
-    let mut crashes = 0;
+    let mut traces = Vec::new();
     for nth in (1..3000).step_by(5) {
         let d = dev(nth);
         let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+        d.record(cfg);
         let sums = with_sums(&s);
         d.delay_up_to(1 + nth % 7);
         d.crash_at_write(nth);
         let mut ex = Executor::new(nth);
         for w in 0..4u64 {
-            let (s, sums) = (&s, &sums);
+            let (d, s, sums) = (&d, &s, &sums);
             ex.spawn(async move {
                 for i in 0..60 {
-                    if sum_commit(s, sums, w, i).await.is_err() {
+                    if sum_commit(d, s, sums, w, i).await.is_err() {
                         return;
                     }
                 }
@@ -774,11 +802,15 @@ fn a_crash_at_any_write_keeps_the_state_of_a_hook_in_step_with_its_checkpoint() 
         if !d.is_dead() {
             break;
         }
-        crashes += 1;
         let after = assert_sums_match_keys(&Rc::new(d.restart()), cfg, &format!("write {nth}"));
+        traces.push(d.trace());
         assert!(block_on(after.check()).is_ok());
     }
-    assert!(crashes > 30, "{crashes} crash points");
+    assert!(traces.len() > 30, "{} crash points", traces.len());
+    tape::save(
+        "a_crash_at_any_write_keeps_the_state_of_a_hook_in_step_with_its_checkpoint",
+        &traces,
+    );
 }
 
 #[test]

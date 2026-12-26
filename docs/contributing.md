@@ -39,10 +39,11 @@ If the right Verus or its Rust is missing, it says what to install; see
 [`design.md`](design.md) section 42. CI runs the proofs in a job of
 their own.
 
-A change to a TLA+ model (`src/*/model/`) must also pass
-`scripts/tla.sh`, which checks each model with TLC. If Java or the pinned
-`tla2tools.jar` is missing, it says what to get. CI runs it in a job of
-its own.
+A change to a TLA+ model (`src/*/model/`), or to the order in which `kv`
+writes the tree and the log, must also pass `scripts/tla.sh`. It checks
+each model with TLC, then runs the crash tests of `kv` and checks that the
+model accepts what they did. If cargo, Java or the pinned `tla2tools.jar`
+is missing, it says what to get. CI runs it in a job of its own.
 
 ## 2. How a change is shaped
 
@@ -132,6 +133,10 @@ The usual crash test, in words:
      the store holds a prefix of the commits that includes every acknowledged one
      check() passes, and the store works on
 ```
+
+A crash test of `kv` has a name that begins with `a_crash_` and records its
+runs with `src/kv/tests/tape.rs`: `scripts/tla.sh` replays the traces of
+every test with such a name, and fails if one has none.
 
 ### 4.4 Names
 

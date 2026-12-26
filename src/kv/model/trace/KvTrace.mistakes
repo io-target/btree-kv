@@ -1,0 +1,21 @@
+# Traces changed by hand, to show that a run which breaks a rule is refused. scripts/tla.sh puts each change into a
+# real trace, and TLC must refuse it at the event that the line names. A line is the event, a tab, and the
+# sed command that changes the trace; the comment above it says what the changed run did.
+# commit returned before its unit was synced
+ret	0,/^<<"usync">>/{//d}
+# a unit does not hold all the records that wait
+unit	0,/^<<"apply", 1>>,$/s//&\n<<"apply", 2>>,/
+# the root slot was written before its pages were synced
+slot	0,/^<<"psync">>/{//d}
+# a page was written after the sync of the pages
+pages	0,/^<<"psync">>,$/s//&\n<<"pages">>,/
+# the root slot names another LSN than the one its tree was frozen at
+slot	0,/^<<"slot", \([0-9]*\), \([0-9]*\), [0-9]*,/s//<<"slot", \1, \2, 0,/
+# the root slot was written over the one of the latest checkpoint
+slot	0,/^<<"slot", 1,/s//<<"slot", 0,/
+# a checkpoint started before the root slot of the one before was synced
+freeze	0,/^<<"ssync">>/{//d}
+# open lost a commit that had returned
+open	0,/^<<"open", \([0-9]*\), [0-9]*>>/s//<<"open", \1, 0>>/
+# the open that ends the trace lost a commit that had returned
+open	s/^<<"open", \([0-9]*\), [0-9]*>>$/<<"open", \1, 0>>/
