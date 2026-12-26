@@ -21,4 +21,38 @@ pub assume_specification[ u64::div_ceil ](lhs: u64, rhs: u64) -> (r: u64)
         r == (lhs + rhs - 1) / rhs as int,
 ;
 
+/// The order `std` gives two byte slices: that of the first byte in which they differ. If there is none, the one that
+/// ends first is below.
+pub open spec fn bytes_order(a: Seq<u8>, b: Seq<u8>) -> core::cmp::Ordering
+    decreases a.len(),
+{
+    if a.len() == 0 || b.len() == 0 {
+        if a.len() < b.len() {
+            core::cmp::Ordering::Less
+        } else if a.len() > b.len() {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Equal
+        }
+    } else if a[0] < b[0] {
+        core::cmp::Ordering::Less
+    } else if a[0] > b[0] {
+        core::cmp::Ordering::Greater
+    } else {
+        bytes_order(a.skip(1), b.skip(1))
+    }
+}
+
+/// `<`, `<=`, `>`, `>=` and `cmp` of two byte slices give `bytes_order`. It does not work as a broadcast: a function
+/// that compares byte slices calls it by name.
+pub axiom fn std_orders_bytes()
+    ensures
+        <[u8] as vstd::std_specs::cmp::PartialOrdSpec>::obeys_partial_cmp_spec(),
+        <[u8] as vstd::std_specs::cmp::OrdSpec>::obeys_cmp_spec(),
+        forall|a: &[u8], b: &[u8]|
+            #[trigger] <[u8] as vstd::std_specs::cmp::PartialOrdSpec>::partial_cmp_spec(a, b) == Some(bytes_order(a@, b@)),
+        forall|a: &[u8], b: &[u8]|
+            #[trigger] <[u8] as vstd::std_specs::cmp::OrdSpec>::cmp_spec(a, b) == bytes_order(a@, b@),
+;
+
 } // verus!

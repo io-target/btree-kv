@@ -35,12 +35,15 @@ mod proof;
 #[cfg_attr(feature = "verify", verus_spec)]
 pub const HDR: usize = 32;
 /// The bytes `BT`. Every structure of this format starts its magic with them.
+#[cfg_attr(feature = "verify", verus_spec)]
 pub const MAGIC: u16 = 0x5442;
+#[cfg_attr(feature = "verify", verus_spec)]
 pub const VERSION: u8 = 2;
 /// Longest prefix a leaf stores once.
 pub const MAX_PREFIX: usize = 255;
 #[cfg_attr(feature = "verify", verus_spec)]
 pub const LEAF: u8 = 1;
+#[cfg_attr(feature = "verify", verus_spec)]
 pub const INTERIOR: u8 = 2;
 /// Bytes of one slot.
 #[cfg_attr(feature = "verify", verus_spec)]
@@ -52,8 +55,10 @@ mod field {
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const CRC: usize = 0;
     /// `u16`: [`MAGIC`](super::MAGIC).
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const MAGIC: usize = 4;
     /// `u8`: [`VERSION`](super::VERSION), or 1 for a page written without a prefix.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const VERSION: usize = 6;
     /// `u8`: leaf or interior.
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
@@ -76,11 +81,13 @@ mod field {
     /// `u64`: the number the page was sealed with.
     pub const LSN: usize = 16;
     /// `u64`: the address the page was written to.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const ADDR: usize = 24;
 }
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 pub const MIN_PAGE: usize = 4096;
+#[cfg_attr(feature = "verify", verus_spec)]
 pub const MAX_PAGE: usize = 32768;
 
 /// The address of a child page and the checksum its image must have.
@@ -628,6 +635,7 @@ pub fn seal(p: &mut [u8], addr: u64, lsn: u64) -> u32 {
 }
 
 /// Check a page that was read from address `addr`. After `Ok`, no accessor of this module can panic on `p`.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::validate_post(p, r)))]
 pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
     if !(MIN_PAGE..=MAX_PAGE).contains(&p.len()) {
         return Err("bad page size");
@@ -660,6 +668,7 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
     // one bit for each byte of the page: set where an entry lies
     let mut taken = [0u64; MAX_PAGE / 64];
     let mut entries = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant proof::validate_inv(p, n, lo, leaf, min, taken@, entries, i)))]
     for i in 0..n {
         let off = slot(p, i);
         if off < lo || off + min > p.len() {
@@ -669,10 +678,14 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
         if prefix_len(p) + u16_at(p, off) > max_key(p.len()) || off + len > p.len() {
             return Err("an entry is too long");
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::taking_an_entry(p@, taken@, i));
         if !take(&mut taken, off, off + len) {
             return Err("two entries share bytes");
         }
         entries += len;
+        #[cfg(feature = "verify")]
+        proof!(crate::tree::trusted::std_orders_bytes());
         if i > 0 && suffix(p, i - 1) >= suffix(p, i) {
             return Err("keys are not in order");
         }

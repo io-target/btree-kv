@@ -1,4 +1,5 @@
-//! What Verus proves about the page: what its readers return. Only the feature `verify` compiles this file.
+//! What Verus proves about the page: [`validate`](super::validate) returns for any bytes, and what it accepts is a
+//! page as `valid_page` says. Only the feature `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -224,6 +225,159 @@ fn take_keeps_its_contract(bits: &mut [u64]) {
         assert(is_set(bits@, 64));
         assert(!is_set(old(bits)@, 64));
         assert(is_set(bits@, 70) == is_set(old(bits)@, 70));
+    }
+}
+
+/// The header of a page: its size, its kind, and where its parts are.
+pub open(super) spec fn header_ok(p: Seq<u8>) -> bool {
+    &&& super::MIN_PAGE <= p.len() <= super::MAX_PAGE
+    &&& kind_of(p) == super::LEAF && level_of(p) == 0 || kind_of(p) == super::INTERIOR && level_of(p) >= 1
+    &&& prefix_len_of(p) > 0 ==> is_leaf_of(p)
+    &&& slots_at_of(p) + super::SLOT * nslots_of(p) <= heap_of(p) <= p.len()
+    &&& holes_of(p) <= p.len() - heap_of(p)
+}
+
+/// Entries `i` and `j` share no byte.
+pub open spec fn apart(p: Seq<u8>, i: int, j: int) -> bool {
+    end_of(p, i) <= slot_of(p, j) || end_of(p, j) <= slot_of(p, i)
+}
+
+/// `a` is below `b`, as `std` orders byte slices.
+pub open spec fn below(a: Seq<u8>, b: Seq<u8>) -> bool {
+    crate::tree::trusted::bytes_order(a, b) == core::cmp::Ordering::Less
+}
+
+/// The key of entry `i` is above the key of the entry before it.
+pub open spec fn rises(p: Seq<u8>, i: int) -> bool {
+    below(suffix_of(p, i - 1), suffix_of(p, i))
+}
+
+/// The first `n` entries lie inside the heap, share no byte, and their keys rise strictly.
+pub open spec fn entries_ok(p: Seq<u8>, n: int) -> bool {
+    &&& forall|i: int| 0 <= i < n ==> #[trigger] entry_ok(p, i)
+    &&& forall|i: int, j: int| 0 <= i < j < n ==> #[trigger] apart(p, i, j)
+    &&& forall|i: int| 0 < i < n ==> #[trigger] rises(p, i)
+}
+
+/// The bytes of the first `n` entries.
+pub open spec fn used_of(p: Seq<u8>, n: int) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        used_of(p, n - 1) + entry_len_of(p, slot_of(p, n - 1))
+    }
+}
+
+/// What a page is: the slot array lies below the heap, each entry lies inside the heap, entries share no byte, keys
+/// rise strictly, and the entries and the holes fill the heap. An interior page has an entry: one that is new, or
+/// whose last entry was removed, is not valid.
+pub open spec fn valid_page(p: Seq<u8>) -> bool {
+    &&& header_ok(p)
+    &&& is_leaf_of(p) || nslots_of(p) > 0
+    &&& entries_ok(p, nslots_of(p))
+    &&& used_of(p, nslots_of(p)) + holes_of(p) == p.len() - heap_of(p)
+}
+
+/// The contract of `validate`.
+pub open spec fn validate_post(p: &[u8], r: Result<(), &'static str>) -> bool {
+    r is Ok ==> valid_page(p@)
+}
+
+/// Byte `b` is one of entry `i`.
+pub open spec fn in_entry(p: Seq<u8>, i: int, b: int) -> bool {
+    slot_of(p, i) <= b < end_of(p, i)
+}
+
+/// The bit of every byte of the first `n` entries is set.
+pub open spec fn marked(p: Seq<u8>, taken: Seq<u64>, n: int) -> bool {
+    forall|i: int, b: int| 0 <= i < n && #[trigger] in_entry(p, i, b) ==> is_set(taken, b)
+}
+
+/// What holds between two entries in `validate`: the header is right, the locals are its fields, and the first `i`
+/// entries are right, marked in `taken` and counted in `entries`. The last line keeps the count from overflowing.
+pub open spec fn validate_inv(
+    p: &[u8],
+    n: usize,
+    lo: usize,
+    leaf: bool,
+    min: usize,
+    taken: Seq<u64>,
+    entries: usize,
+    i: usize,
+) -> bool {
+    &&& header_ok(p@)
+    &&& n == nslots_of(p@) && lo == heap_of(p@) && leaf == is_leaf_of(p@) && min == if leaf { 4int } else { 14int }
+    &&& leaf || n > 0
+    &&& taken.len() == super::MAX_PAGE / 64
+    &&& i <= n
+    &&& entries_ok(p@, i as int)
+    &&& marked(p@, taken, i as int)
+    &&& entries == used_of(p@, i as int) <= i * super::MAX_PAGE
+}
+
+/// Before `take` in `validate`: if the bits of entry `i` are taken, it shares no byte with an entry before it, since
+/// the bits of those are set; and its bits are set now too.
+pub(super) proof fn taking_an_entry(p: Seq<u8>, taken: Seq<u64>, i: usize)
+    requires
+        marked(p, taken, i as int),
+        forall|k: int| 0 <= k < i ==> #[trigger] entry_ok(p, k),
+        0 <= slot_of(p, i as int),
+        end_of(p, i as int) <= p.len() <= taken.len() * 64,
+    ensures
+        forall|new: Seq<u64>| #[trigger]
+            took(taken, new, slot_of(p, i as int), end_of(p, i as int)) ==> marked(p, new, i + 1) && forall|k: int|
+                0 <= k < i ==> #[trigger] apart(p, k, i as int),
+{
+    let (off, end) = (slot_of(p, i as int), end_of(p, i as int));
+    assert forall|new: Seq<u64>| #[trigger] took(taken, new, off, end) implies marked(p, new, i + 1) && forall|k: int|
+        0 <= k < i ==> #[trigger] apart(p, k, i as int) by {
+        assert forall|k: int| 0 <= k < i implies #[trigger] apart(p, k, i as int) by {
+            // if they shared a byte, they would share the one where the later of the two starts
+            let b = if slot_of(p, k) >= off { slot_of(p, k) } else { off };
+            if !apart(p, k, i as int) {
+                assert(in_entry(p, k, b));
+                assert(is_set(taken, b));
+            }
+        }
+        assert forall|k: int, b: int| 0 <= k < i + 1 && #[trigger] in_entry(p, k, b) implies is_set(new, b) by {
+            assert(k < i ==> entry_ok(p, k));
+        }
+    }
+}
+
+/// The order on plain bytes, so that a slip in its text shows here.
+proof fn examples() {
+    reveal_with_fuel(crate::tree::trusted::bytes_order, 4);
+    assert(below(seq![], seq![0u8]));  // a beginning is below the whole
+    assert(below(seq![1u8, 2], seq![1u8, 2, 0]));
+    assert(below(seq![1u8, 2, 9], seq![1u8, 3]));  // the first byte that differs decides
+    assert(below(seq![1u8, 255], seq![2u8]));
+    assert(!below(seq![1u8, 2], seq![1u8, 2]) && !below(seq![], seq![]));
+    assert(!below(seq![1u8, 2, 0], seq![1u8, 2]) && !below(seq![2u8], seq![1u8, 255]));
+}
+
+// If `validate` loses its contract, or `valid_page` says less, Verus refuses this. Without it, Verus would pass and
+// verify less.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn validate_keeps_its_contract(p: &[u8], addr: u64) {
+    if super::validate(p, addr).is_ok() {
+        let n = super::nslots(p);
+        assert(valid_page(p@));
+        assert(super::MIN_PAGE <= p.len() <= super::MAX_PAGE);
+        assert(is_leaf_of(p@) && level_of(p@) == 0 || kind_of(p@) == super::INTERIOR && level_of(p@) >= 1 && n > 0);
+        assert(prefix_len_of(p@) > 0 ==> is_leaf_of(p@));
+        assert(holes_of(p@) <= p.len() - heap_of(p@));
+        assert(slots_at_of(p@) + super::SLOT * n <= heap_of(p@));
+        assert(used_of(p@, n as int) + holes_of(p@) == p.len() - heap_of(p@));
+        if n > 1 {
+            assert(entry_ok(p@, 1) && apart(p@, 0, 1) && rises(p@, 1));
+            assert(heap_of(p@) <= slot_of(p@, 1) && end_of(p@, 1) <= p.len());
+            assert(prefix_len_of(p@) + u16_in(p@, slot_of(p@, 1)) <= max_key_of(p.len() as int));
+            assert(end_of(p@, 0) <= slot_of(p@, 1) || end_of(p@, 1) <= slot_of(p@, 0));
+            assert(below(suffix_of(p@, 0), suffix_of(p@, 1)));
+        }
     }
 }
 
