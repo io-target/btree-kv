@@ -107,7 +107,9 @@ pub const fn max_entry(psz: usize) -> usize {
 
 /// `N` bytes of `p` from `at` on.
 fn bytes<const N: usize>(p: &[u8], at: usize) -> [u8; N] {
-    p[at..at + N].try_into().expect("a slice of N bytes")
+    let mut b = [0; N];
+    b.copy_from_slice(&p[at..at + N]);
+    b
 }
 
 fn u16_at(p: &[u8], at: usize) -> usize {
