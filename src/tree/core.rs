@@ -692,7 +692,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Forget a clean page; it stays on the device.
-    fn evict(&mut self, f: u32) {
+    pub fn evict(&mut self, f: u32) {
         let frame = self.frames[f as usize].take().expect("a live frame");
         debug_assert!(!frame.dirty);
         debug_assert_eq!(self.map.get(&frame.addr), Some(&f), "one frame per address");
@@ -1236,12 +1236,12 @@ impl<D: Device> Core<D> {
         !self.dead.is_empty()
     }
 
-    /// The dead page `addr` cannot be read: give up that one page. What lies below it stays in use: a leak that only
-    /// a repair can undo.
+    /// The dead page `addr` cannot be read, or is not the page the dead entry names. It stays in use, with what lies
+    /// below it: a leak that only a repair can undo. Its address is not given up, because a damaged entry can name a
+    /// live page.
     pub fn forget_dead(&mut self, addr: u64) {
         if let Some(i) = self.dead.iter().position(|(child, _)| child.addr == addr) {
             self.dead.swap_remove(i);
-            self.retired.insert(addr);
             self.leaked += 1;
         }
     }

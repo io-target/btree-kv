@@ -566,8 +566,8 @@ impl<D: Device + Clone> Tree<D> {
         Ok(Freeze::Done(pages))
     }
 
-    /// Bring a dead interior page into memory so that its children can be given up. A page that cannot be read is
-    /// given up alone, and what lies below it leaks.
+    /// Bring a dead interior page into memory so that its children can be given up. A page that cannot be read
+    /// leaks, with what lies below it.
     async fn load_dead(&self, want: Want) -> Result<()> {
         match self.make_available(want).await {
             Err(Error::Corrupt(_)) => {
@@ -1740,6 +1740,31 @@ pub(crate) mod tests {
             let (first, v) = model.iter().next().unwrap();
             assert_eq!(t.get(first).as_ref(), Some(v), "level {level}");
         }
+    }
+
+    #[test]
+    fn a_dead_entry_that_names_a_live_page_of_another_level_does_not_take_it_away() {
+        let (mut t, model) = loaded();
+        let (from, to) = {
+            // the second child of the root names the first leaf of the tree, which is two levels down
+            let mut core = t.0.core.borrow_mut();
+            let leaf = core.clean_pages(0)[0].1;
+            let root = core.root_page_mut();
+            let range = (page::key(root, 1).into_owned(), page::key(root, 2).into_owned());
+            page::set_child(root, 1, leaf);
+            range
+        };
+        {
+            let mut core = t.0.core.borrow_mut();
+            let f = core.clean_pages(0)[0].0;
+            core.evict(f);
+        }
+        block_on(t.0.del_range(&below(&from), &to)).unwrap();
+        // the checkpoint reads the dead page, and it is refused
+        t.flush();
+        t.flush();
+        let (first, v) = model.iter().next().unwrap();
+        assert_eq!(block_on(t.0.get(first)).unwrap().as_ref(), Some(v));
     }
 
     #[test]
