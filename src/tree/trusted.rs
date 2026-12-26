@@ -22,7 +22,8 @@ pub assume_specification[ u64::div_ceil ](lhs: u64, rhs: u64) -> (r: u64)
 ;
 
 /// The order `std` gives two byte slices: that of the first byte in which they differ. If there is none, the one that
-/// ends first is below.
+/// ends first is below. Opaque: a proof that needs the text reveals it.
+#[verifier::opaque]
 pub open spec fn bytes_order(a: Seq<u8>, b: Seq<u8>) -> core::cmp::Ordering
     decreases a.len(),
 {

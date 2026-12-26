@@ -233,6 +233,245 @@ pub open spec fn shared_inv(a: Seq<u8>, b: Seq<u8>, n: usize) -> bool {
     n <= a.len() && n <= b.len() && a.take(n as int) =~= b.take(n as int)
 }
 
+/// `k` starts with the bytes of `pre`.
+pub open spec fn begins(k: Seq<u8>, pre: Seq<u8>) -> bool {
+    pre.len() <= k.len() && forall|i: int| 0 <= i < pre.len() ==> pre[i] == k[i]
+}
+
+/// Two slices that are the same in their first `j` bytes order as what comes after those does.
+proof fn order_skips(a: Seq<u8>, b: Seq<u8>, j: int)
+    requires
+        0 <= j <= a.len(),
+        j <= b.len(),
+        forall|i: int| 0 <= i < j ==> a[i] == b[i],
+    ensures
+        order(a, b) == order(a.skip(j), b.skip(j)),
+    decreases j,
+{
+    reveal(crate::tree::trusted::bytes_order);
+    if j > 0 {
+        order_skips(a.skip(1), b.skip(1), j - 1);
+        assert(a.skip(1).skip(j - 1) =~= a.skip(j) && b.skip(1).skip(j - 1) =~= b.skip(j));
+    } else {
+        assert(a.skip(0) =~= a && b.skip(0) =~= b);
+    }
+}
+
+/// Only the same bytes order as equal.
+proof fn order_equal(a: Seq<u8>, b: Seq<u8>)
+    ensures
+        order(a, b) == core::cmp::Ordering::Equal <==> a == b,
+    decreases a.len(),
+{
+    reveal(crate::tree::trusted::bytes_order);
+    if a.len() > 0 && b.len() > 0 {
+        order_equal(a.skip(1), b.skip(1));
+        if a.skip(1) == b.skip(1) && a[0] == b[0] {
+            assert forall|i: int| 0 <= i < a.len() implies a[i] == b[i] by {
+                if i > 0 {
+                    assert(a[i] == a.skip(1)[i - 1] && b[i] == b.skip(1)[i - 1]);
+                }
+            }
+        }
+    }
+    assert(a.len() == b.len() && (forall|i: int| 0 <= i < a.len() ==> a[i] == b[i]) ==> a =~= b);
+}
+
+/// `a` is above `b` where `b` is below `a`.
+proof fn order_flips(a: Seq<u8>, b: Seq<u8>)
+    ensures
+        order(a, b) == core::cmp::Ordering::Greater <==> below(b, a),
+    decreases a.len(),
+{
+    reveal(crate::tree::trusted::bytes_order);
+    if a.len() > 0 && b.len() > 0 && a[0] == b[0] {
+        order_flips(a.skip(1), b.skip(1));
+    }
+}
+
+/// Below is transitive.
+proof fn below_chains(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
+    requires
+        below(a, b),
+        below(b, c),
+    ensures
+        below(a, c),
+    decreases a.len(),
+{
+    reveal(crate::tree::trusted::bytes_order);
+    if a.len() > 0 && b.len() > 0 && c.len() > 0 && a[0] == b[0] && b[0] == c[0] {
+        below_chains(a.skip(1), b.skip(1), c.skip(1));
+    }
+}
+
+/// The keys of a sorted page rise: an earlier one is below a later one.
+proof fn keys_rise(p: Seq<u8>, i: int, j: int)
+    requires
+        entries_ok(p, nslots_of(p)),
+        0 <= i < j < nslots_of(p),
+    ensures
+        below(suffix_of(p, i), suffix_of(p, j)),
+    decreases j - i,
+{
+    assert(rises(p, j));
+    if i < j - 1 {
+        keys_rise(p, i, j - 1);
+        below_chains(suffix_of(p, i), suffix_of(p, j - 1), suffix_of(p, j));
+    }
+}
+
+/// What `a` and `c` start with in common, every `b` between them starts with too.
+proof fn between(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, cut: int)
+    requires
+        a == b || below(a, b),
+        b == c || below(b, c),
+        0 <= cut <= a.len(),
+        cut <= c.len(),
+        forall|i: int| 0 <= i < cut ==> a[i] == c[i],
+    ensures
+        cut <= b.len(),
+        forall|i: int| 0 <= i < cut ==> a[i] == b[i],
+    decreases cut,
+{
+    reveal(crate::tree::trusted::bytes_order);
+    if cut > 0 {
+        between(a.skip(1), b.skip(1), c.skip(1), cut - 1);
+        assert forall|i: int| 0 <= i < cut implies a[i] == b[i] by {
+            if i > 0 {
+                assert(a[i] == a.skip(1)[i - 1] && b[i] == b.skip(1)[i - 1]);
+            }
+        }
+    }
+}
+
+/// A key `k` that does not start with `pre` is on the same side of every key that does as it is of `pre`.
+proof fn outside(k: Seq<u8>, pre: Seq<u8>, s: Seq<u8>)
+    requires
+        !begins(k, pre),
+    ensures
+        order(k, pre + s) == order(k, pre),
+        order(k, pre) != core::cmp::Ordering::Equal,
+    decreases k.len(),
+{
+    reveal(crate::tree::trusted::bytes_order);
+    if k.len() > 0 && pre.len() > 0 {
+        assert((pre + s)[0] == pre[0]);
+        if k[0] == pre[0] {
+            assert((pre + s).skip(1) =~= pre.skip(1) + s);
+            if begins(k.skip(1), pre.skip(1)) {
+                assert forall|i: int| 0 <= i < pre.len() implies pre[i] == k[i] by {
+                    if i > 0 {
+                        assert(pre[i] == pre.skip(1)[i - 1] && k[i] == k.skip(1)[i - 1]);
+                    }
+                }
+            }
+            outside(k.skip(1), pre.skip(1), s);
+        }
+    }
+}
+
+/// The first place where the bytes of two numbers differ. The smaller number has the smaller byte there.
+proof fn be64_orders(a: Seq<u8>, b: Seq<u8>) -> (j: int)
+    requires
+        a.len() == 8,
+        b.len() == 8,
+        crate::tree::trusted::be64(a) < crate::tree::trusted::be64(b),
+    ensures
+        0 <= j < 8,
+        a[j] < b[j],
+        forall|i: int| 0 <= i < j ==> a[i] == b[i],
+{
+    reveal(crate::tree::trusted::be64);
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = (a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    assert(a0 < b0 || a0 == b0 && (a1 < b1 || a1 == b1 && (a2 < b2 || a2 == b2 && (a3 < b3 || a3 == b3 && (a4 < b4 || a4
+        == b4 && (a5 < b5 || a5 == b5 && (a6 < b6 || a6 == b6 && a7 < b7))))))) by (bit_vector)
+        requires
+            (a0 as u64) << 56 | (a1 as u64) << 48 | (a2 as u64) << 40 | (a3 as u64) << 32 | (a4 as u64) << 24
+                | (a5 as u64) << 16 | (a6 as u64) << 8 | (a7 as u64) < (b0 as u64) << 56 | (b1 as u64) << 48
+                | (b2 as u64) << 40 | (b3 as u64) << 32 | (b4 as u64) << 24 | (b5 as u64) << 16 | (b6 as u64) << 8
+                | (b7 as u64),
+    ;
+    if a0 < b0 {
+        0
+    } else if a1 < b1 {
+        1
+    } else if a2 < b2 {
+        2
+    } else if a3 < b3 {
+        3
+    } else if a4 < b4 {
+        4
+    } else if a5 < b5 {
+        5
+    } else if a6 < b6 {
+        6
+    } else {
+        7
+    }
+}
+
+/// A key with the smaller number is below.
+proof fn head_below(a: Seq<u8>, b: Seq<u8>)
+    requires
+        head_of(a) < head_of(b),
+    ensures
+        below(a, b),
+{
+    reveal(crate::tree::trusted::bytes_order);
+    let j = be64_orders(padded(a), padded(b));
+    // up to the first byte that differs, or to the end of `a`, they are the same
+    let m = if j < a.len() { j } else { a.len() as int };
+    assert forall|i: int| 0 <= i < m implies a[i] == b[i] by {
+        assert(padded(a)[i] == padded(b)[i]);
+    }
+    order_skips(a, b, m);
+}
+
+/// Keys whose numbers differ order as the numbers do.
+proof fn head_orders(a: Seq<u8>, b: Seq<u8>)
+    ensures
+        head_of(a) < head_of(b) ==> below(a, b),
+        head_of(a) > head_of(b) ==> order(a, b) == core::cmp::Ordering::Greater,
+{
+    if head_of(a) < head_of(b) {
+        head_below(a, b);
+    }
+    if head_of(a) > head_of(b) {
+        head_below(b, a);
+        order_flips(a, b);
+    }
+}
+
+/// The number of 8 bytes, with all but its first `len` bytes set to zero, is the number of those `len` bytes.
+proof fn masked(w: Seq<u8>, len: usize)
+    requires
+        w.len() == 8,
+        len < 8,
+    ensures
+        crate::tree::trusted::be64(w) & !(u64::MAX >> ((8 * len) as usize)) == head_of(w.take(len as int)),
+{
+    reveal(crate::tree::trusted::be64);
+    let (w0, w1, w2, w3, w4, w5, w6, w7) = (w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    let t = padded(w.take(len as int));
+    let (t0, t1, t2, t3, t4, t5, t6, t7) = (t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+    assert(((w0 as u64) << 56 | (w1 as u64) << 48 | (w2 as u64) << 40 | (w3 as u64) << 32 | (w4 as u64) << 24
+        | (w5 as u64) << 16 | (w6 as u64) << 8 | (w7 as u64)) & !(u64::MAX >> ((8 * len) as usize)) == (t0 as u64) << 56
+        | (t1 as u64) << 48 | (t2 as u64) << 40 | (t3 as u64) << 32 | (t4 as u64) << 24 | (t5 as u64) << 16
+        | (t6 as u64) << 8 | (t7 as u64)) by (bit_vector)
+        requires
+            len < 8,
+            t0 == if len > 0 { w0 } else { 0u8 },
+            t1 == if len > 1 { w1 } else { 0u8 },
+            t2 == if len > 2 { w2 } else { 0u8 },
+            t3 == if len > 3 { w3 } else { 0u8 },
+            t4 == if len > 4 { w4 } else { 0u8 },
+            t5 == if len > 5 { w5 } else { 0u8 },
+            t6 == if len > 6 { w6 } else { 0u8 },
+            t7 == 0u8,
+    ;
+}
+
 /// Bit `at` of `bits` is set.
 pub open spec fn is_set(bits: Seq<u64>, at: int) -> bool {
     bits[at / 64] >> ((at % 64) as u64) & 1 == 1
@@ -347,6 +586,11 @@ pub open(super) spec fn header_ok(p: Seq<u8>) -> bool {
 /// Entries `i` and `j` share no byte.
 pub open spec fn apart(p: Seq<u8>, i: int, j: int) -> bool {
     end_of(p, i) <= slot_of(p, j) || end_of(p, j) <= slot_of(p, i)
+}
+
+/// The order `std` gives two byte slices.
+pub open spec fn order(a: Seq<u8>, b: Seq<u8>) -> core::cmp::Ordering {
+    crate::tree::trusted::bytes_order(a, b)
 }
 
 /// `a` is below `b`, as `std` orders byte slices.
