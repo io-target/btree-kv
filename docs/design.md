@@ -157,6 +157,7 @@ This file describes what is built. It grows with each commit.
 - [46. TLA+: a model of commit, checkpoint, crash and replay](#46-tla-a-model-of-commit-checkpoint-crash-and-replay)
 - [47. Verus: a proof of the delta page decoders](#47-verus-a-proof-of-the-delta-page-decoders)
 - [48. Verus: what is written is read back](#48-verus-what-is-written-is-read-back)
+- [49. Verus: a proof of `validate`](#49-verus-a-proof-of-validate)
 
 ## 1. `io`: the device and the clock
 
@@ -3751,3 +3752,63 @@ Test: a wrong body is refused with `postcondition not satisfied`: the
 change list chain and the delta directory swapped in `Slot::encode`, the
 length of the value before that of the key in `put`, or `at` for
 `at - HDR` in `wal::encode`.
+
+## 49. Verus: a proof of `validate`
+
+A page read from the device goes through `page::validate` before anything
+else reads it. The spec function `valid_page` says what a page is, and the
+proof ties the two: if `validate` gives `Ok`, the page is valid. The proof
+covers `validate`, `take` and the readers that `validate` calls.
+
+| Proved of `validate`, for any bytes | |
+|---|---|
+| Always | No panic, no index out of bounds, no overflow, and the loops end |
+| `Ok`: the header | The page has 4 KiB to 32 KiB, kind and level agree, only a leaf has a prefix, and an interior page has an entry |
+| `Ok`: the slot array | It lies below the heap |
+| `Ok`: each entry | It lies inside the heap, and its key with the prefix is at most `max_key` long |
+| `Ok`: two entries | They share no byte |
+| `Ok`: the keys | They rise strictly |
+| `Ok`: the heap | The entries and the holes fill it |
+
+| Proved of the functions it calls | |
+|---|---|
+| `take(bits, from, to)` gives `true` | No bit of `from..to` was set before, all are now, and every other bit is as it was |
+| `kind`, `nslots`, `slot`, `entry_len`, `suffix`, ... | Each returns what the spec function of the format says. Of `stored_crc`, only that it does not panic |
+
+Not proved: that every valid page is accepted, which error comes back, and
+that magic, version, checksum and address are right. `valid_page` leaves
+those four out: they are about the image on the device, and a page that
+changes in memory has an old checksum until `seal`.
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each, one on each constant they name and on each loop, and three hint lines | `src/tree/page.rs` |
+| `valid_page`, the contracts, the invariants of the loops, the lemmas | `src/tree/page/proof.rs` |
+| Trusted: `std` orders two byte slices by the first byte that differs; if there is none, the shorter one is below (`std_orders_bytes`) | `src/tree/trusted.rs` |
+
+It also trusts `crc32c_append` (section 42.3) and `vstd`'s contracts for
+the other operations used, such as `from_le_bytes`, `copy_from_slice`,
+slices of slices and a `for` over a range.
+
+What the callers must keep. Verus does not check them. `validate` and
+`max_key` ask nothing, and only `validate` calls `take`:
+
+| Function | Asked | Why it holds |
+|---|---|---|
+| The readers of the header, such as `kind`, `nslots` and `heap` | `has_header`: `p` has at least 32 bytes | Every page has `Config::page_size` bytes, at least 4 KiB as `Core::blocks_per_page` checks. `Core` allocates it so and refuses another length after a read. It relies on the device for the length of a new buffer, and of one that comes back from a write |
+| `bytes`, `u16_at` | The bytes lie in `p` | They are in the header, in a slot or in an entry of a valid page, or `search` got them from `p.get` |
+| `slot` | Slot `i` lies in `p` | `i < nslots(p)`, and the slot array of a valid page lies below the heap |
+| `entry_len` | The 4 bytes at `off` lie in `p` | `off` is the slot of an entry. In a valid page an entry has at least 4 bytes and lies in the page |
+| `suffix` | Slot `i` lies in `p`, and entry `i` is as `valid_page` says | `i < nslots(p)` of a valid page |
+
+A page in memory comes from `validate`, or from `init` and the functions
+of `page.rs` that change it; the device gives it back unchanged after a
+write. That those functions keep it valid is not proved: the model tests
+call `validate` after the changes. Nor is it proved that each caller
+passes `i < nslots(p)`.
+
+Test: a wrong body is refused. If `validate` does not look at the result
+of `take`, or lets equal keys pass, Verus says `invariant not satisfied at
+end of loop body`; if its last check lets the entries and the holes be
+less than the heap, `postcondition not satisfied`. If `valid_page` leaves
+out one of its points, `assertion failed`.
