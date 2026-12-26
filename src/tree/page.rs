@@ -40,6 +40,7 @@ pub const MAGIC: u16 = 0x5442;
 #[cfg_attr(feature = "verify", verus_spec)]
 pub const VERSION: u8 = 2;
 /// Longest prefix a leaf stores once.
+#[cfg_attr(feature = "verify", verus_spec)]
 pub const MAX_PREFIX: usize = 255;
 #[cfg_attr(feature = "verify", verus_spec)]
 pub const LEAF: u8 = 1;
@@ -481,6 +482,7 @@ fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
 
 /// Write the page again with a prefix of `q` bytes, and with all free space in the gap. Every key must share `q`
 /// bytes, and the result must fit: see [`used_with`].
+#[cfg_attr(feature = "verify", verus_spec(requires proof::rebuild_pre(old(p)@, q) ensures proof::rebuild_post(old(p)@, final(p)@, q)))]
 fn rebuild(p: &mut [u8], q: usize) {
     let (n, old) = (nslots(p), prefix_len(p));
     let hdr = if is_leaf(p) { 4 } else { 2 };
@@ -492,7 +494,10 @@ fn rebuild(p: &mut [u8], q: usize) {
     }
     pre.truncate(q);
     let mut heap = Vec::with_capacity(p.len());
+    #[cfg_attr(verus_only, verus_spec(invariant proof::packing(p@, q, n, hdr, back@, cut, heap@, i)))]
     for i in 0..n {
+        #[cfg(feature = "verify")]
+        proof!(proof::packs(p@, q, n, hdr, back@, cut, heap@, i));
         let off = slot(p, i);
         let (len, klen) = (entry_len(p, off), u16_at(p, off));
         heap.extend_from_slice(&le16(klen + back.len() - cut));
@@ -507,10 +512,15 @@ fn rebuild(p: &mut [u8], q: usize) {
     put_u16(p, field::HEAP, at);
     put_u16(p, field::HOLES, 0);
     // the entries lie one after the other
+    #[cfg_attr(verus_only, verus_spec(invariant proof::placing(vstd::prelude::old(p)@, p@, q, n, hdr, back@, cut, heap@, at, i)))]
     for i in 0..n {
+        #[cfg(feature = "verify")]
+        proof!(proof::places(vstd::prelude::old(p)@, p@, q, n, hdr, back@, cut, heap@, at, i));
         put_u16(p, HDR + q + SLOT * i, at);
         at += entry_len(p, at);
     }
+    #[cfg(feature = "verify")]
+    proof!(proof::rebuilt(vstd::prelude::old(p)@, p@, q, n, hdr, back@, cut, heap@, at));
 }
 
 /// Make the page empty again: no entry, no prefix, the whole body free.
