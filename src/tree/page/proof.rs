@@ -34,6 +34,38 @@ pub open spec fn u16_post(p: &[u8], at: usize, r: usize) -> bool {
     r == u16_in(p@, at as int)
 }
 
+/// The contract of `le16`: a number that fits is read back from the two bytes.
+pub open spec fn le16_post(v: usize, r: Seq<u8>) -> bool {
+    r.len() == 2 && (v <= u16::MAX ==> vstd::bytes::spec_u16_from_le_bytes(r) == v)
+}
+
+/// The contract of `put_u16`: the two bytes at `at` hold `v`, if it fits, and no other byte changes. The last line is
+/// said of every `j` that is `at`, because a caller reads the number at a sum that the solver does not see as `at`.
+pub open spec fn put_u16_post(old: Seq<u8>, new: Seq<u8>, at: usize, v: usize) -> bool {
+    &&& new.len() == old.len()
+    &&& forall|i: int| 0 <= i < old.len() && !(at <= i < at + 2) ==> new[i] == old[i]
+    &&& forall|j: int|
+        0 <= j && j + 2 <= new.len() && (j + 2 <= at || at + 2 <= j)
+            ==> #[trigger] u16_in(new, j) == u16_in(old, j)
+    &&& v <= u16::MAX ==> forall|j: int| j == at ==> #[trigger] u16_in(new, j) == v
+}
+
+/// The hint in `put_u16`: a number that lies in bytes which did not change is the same number.
+pub proof fn others_stay(old: Seq<u8>, new: Seq<u8>, at: usize)
+    requires
+        new.len() == old.len(),
+        forall|i: int| 0 <= i < old.len() && !(at <= i < at + 2) ==> new[i] == old[i],
+    ensures
+        forall|j: int|
+            0 <= j && j + 2 <= new.len() && (j + 2 <= at || at + 2 <= j)
+                ==> #[trigger] u16_in(new, j) == u16_in(old, j),
+{
+    assert forall|j: int| 0 <= j && j + 2 <= new.len() && (j + 2 <= at || at + 2 <= j) implies #[trigger] u16_in(new, j)
+        == u16_in(old, j) by {
+        assert(new.subrange(j, j + 2) =~= old.subrange(j, j + 2));
+    }
+}
+
 /// Longest key a page of `psz` bytes takes.
 pub open spec fn max_key_of(psz: int) -> int {
     psz / 8

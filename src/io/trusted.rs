@@ -27,6 +27,12 @@ pub assume_specification<T: Clone>[ <[T]>::fill ](s: &mut [T], value: T)
 ;
 
 /// `from_le_bytes` reads the bytes back as `x`.
+pub assume_specification[ u16::to_le_bytes ](x: u16) -> (r: [u8; 2])
+    ensures
+        vstd::bytes::spec_u16_from_le_bytes(r@) == x,
+;
+
+/// `from_le_bytes` reads the bytes back as `x`.
 pub assume_specification[ u32::to_le_bytes ](x: u32) -> (r: [u8; 4])
     ensures
         vstd::bytes::spec_u32_from_le_bytes(seq![r[0], r[1], r[2], r[3]]) == x,

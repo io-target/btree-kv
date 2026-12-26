@@ -146,12 +146,16 @@ fn u16_at(p: &[u8], at: usize) -> usize {
 }
 
 /// `v` as the two bytes a page stores it in.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::le16_post(v, r@)))]
 fn le16(v: usize) -> [u8; 2] {
     (v as u16).to_le_bytes()
 }
 
+#[cfg_attr(feature = "verify", verus_spec(requires proof::holds(old(p), at, 2) ensures proof::put_u16_post(old(p)@, final(p)@, at, v)))]
 fn put_u16(p: &mut [u8], at: usize, v: usize) {
     p[at..at + 2].copy_from_slice(&le16(v));
+    #[cfg(feature = "verify")]
+    proof!(proof::others_stay(old(p)@, p@, at));
 }
 
 /// Write `parts` one after the other, from `at` on.
