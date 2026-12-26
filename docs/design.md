@@ -431,6 +431,10 @@ before it enters memory:
 A page that fails gives `Error::Corrupt` for the call that needed it.
 Other pages keep working.
 
+A child reference to an address that is not in use (free, or given up as
+in section 8.3) is `Corrupt` before anything is read. Within a step the
+tree and the pages in use agree, so only damage explains it.
+
 ### 6.3 Shadow addresses
 
 A page that was written is never written again in place.
@@ -1035,18 +1039,39 @@ dead list:
 | Dead page | How it is given up |
 |---|---|
 | A leaf that is not in memory | By its address alone: no read |
-| A page in memory | Its children join the dead list; the page is dropped |
+| A page in memory | Its children join the dead list; the page is dropped. A damaged page can name a living one, so the tree is followed to its first key first (see below) |
 | An interior page that is not in memory | It must be read first, to learn its children |
 
-`apply` reaps what needs no read at once. The rest is reaped before the
-next freeze: **a checkpoint never holds dead subtrees.** That keeps the
+`apply` reaps at once, up to the first page that must be read. The rest is
+reaped before the next freeze: **a checkpoint never holds dead subtrees.** That keeps the
 dead list out of the device format: a crash before the checkpoint simply
 replays the range delete from the log. In the same test, freeing over 600
 pages took fewer than one read per 20 pages.
 
-If a dead interior page cannot be read, that one page is given up and
-what lies below it leaks. `Tree::leaked` counts such subtrees; the tree
-works on.
+A page that waits in the dead list can still be written by the running
+checkpoint, which gives it a new checksum. For an interior page the write
+also puts that checksum where the dead list, or a dead page above it,
+names the page. Without it, a page evicted in the meantime would be
+refused when `reap` reads it, and leak.
+
+If a dead interior page is damaged, or is not the page the dead entry
+names, it leaks with what lies below it. `Tree::leaked` counts such
+subtrees; the tree works on.
+
+A damaged page can name a page of the living tree, and then die. `reap`
+leaves such a page alone where it can tell without a read of that page:
+
+| The dead entry names | What happens |
+|---|---|
+| An address that is not in use, a root slot, or a page of the bitmap, the change lists or the deltas | Nothing: it is no page to give up |
+| A page that an entry which stays in the same parent names too | It does not join the dead list |
+| A page in memory of another level, or one that the tree, followed to the first key of the page, still names | It stays. Pages missing on that way are read first; if one cannot be read, the page is given up: nothing can reach it while that page is unreadable |
+
+One case is left. A leaf entry can name a page that is not in memory and
+that another parent names. Only a read of every dead leaf would show it,
+so the page is given up. A read through the living tree is then `Corrupt`,
+until the address is used again: a parent does not hold the checksum of a
+dirty page, so a new leaf at that address is taken for the old one.
 
 ### 13.3 Range deletes in a batch
 
@@ -1409,8 +1434,9 @@ memory anyway, under its old address. Since leaves can now go back to an
 old address, that stale copy could share an address with a live page, and
 evicting it removed the live page from the lookup table.
 
-`install` now refuses a page whose address is retired or free. The caller
-runs its step again and asks for what it needs now.
+`install` now refuses a page whose address is free, retired, or in the
+list of pages that the running checkpoint will free. The caller runs its
+step again and asks for what it needs now.
 
 ### 21.4 Tests
 

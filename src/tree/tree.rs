@@ -566,12 +566,16 @@ impl<D: Device + Clone> Tree<D> {
         Ok(Freeze::Done(pages))
     }
 
-    /// Bring a dead interior page into memory so that its children can be given up. A page that cannot be read is
-    /// given up alone, and what lies below it leaks.
+    /// Bring a page that [`Core::reap`] asked for into memory: a dead interior page, so that its children can be given
+    /// up, or a page of the living tree on the way to a page that may be dead. A dead page that is damaged leaks, with
+    /// what lies below it. A living page that cannot be read is an error for the calls that need it, not here.
     async fn load_dead(&self, want: Want) -> Result<()> {
-        match self.make_available(want).await {
+        let r = self.make_available(want).await;
+        let mut core = self.core.borrow_mut();
+        match r {
+            Err(_) if core.is_way_lost(want) => Ok(()),
             Err(Error::Corrupt(_)) => {
-                self.core.borrow_mut().forget_dead(want.child.addr);
+                core.forget_dead(want.child.addr);
                 Ok(())
             }
             r => r,
@@ -1643,6 +1647,293 @@ pub(crate) mod tests {
         // the leaf is still a page of the tree: a read of its first key ends, with the value
         let (first, v) = model.iter().next().unwrap();
         assert_eq!(block_on(t.0.get(first)).unwrap().as_ref(), Some(v));
+    }
+
+    /// A tree of three levels, reopened, with every page in memory and clean. A read of it that does not end panics in
+    /// `block_on`, because each read waits.
+    fn loaded() -> (T, Model) {
+        let (mut t, model) = filled(3000, &mut Rng::new(36));
+        let mut t = t.reopen();
+        assert_eq!(t.height(), 3);
+        for k in model.keys() {
+            t.get(k);
+        }
+        t.dev().delay_up_to(2);
+        (t, model)
+    }
+
+    #[test]
+    fn a_child_at_an_address_that_is_not_in_use_is_an_error_for_every_call() {
+        let (t, model) = loaded();
+        let (first, _) = model.iter().next().unwrap();
+        for addr in [60000, 1 << 40] {
+            let mut core = t.0.core.borrow_mut();
+            page::set_child(core.root_page_mut(), 0, ChildRef { addr, crc: 7 });
+            drop(core);
+            let corrupt = |r: Result<()>| assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
+            corrupt(block_on(t.0.get(first)).map(drop));
+            corrupt(block_on(t.0.get_le_with(first, |_, _| ())).map(drop));
+            let mut all = Cursor::new(b"", None);
+            corrupt(block_on(t.0.scan(&mut all, |_, _| ControlFlow::Continue(()))));
+            corrupt(block_on(t.0.put(first, b"v")));
+            corrupt(block_on(t.0.check()).map(drop));
+        }
+        // a scan looks for a leaf in its own way
+        let (t, _) = loaded();
+        {
+            let mut core = t.0.core.borrow_mut();
+            let above = core.clean_pages(1)[0].0;
+            page::set_child(core.page_mut(above), 0, ChildRef { addr: 60000, crc: 7 });
+        }
+        let r = block_on(t.0.scan(&mut Cursor::new(b"", None), |_, _| ControlFlow::Continue(())));
+        assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
+        let (last, v) = model.iter().next_back().unwrap();
+        assert_eq!(
+            block_on(t.0.get(last)).unwrap().as_ref(),
+            Some(v),
+            "other pages still work"
+        );
+    }
+
+    #[test]
+    fn a_child_at_an_address_the_tree_gave_up_is_an_error() {
+        let (mut t, _) = loaded();
+        let (first, second) = {
+            // the second leaf entry names the first leaf too
+            let mut core = t.0.core.borrow_mut();
+            let above = core.clean_pages(1)[0].0;
+            let p = core.page_mut(above);
+            let keys = (page::key(p, 0).into_owned(), page::key(p, 1).into_owned());
+            page::set_child(p, 1, page::child(p, 0));
+            keys
+        };
+        // the change moves the first leaf: its old address is given up
+        t.put(&first, b"v").unwrap();
+        let bad = block_on(t.0.get(&second));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        // the same while a checkpoint is written, which holds that address until it is durable
+        t.0.core.borrow_mut().write_whole();
+        block_on(t.0.checkpoint_begin(|| ())).unwrap();
+        let bad = block_on(t.0.get(&second));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        block_on(t.0.checkpoint_end(b"")).unwrap();
+        assert_eq!(t.get(&first).as_deref(), Some(&b"v"[..]));
+    }
+
+    /// A key just below `k`: the last byte is one less.
+    fn below(k: &[u8]) -> Vec<u8> {
+        let mut k = k.to_vec();
+        *k.last_mut().unwrap() -= 1;
+        k
+    }
+
+    #[test]
+    fn a_dead_entry_at_an_address_that_is_not_in_use_is_passed_over() {
+        for level in [1, 2] {
+            let (mut t, model) = loaded();
+            let (from, to) = {
+                let mut core = t.0.core.borrow_mut();
+                let above = core.clean_pages(level)[0].0;
+                let p = core.page_mut(above);
+                page::set_child(p, 1, ChildRef { addr: 60000, crc: 7 });
+                (page::key(p, 1).into_owned(), page::key(p, 2).into_owned())
+            };
+            block_on(t.0.del_range(&below(&from), &to)).unwrap();
+            t.flush();
+            t.flush();
+            let (first, v) = model.iter().next().unwrap();
+            assert_eq!(t.get(first).as_ref(), Some(v), "level {level}");
+        }
+    }
+
+    #[test]
+    fn a_dead_entry_that_names_a_live_leaf_does_not_take_it_away() {
+        // the dead entry is in the page that names the leaf, or in the next page of that level; and what is not in
+        // memory: nothing, the leaf, or the page that names it
+        for (next_page, evicted) in [(0, None), (0, Some(0)), (1, None), (1, Some(1))] {
+            let (mut t, model) = loaded();
+            let (from, to) = {
+                let mut core = t.0.core.borrow_mut();
+                let leaf = core.clean_pages(0)[0].1;
+                let above = core.clean_pages(1)[next_page].0;
+                let p = core.page_mut(above);
+                assert!(page::nslots(p) > 3);
+                page::set_child(p, 2, leaf);
+                (page::key(p, 1).into_owned(), page::key(p, 3).into_owned())
+            };
+            let (first, v) = model.iter().next().unwrap();
+            if let Some(level) = evicted {
+                let mut core = t.0.core.borrow_mut();
+                let f = core.clean_pages(level)[0].0;
+                core.evict(f);
+            }
+            // entry 2 lies wholly inside the range
+            block_on(t.0.del_range(&from, &to)).unwrap();
+            let got = block_on(t.0.get(first));
+            assert_eq!(got.unwrap().as_ref(), Some(v), "{next_page} {evicted:?}");
+            t.flush();
+            let got = block_on(t.0.get(first));
+            assert_eq!(got.unwrap().as_ref(), Some(v), "{next_page} {evicted:?}");
+        }
+    }
+
+    #[test]
+    fn a_dead_entry_that_names_a_live_page_of_another_level_does_not_take_it_away() {
+        let (mut t, model) = loaded();
+        let (from, to) = {
+            // the second child of the root names the first leaf of the tree, which is two levels down
+            let mut core = t.0.core.borrow_mut();
+            let leaf = core.clean_pages(0)[0].1;
+            let root = core.root_page_mut();
+            let range = (page::key(root, 1).into_owned(), page::key(root, 2).into_owned());
+            page::set_child(root, 1, leaf);
+            range
+        };
+        {
+            let mut core = t.0.core.borrow_mut();
+            let f = core.clean_pages(0)[0].0;
+            core.evict(f);
+        }
+        block_on(t.0.del_range(&below(&from), &to)).unwrap();
+        // the checkpoint reads the dead page, and it is refused
+        t.flush();
+        t.flush();
+        let (first, v) = model.iter().next().unwrap();
+        assert_eq!(block_on(t.0.get(first)).unwrap().as_ref(), Some(v));
+    }
+
+    #[test]
+    fn a_checkpoint_does_not_follow_an_entry_to_a_dirty_page_of_another_level() {
+        let (mut t, model) = loaded();
+        let (first, _) = model.iter().next().unwrap();
+        let above = t.0.core.borrow().clean_pages(1)[0].0;
+        t.put(first, b"v").unwrap();
+        {
+            // entry 1 names an address that was free, and that the root got since
+            let mut core = t.0.core.borrow_mut();
+            let addr = core.root_addr();
+            page::set_child(core.page_mut(above), 1, ChildRef { addr, crc: 0 });
+        }
+        t.flush();
+        assert_eq!(t.reopen().get(first).as_deref(), Some(&b"v"[..]));
+    }
+
+    #[test]
+    fn a_dirty_page_that_two_entries_name_is_written_once() {
+        // the damaged entry comes after the true one, or before it
+        for (entry, damaged) in [(0, 1), (1, 0)] {
+            let (mut t, _) = loaded();
+            let above = t.0.core.borrow().clean_pages(1)[0].0;
+            let before = t.0.core.borrow().loaded_leaves();
+            let key_of = |i| page::key(t.0.core.borrow_mut().page_mut(above), i).into_owned();
+            let (k, other) = (key_of(entry), key_of(2));
+            t.put(&k, b"v").unwrap();
+            {
+                // it names an address that was free, and that the leaf of the other entry got since
+                let mut core = t.0.core.borrow_mut();
+                let addr = core.loaded_leaves().into_iter().find(|a| !before.contains(a)).unwrap();
+                page::set_child(core.page_mut(above), damaged, ChildRef { addr, crc: 0 });
+                core.write_whole();
+            }
+            // a change right after the freeze: the checkpoint writes a copy of the page with the two entries
+            let mut b = Batch::new();
+            b.put(&other, b"later");
+            let change = || assert!(t.0.core.borrow_mut().apply(b.ops()).is_ok());
+            block_on(t.0.checkpoint_begin(change)).unwrap();
+            block_on(t.0.checkpoint_end(b"")).unwrap();
+            assert_eq!(t.get(&k).as_deref(), Some(&b"v"[..]));
+            assert_eq!(open(t.dev()).get(&k).as_deref(), Some(&b"v"[..]), "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_dead_leaf_entry_that_names_a_page_of_no_tree_does_not_give_it_up() {
+        for slot in [true, false] {
+            let (mut t, model) = loaded();
+            let (from, to) = {
+                // the second leaf entry names a root slot, or a page of the bitmap
+                let mut core = t.0.core.borrow_mut();
+                let addr = if slot { 0 } else { core.bitmap_pages().0[0] };
+                let above = core.clean_pages(1)[0].0;
+                let p = core.page_mut(above);
+                page::set_child(p, 1, ChildRef { addr, crc: 7 });
+                (page::key(p, 1).into_owned(), page::key(p, 2).into_owned())
+            };
+            block_on(t.0.del_range(&below(&from), &to)).unwrap();
+            // enough checkpoints to write the whole bitmap again, which gives up its old pages
+            let (first, _) = model.iter().next().unwrap();
+            for _ in 0..8 {
+                t.put(first, b"v").unwrap();
+                t.flush();
+            }
+            assert_eq!(t.reopen().get(first).as_deref(), Some(&b"v"[..]), "slot {slot}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_read_does_not_keep_dead_pages_in_memory() {
+        let (mut t, model) = loaded();
+        let (left, at, from, to) = {
+            let core = t.0.core.borrow();
+            let above = core.clean_pages(1);
+            (above[0].0, above[0].1, above[1].2.clone(), above[2].2.clone())
+        };
+        let mut b = Batch::new();
+        for (k, _) in model.range(from.clone()..to.clone()) {
+            b.put(k, b"dirty");
+        }
+        t.apply(&b).unwrap();
+        // The whole page above these leaves dies. The way to their keys now leads to the page on the left, which is not
+        // in memory and damaged on the device.
+        t.0.core.borrow_mut().evict(left);
+        t.dev().flip_byte(at.addr, 100);
+        block_on(t.0.del_range(&from, &to)).unwrap();
+        t.flush();
+        assert_eq!((t.0.leaked(), t.0.dirty_pages()), (0, 0));
+        let (last, v) = model.iter().next_back().unwrap();
+        assert_eq!(t.get(last).as_ref(), Some(v));
+    }
+
+    #[test]
+    fn a_dead_page_that_the_checkpoint_writes_does_not_leak() {
+        // Not in memory: a dead page (1), or the page left of the range (0), which the way to the dead keys leads to.
+        // The range delete stops there, and page 2 waits. `again`: page 2 changed after the freeze, so the checkpoint
+        // writes a copy of it, and the pages below it die with the page in memory.
+        for (evicted, again) in [(1, false), (1, true), (0, false), (0, true)] {
+            let mut t = tree();
+            for n in 0..700 {
+                t.put(&key(n, 500), b"v").unwrap();
+            }
+            let mut t = t.reopen();
+            assert_eq!(t.height(), 4);
+            assert_eq!(t.check(), Ok(700));
+            let above = t.0.core.borrow().clean_pages(2);
+            assert!(above.len() > 3);
+            let from = if evicted == 1 { key(8, 500) } else { above[1].2.clone() };
+            t.put(&above[2].2, b"dirty").unwrap();
+            {
+                let mut core = t.0.core.borrow_mut();
+                core.write_whole();
+                core.evict(above[evicted].0);
+            }
+            let mut b = Batch::new();
+            if again {
+                b.put(&below(&above[3].2), b"later");
+            }
+            let mut del = Batch::new();
+            del.del_range(&from, &above[3].2);
+            let change = || {
+                block_on(t.0.apply(&b)).unwrap();
+                block_on(t.0.apply(&del)).unwrap();
+                assert!(t.0.core.borrow().has_dead(), "page 2 waits");
+            };
+            block_on(t.0.checkpoint_begin(change)).unwrap();
+            t.0.evict_clean();
+            block_on(t.0.checkpoint_end(b"")).unwrap();
+            t.flush();
+            assert_eq!(t.0.leaked(), 0, "{evicted} {again}");
+            assert!(t.reopen().check().is_ok(), "{evicted} {again}");
+        }
     }
 
     #[test]
@@ -2987,6 +3278,37 @@ pub(crate) mod tests {
             "the stale leaf stays out"
         );
         assert_eq!(block_on(tree.get(&k)), Ok(None));
+        assert!(block_on(tree.check()).is_ok());
+    }
+
+    #[test]
+    fn a_page_that_arrives_after_the_freeze_that_gave_it_up_is_not_installed() {
+        let (mut t, _) = filled(3000, &mut Rng::new(130));
+        let t = t.reopen();
+        let tree = &t.0;
+        let k = key(2500, 8);
+        let want = loop {
+            let Err(Stop::Want(want)) = tree.core.borrow().find(&k) else {
+                panic!("the leaf is in memory");
+            };
+            if want.level == 0 {
+                break want;
+            }
+            block_on(tree.make_available(want)).unwrap();
+        };
+        // its read is "in flight" while a range delete drops the leaf and a checkpoint starts
+        let block = tree.core.borrow().block_of(want.child.addr);
+        let (r, buf) = block_on(tree.dev.read_at(block, tree.dev.alloc(PSZ)));
+        r.unwrap();
+        block_on(tree.del_range(&key(1000, 8), &key(4000, 8))).unwrap();
+        block_on(tree.checkpoint_begin(|| ())).unwrap();
+        tree.core.borrow_mut().install(want, buf).unwrap();
+        assert_eq!(
+            tree.core.borrow().state_of(want.child.addr),
+            PageState::Absent,
+            "the end of the checkpoint frees this address"
+        );
+        block_on(tree.checkpoint_end(b"")).unwrap();
         assert!(block_on(tree.check()).is_ok());
     }
 }
