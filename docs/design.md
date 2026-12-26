@@ -158,6 +158,7 @@ This file describes what is built. It grows with each commit.
 - [47. Verus: a proof of the delta page decoders](#47-verus-a-proof-of-the-delta-page-decoders)
 - [48. Verus: what is written is read back](#48-verus-what-is-written-is-read-back)
 - [49. Verus: a proof of `validate`](#49-verus-a-proof-of-validate)
+- [50. Verus: a proof of the read accessors of a page](#50-verus-a-proof-of-the-read-accessors-of-a-page)
 
 ## 1. `io`: the device and the clock
 
@@ -3812,3 +3813,76 @@ of `take`, or lets equal keys pass, Verus says `invariant not satisfied at
 end of loop body`; if its last check lets the entries and the holes be
 less than the heap, `postcondition not satisfied`. If `valid_page` leaves
 out one of its points, `assertion failed`.
+
+## 50. Verus: a proof of the read accessors of a page
+
+`validate` promises that no accessor can panic on a page it accepts. The
+proof of section 49 says what such a page is. This one covers the
+accessors that read it, and shows that `search` finds the right place.
+
+| Function | Proved |
+|---|---|
+| Each function named below | No panic, no index out of bounds, no overflow, and the loops end |
+| `prefix`, `key`, `key_into`, `value`, `child`, `free_space`, `used` | Each returns what the spec function of the format says |
+| `search(p, k)` gives `Ok(i)` | The key of entry `i` is `k`, every key before `i` is below `k`, and every key after it is above |
+| `search(p, k)` gives `Err(i)` | Every key before `i` is below `k`, and every key from `i` on is above it |
+| `route(p, k)` | The last entry whose key is not above `k`, or entry 0 if there is none |
+| `head`, `shared`, `shared_start` | `head` is the number of the first eight bytes, filled with zeros. `shared` is the length of the common beginning. What `shared_start` leaves out, `k` and every key from entry 1 on start with |
+
+`readers_keep_their_contracts` in the proof file puts it together: on a
+page for which `valid_page` holds, each reader may be called for every
+entry, and `search` and `route` for any key.
+
+How the proof of `search` goes:
+
+1. Neighbours rise on a valid page, so any earlier key is below any later
+   one.
+2. Two keys that start with the same bytes order as their rests do. So the
+   prefix of the page, and what the keys of an interior page share, can be
+   left out of each compare.
+3. Keys whose `head` numbers differ order as the numbers do. The word read
+   from the page, with what lies after a short key set to zero, is the
+   `head` of that key.
+4. The loop keeps: the keys before `lo` are below `k`, and those from `hi`
+   on are above. If the first key was left out, it is compared at the end.
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each, one on each loop, and four hint lines: one in `head`, three in `search` | `src/tree/page.rs` |
+| The spec functions, the contracts, the lemmas | `src/tree/page/proof.rs` |
+| Trusted, new: `u64::from_be_bytes` returns the number whose bytes, the highest first, are the 8 bytes given (`be64`). `vstd` has no contract for it | `src/tree/trusted.rs` |
+
+It also trusts the order of byte slices (`std_orders_bytes`, section 49)
+and `vstd`'s contracts for the other operations used, such as
+`starts_with`, `get` with a range and `extend_from_slice`.
+
+What the callers must keep. Verus does not check them. Each line follows
+from `valid_page(p)`, `i < nslots(p)` and, for `value` and `child`, the
+kind of the page:
+
+| Function | Asked | Why it holds |
+|---|---|---|
+| `prefix` | The header and the prefix lie in `p` | A page has at least 4 KiB, and the two take at most 287 bytes |
+| `gap`, `free_space` | The slot array ends at or below the heap | It does in a valid page, and in one that `init` just made. `open_entry` and `split` also call them on a page they are building, whose header is right at each of these calls |
+| `used` | The header is as `valid_page` says | Its callers, `core.rs`, `split_point` and `full_used`, have a page between two changes |
+| `key`, `key_into` | Slot `i` and entry `i` are as `valid_page` says | `i` is below `nslots(p)`: it comes from a loop, or from `search` or `find_le` with no change of the page since, or it is the first or last entry of a page known to have one |
+| `value` | The same, and `p` is a leaf | The page is at level 0, and `validate` ties kind to level. On the way down the tree, a page of another level than its parent says is refused: by `install` when it comes from the device, by `resident` and `resident_for_scan` when it is in memory already. `delta::apply` gets a leaf, because `install` refuses a chain on any other page. For a page found in another way, the kind is not shown here |
+| `child`, `child_at` | The same, and `p` is an interior page | The page is above level 0, by the same checks and with the same limit. `i` can also come from `route`, be the entry before that one or a neighbour checked against `nslots(p)`, or be the place in its parent that a checkpoint noted for a page: the parent is copied before it changes. `del_range_in` reads `child` after it removed entries, but only entries above `i` and below `j`: `i` stays in its place, and entry `j` moves down to `first` |
+| `search`, `route` | The header is right, and the entries are as `valid_page` says | A page between two changes. An interior page without an entry is allowed: then `search` gives `Err(0)` and `route` gives 0 |
+| `child(p, route(p, k))` | The interior page has an entry | `validate` refuses one without, and the tree drops a page in the step that empties it |
+| `joined` | The two lengths can be added | Only `key` calls it |
+| `ChildRef::read` | 12 bytes | Only `child` calls it |
+| `shared_start` | As `search` | Only `search` calls it |
+
+As in section 49, it is not proved that a page stays valid when it
+changes. Nor is it proved that each caller passes an `i` in range and a
+page of the right kind. `lsn`, `full_used` and `split_point` read a page
+too and have no contract yet. `ChildRef::write` is marked `external`:
+Verus does not look at it, and nothing proved here calls it.
+
+Test: a wrong body is refused. If `value` starts at the key, if `search`
+takes equal numbers as equal keys, or if `route` gives `i` for `Err(i)`,
+Verus says `postcondition not satisfied`; if `search` does not invert the
+mask of a short key, `invariant not satisfied at end of loop body`; if it
+sets `lo = mid`, `decreases not satisfied at end of loop`. If the contract
+of `search` lets the key at `i` be `k` after `Err(i)`, `assertion failed`.
