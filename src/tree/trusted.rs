@@ -22,7 +22,8 @@ pub assume_specification[ u64::div_ceil ](lhs: u64, rhs: u64) -> (r: u64)
 ;
 
 /// The order `std` gives two byte slices: that of the first byte in which they differ. If there is none, the one that
-/// ends first is below.
+/// ends first is below. Opaque: a proof that needs the text reveals it.
+#[verifier::opaque]
 pub open spec fn bytes_order(a: Seq<u8>, b: Seq<u8>) -> core::cmp::Ordering
     decreases a.len(),
 {
@@ -53,6 +54,19 @@ pub axiom fn std_orders_bytes()
             #[trigger] <[u8] as vstd::std_specs::cmp::PartialOrdSpec>::partial_cmp_spec(a, b) == Some(bytes_order(a@, b@)),
         forall|a: &[u8], b: &[u8]|
             #[trigger] <[u8] as vstd::std_specs::cmp::OrdSpec>::cmp_spec(a, b) == bytes_order(a@, b@),
+;
+
+/// The number whose bytes, the highest first, are the 8 bytes of `b`. Opaque: a proof that needs the text reveals it.
+#[verifier::opaque]
+pub open spec fn be64(b: Seq<u8>) -> u64 {
+    (b[0] as u64) << 56 | (b[1] as u64) << 48 | (b[2] as u64) << 40 | (b[3] as u64) << 32 | (b[4] as u64) << 24
+        | (b[5] as u64) << 16 | (b[6] as u64) << 8 | (b[7] as u64)
+}
+
+/// The number that `b` holds, its highest byte first.
+pub assume_specification[ u64::from_be_bytes ](b: [u8; 8]) -> (r: u64)
+    ensures
+        r == be64(b@),
 ;
 
 } // verus!
