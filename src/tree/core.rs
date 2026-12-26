@@ -933,6 +933,47 @@ impl<D: Device> Core<D> {
         Ok(f)
     }
 
+    /// Like [`Core::locate`], and check that each page on the way lies in the range its parent gives it. A wrong
+    /// interior page can name a good page in the wrong place, and no check of that page alone finds this. A split
+    /// there would link a separator that the parent has already, or one out of order.
+    fn locate_in_range(&mut self, key: &[u8]) -> Try<u32> {
+        let leaf = self.locate(key)?;
+        let bad = |f| {
+            Error::Corrupt(format!(
+                "page {}: not in the range its parent gives it",
+                self.frame(f).addr
+            ))
+        };
+        let (mut low, mut high): (Option<&[u8]>, Option<&[u8]>) = (None, None);
+        for &Hop { frame, index } in &self.path {
+            let p = self.buf(frame);
+            let n = page::nslots(p);
+            // entry 0 also takes the keys below its own key, so its separator may lie below the range
+            if n > 1
+                && (low.is_some_and(|low| page::suffix(p, 1) <= low)
+                    || high.is_some_and(|high| page::suffix(p, n - 1) >= high))
+            {
+                return Err(bad(frame).into());
+            }
+            if index > 0 {
+                low = Some(page::suffix(p, index));
+            }
+            if index + 1 < n {
+                high = Some(page::suffix(p, index + 1));
+            }
+        }
+        let p = self.buf(leaf);
+        let n = page::nslots(p);
+        // an empty leaf would be in every range, so two parents could name it
+        if (n == 0 && self.height > 1)
+            || low.is_some_and(|low| !matches!(page::search(p, low), Ok(0) | Err(0)))
+            || high.is_some_and(|high| page::search(p, high) != Err(n))
+        {
+            return Err(bad(leaf).into());
+        }
+        Ok(leaf)
+    }
+
     /// Make every page on the path, and `leaf`, changeable, root first. See [`Core::touch`].
     fn touch_path(&mut self, leaf: u32) {
         let mut parent: Option<(u32, usize)> = None;
@@ -1023,8 +1064,8 @@ impl<D: Device> Core<D> {
     /// Apply the operations of a batch in order, all or nothing.
     ///
     /// Two phases. *Prepare* checks every operation, that there is space, and that every page on the way to every key
-    /// is in memory; if anything is wrong or missing, nothing has changed. *Apply* then makes all the changes in one
-    /// step and cannot fail.
+    /// is in memory and in its place; if anything is wrong or missing, nothing has changed. *Apply* then makes all
+    /// the changes in one step and cannot fail.
     pub fn apply(&mut self, ops: Ops<'_>) -> Try<()> {
         let inside = |ranges: &[(&[u8], &[u8])], key: &[u8]| ranges.iter().any(|&(a, b)| a <= key && key < b);
         let mut count = 0u64;
@@ -1066,7 +1107,7 @@ impl<D: Device> Core<D> {
         plan_leaf.clear();
         let hops = usize::from(self.height) - 1;
         let mut note = |core: &mut Self, key: &[u8]| -> Try<()> {
-            let found = core.locate(key);
+            let found = core.locate_in_range(key);
             if let Ok(leaf) = found {
                 plan.extend_from_slice(&core.path);
                 plan_leaf.push(leaf);
@@ -1083,7 +1124,9 @@ impl<D: Device> Core<D> {
                 Op::Del { key } => note(self, key),
                 Op::DelRange { start, end } if start < end => {
                     done += 1;
-                    self.find_leaf(start).and_then(|_| self.find_leaf(end)).map(drop)
+                    self.locate_in_range(start)
+                        .and_then(|_| self.locate_in_range(end))
+                        .map(drop)
                 }
                 Op::DelRange { .. } => Ok(()),
             };
@@ -1371,7 +1414,6 @@ impl<D: Device> Core<D> {
         if index == 0 && sep <= page::suffix(self.buf(parent), 0) {
             // The page that was split is the first child, and it holds keys below its separator: the children before
             // it were removed. It is linked again under its lowest key, which lies in the range of the parent.
-            // Another child splits here only if a wrong page was read: then the first one may not be in memory.
             let left_ref = page::child(self.buf(parent), 0);
             let low = page::key(self.buf(self.map[&left_ref.addr]), 0).into_owned();
             page::remove(self.buf_mut(parent), 0);
