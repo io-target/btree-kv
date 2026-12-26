@@ -1492,6 +1492,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_neighbour_that_is_not_the_leaf_its_parent_names_is_not_merged() {
+        let (mut t, model) = filled(3000, &mut Rng::new(36));
+        let mut t = t.reopen();
+        for k in model.keys() {
+            t.get(k);
+        }
+        let next = {
+            // the second child of the first page above the leaves names another page of that level
+            let mut core = t.0.core.borrow_mut();
+            let above = core.clean_pages(1);
+            let other = above[1].1;
+            let p = core.page_mut(above[0].0);
+            let next = page::key(p, 1).into_owned();
+            page::set_child(p, 1, other);
+            next
+        };
+        // empty the first leaf but for one key: it is thin, and its neighbour is asked for a merge
+        let mut b = Batch::new();
+        for k in model.keys().skip(1).take_while(|k| **k < next) {
+            b.del(k);
+        }
+        t.apply(&b).unwrap();
+        assert!(matches!(t.check(), Err(Error::Corrupt(_))), "the damage is still found");
+    }
+
+    #[test]
     fn a_chain_that_names_an_interior_page_is_an_error_not_a_panic() {
         let (mut t, model) = filled(3000, &mut Rng::new(35));
         let mut t = t.reopen();
