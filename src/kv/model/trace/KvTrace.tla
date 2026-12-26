@@ -17,6 +17,7 @@
 \* - The checksum in the position where replay starts: the model has none.
 \* - When the tree is frozen: `freeze` is noted at the first write or sync of the checkpoint, so what the store does
 \*   between the two seems to come before the freeze.
+\* - The sync at the start of `Store::open`: the recorder leaves it out. Tests of `kv` with a cached device check it.
 \* - Which batch a record holds: the tests compare what is in the store.
 \* - `Wal::release`: the model does it at `ssync`, and nothing shows if the code does.
 \* The simulated crash never loses a write that came back, so the runs show only some of the crashes of the model.

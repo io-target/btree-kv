@@ -32,6 +32,7 @@ fn create(d: &Dev) -> Store<Dev> {
 }
 
 fn open(d: &Dev) -> Store<Dev> {
+    d.opening();
     let s = block_on(Store::open(d.clone(), CFG, |_, _| {})).unwrap();
     d.opened(&s);
     s
@@ -703,6 +704,7 @@ async fn sum_commit(d: &Dev, s: &Store<Dev>, sums: &RefCell<Sums>, w: u64, i: u6
 fn assert_sums_match_keys(d: &Dev, cfg: Config, what: &str) -> Store<Dev> {
     let mut sums = BTreeMap::new();
     let mut replayed = Vec::new();
+    d.opening();
     let s = block_on(Store::open(d.clone(), cfg, |_, p| {
         replayed.push((u64::from(p[0]), u64::from(p[1])))
     }))
@@ -1088,7 +1090,7 @@ impl Cached {
         for (block, buf) in self.unsynced.borrow().iter().skip(lost) {
             block_on(media.write_at(*block, buf.clone())).0.unwrap();
         }
-        Rc::new(media)
+        Rc::new(Taped::new(media))
     }
 }
 

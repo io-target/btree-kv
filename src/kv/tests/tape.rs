@@ -50,6 +50,7 @@ impl Taped {
             page_blocks: cfg.page_size as u64 / u64::from(geo.block_size),
             events: Vec::new(),
             units: Vec::new(),
+            opening: false,
             in_checkpoint: false,
             pages_synced: false,
             page_writes: 0,
@@ -73,9 +74,15 @@ impl Taped {
         self.note(|t| t.event(format!("\"ret\", {lsn}")));
     }
 
+    /// The store on this device went down, and one is about to be opened on what it left.
+    pub fn opening(&self) {
+        self.note(|t| t.opening = true);
+    }
+
     /// The store on this device went down, and `s` was opened on what it left.
     pub fn opened(&self, s: &Store<Rc<Taped>>) {
         self.note(|t| {
+            t.opening = false;
             t.in_checkpoint = false;
             t.pages_synced = false;
             t.page_writes = 0;
@@ -120,6 +127,8 @@ struct Tape {
     /// The first block of each unit so far, and the block after it. The index here is the block in the model, where a
     /// unit takes one block.
     units: Vec<(u64, u64)>,
+    /// `Store::open` runs. Its sync is no event: in the model it is part of the step in which the store goes down.
+    opening: bool,
     in_checkpoint: bool,
     /// The pages of this checkpoint are synced: no more may be written.
     pages_synced: bool,
@@ -211,6 +220,9 @@ impl Tape {
     }
 
     fn synced(&mut self) {
+        if self.opening {
+            return;
+        }
         match self.came_back {
             Some(Place::Log) => self.event("\"usync\"".into()),
             Some(Place::Slot) => {
