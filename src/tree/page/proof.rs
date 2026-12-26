@@ -1,7 +1,7 @@
 //! What Verus proves about the page: [`validate`](super::validate) returns for any bytes, and what it accepts is a
 //! page as `valid_page` says; on such a page each read accessor returns what the format says, and `search` finds the
-//! place of a key; `rebuild` keeps a page and its entries, and `clear` gives an empty page. Only the feature
-//! `verify` compiles this file.
+//! place of a key; `rebuild` keeps a page and its entries, and `clear` gives an empty page; `insert_leaf` and
+//! `insert_child` add one entry, or leave the page as it is. Only the feature `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -2408,6 +2408,104 @@ fn a_full_parent_stays_as_it_is(p: &mut [u8], i: usize, k: &[u8], c: super::Chil
 {
     if !super::insert_child(p, i, k, c) {
         assert(p@ == old(p)@ && free_space_of(p@) < 2 + k.len() + 12 + super::SLOT);
+    }
+}
+
+/// What `insert_leaf` needs: a valid leaf; the key and its place as `insert_child_pre` asks; and a value whose length
+/// fits its two bytes.
+pub open spec fn insert_leaf_pre(p: Seq<u8>, i: usize, k: Seq<u8>, v: Seq<u8>) -> bool {
+    &&& valid_page(p) && is_leaf_of(p)
+    &&& k.len() <= max_key_of(p.len() as int)
+    &&& v.len() <= u16::MAX
+    &&& place(p, k, i as int, false)
+}
+
+/// The contract of `insert_leaf`. The last line: what fits with the prefix the page has is not refused.
+pub open(super) spec fn insert_leaf_post(
+    old: Seq<u8>,
+    new: Seq<u8>,
+    i: usize,
+    k: Seq<u8>,
+    v: Seq<u8>,
+    r: bool,
+) -> bool {
+    &&& !r ==> new == old
+    &&& r ==> valid_page(new) && added(old, new, i as int, k, v)
+    &&& begins(k, prefix_of(old)) && free_space_of(old) >= 4 + k.len() - prefix_len_of(old) + v.len()
+        + super::SLOT ==> r
+}
+
+/// The hint in `insert_leaf`, before each `open_entry`, which gets the page `base`: an entry written into its room
+/// is the entry that was asked for.
+pub proof fn leaf_goes_in(old: Seq<u8>, base: Seq<u8>, i: usize, k: Seq<u8>, v: Seq<u8>)
+    requires
+        insert_leaf_pre(old, i, k, v),
+        rebuilt_from(old, base),
+    ensures
+        prefix_len_of(base) == prefix_of(base).len(),
+        nslots_of(base) == nslots_of(old),
+        begins(k, prefix_of(base)) ==> forall|mid: Seq<u8>, new: Seq<u8>, off: usize, len: int, ks: Seq<u8>|
+            #![trigger opened(base, mid, i as int, len, off as int), leaf_entry_at(mid, new, off, ks, v)]
+            opened(base, mid, i as int, len, off as int) && leaf_entry_at(mid, new, off, ks, v) && len == 4 + k.len()
+                - prefix_len_of(base) + v.len() && ks == k.skip(prefix_len_of(base)) ==> valid_page(new) && added(
+                old,
+                new,
+                i as int,
+                k,
+                v,
+            ),
+{
+    let q = prefix_len_of(base);
+    assert(entries_ok(base, nslots_of(base)));
+    if begins(k, prefix_of(base)) {
+        assert forall|mid: Seq<u8>, new: Seq<u8>, off: usize, len: int, ks: Seq<u8>|
+            #![trigger opened(base, mid, i as int, len, off as int), leaf_entry_at(mid, new, off, ks, v)]
+            opened(base, mid, i as int, len, off as int) && leaf_entry_at(mid, new, off, ks, v) && len == 4
+                + k.len() - q + v.len() && ks == k.skip(q) implies valid_page(new) && added(
+            old,
+            new,
+            i as int,
+            k,
+            v,
+        ) by {
+            written_in(old, base, mid, new, i as int, len, off as int, k);
+            assert(rest_of(new, i as int) =~= v);
+        }
+    }
+}
+
+// `insert_leaf` as `put_in` and `delta::apply` use it, at the place that `search` gives. If its contract says less, or
+// asks for more than a valid page, a search and the two lengths give, Verus refuses this.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn a_leaf_takes_a_key_at_its_place(p: &mut [u8], k: &[u8], v: &[u8])
+    requires
+        valid_page(old(p)@),
+        is_leaf_of(old(p)@),
+        k.len() <= max_key_of(old(p)@.len() as int),
+        v.len() <= u16::MAX,
+{
+    if let Err(i) = super::search(p, k) {
+        let n = super::nslots(p);
+        if super::insert_leaf(p, i, k, v) {
+            assert(valid_page(p@) && p@.len() == old(p)@.len() && is_leaf_of(p@));
+            assert(rest_of_header_stays(old(p)@, p@));
+            assert(nslots_of(p@) == n + 1);
+            assert(key_of(p@, i as int) == k@ && rest_of(p@, i as int) == v@);
+            assert(view_of(p@) == view_of(old(p)@).insert(k@, v@));
+            assert(i > 0 ==> key_of(p@, i - 1) == key_of(old(p)@, i - 1));
+            assert(i < n ==> key_of(p@, i + 1) == key_of(old(p)@, i as int) && rest_of(p@, i + 1) == rest_of(
+                old(p)@,
+                i as int,
+            ));
+            let got = super::value(p, i);
+            proof {
+                rest_is_value_or_child(p@, i as int);
+            }
+            assert(got@ == v@);
+        } else {
+            assert(p@ == old(p)@);
+            assert(!(begins(k@, prefix_of(p@)) && free_space_of(p@) >= 6 + k.len() - prefix_len_of(p@) + v.len()));
+        }
     }
 }
 

@@ -596,8 +596,11 @@ fn put_child(p: &mut [u8], off: usize, k: &[u8], c: ChildRef) {
 ///
 /// "Fit" does not depend on the prefix the page has now: if the entry does not fit as the page is, the page is
 /// written again with the longest prefix its keys and `k` share, which is the smallest form it has.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::insert_leaf_pre(old(p)@, i, k@, v@) ensures proof::insert_leaf_post(old(p)@, final(p)@, i, k@, v@, r)))]
 pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
     debug_assert!(is_leaf(p));
+    #[cfg(feature = "verify")]
+    proof!(proof::leaf_goes_in(vstd::prelude::old(p)@, p@, i, k@, v@));
     let old = prefix_len(p);
     let room = if k.starts_with(prefix(p)) {
         open_entry(p, i, 4 + k.len() - old + v.len())
@@ -613,6 +616,8 @@ pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
         return false;
     }
     rebuild(p, q);
+    #[cfg(feature = "verify")]
+    proof!(proof::leaf_goes_in(vstd::prelude::old(p)@, p@, i, k@, v@));
     let off = open_entry(p, i, 4 + k.len() - q + v.len()).expect("it was counted");
     put_leaf(p, off, &k[q..], v);
     true
