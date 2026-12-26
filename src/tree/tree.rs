@@ -2165,6 +2165,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_put_into_a_leaf_with_an_entry_over_the_limit_is_an_error() {
+        // a split between these two leaves no room for an entry of 950 bytes below the first
+        let entries = [(key(4, 8), vec![0; 3200]), (key(6, 8), vec![0; 700])];
+        for in_delta in [false, true] {
+            let mut t = tree();
+            t.put(&key(9, 8), b"v").unwrap();
+            if in_delta {
+                t = t.reopen();
+                t.get(&key(9, 8));
+                let mut changes = Vec::new();
+                delta::push_del(&mut changes, &key(9, 8));
+                for (k, v) in &entries {
+                    delta::push_put(&mut changes, k, v);
+                }
+                let mut core = t.0.core.borrow_mut();
+                core.chain_on_root(changes);
+                core.evict_clean();
+            } else {
+                {
+                    let mut core = t.0.core.borrow_mut();
+                    let leaf = core.root_page_mut();
+                    page::init(leaf, page::LEAF, 0);
+                    for (i, (k, v)) in entries.iter().enumerate() {
+                        assert!(page::insert_leaf(leaf, i, k, v));
+                    }
+                    core.write_whole();
+                }
+                t = t.reopen();
+            }
+            let bad = t.put(&key(2, 8), &[1; 950]);
+            assert!(
+                matches!(&bad, Err(Error::Corrupt(why)) if why.ends_with("an entry is too long")),
+                "in a delta: {in_delta}: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_damaged_page_is_an_error_for_the_reads_that_need_it() {
         let (mut t, model) = filled(4000, &mut Rng::new(13));
         t.flush();

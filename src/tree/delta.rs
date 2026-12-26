@@ -94,6 +94,9 @@ pub(crate) fn apply(p: &mut [u8], changes: &[u8]) -> Result<(), &'static str> {
             if key.len() > page::max_key(p.len()) {
                 return Err("a key is too long");
             }
+            if val.is_some_and(|val| key.len() + val.len() > page::max_entry(p.len())) {
+                return Err("an entry is too long");
+            }
             match (insert, page::search(p, key), val) {
                 (false, Ok(i), Some(val)) if page::set_value(p, i, val) => {}
                 (false, Ok(i), _) => page::remove(p, i),
@@ -300,12 +303,16 @@ mod tests {
         push_del(&mut changes, &[0]);
         assert_eq!(apply(&mut p, &changes), Ok(()));
         assert_eq!(content(&p).keys().cloned().collect::<Vec<_>>(), [[1], [2], [3], [9]]);
-        // one value grows and another shrinks: the growing one is listed first
+        // one value grows and another shrinks: the growing one is listed first, and there is no room for it yet
+        let mut model: BTreeMap<_, _> = (2..6u8).map(|k| (vec![k], vec![k; 900])).collect();
+        model.insert(vec![1], vec![1; 100]);
+        let mut p = leaf(&model);
+        assert!(page::free_space(&p) < 800);
         let mut changes = Vec::new();
-        push_put(&mut changes, &[1], &[1; 1700]);
+        push_put(&mut changes, &[1], &[1; 900]);
         push_put(&mut changes, &[2], &[2; 100]);
         assert_eq!(apply(&mut p, &changes), Ok(()));
-        assert_eq!(content(&p)[&vec![1u8]].len(), 1700);
+        assert_eq!(content(&p)[&vec![1u8]].len(), 900);
     }
 
     #[test]
@@ -361,6 +368,15 @@ mod tests {
             let at = rng.below(bad.len() as u64) as usize;
             bad[at] = rng.u64() as u8;
             let _ = apply(&mut leaf(&model), &bad[..rng.below(bad.len() as u64 + 1) as usize]);
+        }
+    }
+
+    #[test]
+    fn a_put_over_the_limit_of_an_entry_is_refused() {
+        for (more, result) in [(0, Ok(())), (1, Err("an entry is too long"))] {
+            let mut changes = Vec::new();
+            push_put(&mut changes, b"key", &vec![0; page::max_entry(PSZ) - 3 + more]);
+            assert_eq!(apply(&mut leaf(&BTreeMap::new()), &changes), result);
         }
     }
 
