@@ -989,6 +989,81 @@ pub open spec fn valid_page(p: Seq<u8>) -> bool {
     &&& used_of(p, nslots_of(p)) + holes_of(p) == p.len() - heap_of(p)
 }
 
+/// The bytes of entry `i` after its key: the value of a leaf, the child of an interior page.
+pub open spec fn rest_of(p: Seq<u8>, i: int) -> Seq<u8> {
+    let at = slot_of(p, i) + (if is_leaf_of(p) { 4int } else { 2int }) + u16_in(p, slot_of(p, i));
+    p.subrange(at, end_of(p, i))
+}
+
+/// The first `n` entries as a map: from each key to what its entry holds after it.
+pub open spec fn view_to(p: Seq<u8>, n: int) -> Map<Seq<u8>, Seq<u8>>
+    decreases n,
+{
+    if n <= 0 {
+        Map::empty()
+    } else {
+        view_to(p, n - 1).insert(key_of(p, n - 1), rest_of(p, n - 1))
+    }
+}
+
+/// The page as a map from key to value, or to the 12 bytes of the child.
+pub open spec fn view_of(p: Seq<u8>) -> Map<Seq<u8>, Seq<u8>> {
+    view_to(p, nslots_of(p))
+}
+
+/// `new` has the entries of `old`, each at the same index: the same key, and the same bytes after it.
+pub open spec fn same_entries(old: Seq<u8>, new: Seq<u8>) -> bool {
+    &&& nslots_of(new) == nslots_of(old)
+    &&& forall|i: int|
+        #![trigger key_of(new, i)]
+        #![trigger rest_of(new, i)]
+        0 <= i < nslots_of(old) ==> key_of(new, i) == key_of(old, i) && rest_of(new, i) == rest_of(old, i)
+}
+
+/// The same entries give the same map.
+proof fn same_view(old: Seq<u8>, new: Seq<u8>, n: int)
+    requires
+        forall|i: int|
+            #![trigger key_of(new, i)]
+            #![trigger rest_of(new, i)]
+            0 <= i < n ==> key_of(new, i) == key_of(old, i) && rest_of(new, i) == rest_of(old, i),
+    ensures
+        view_to(new, n) == view_to(old, n),
+    decreases n,
+{
+    if n > 0 {
+        same_view(old, new, n - 1);
+        assert(key_of(new, n - 1) == key_of(old, n - 1) && rest_of(new, n - 1) == rest_of(old, n - 1));
+    }
+}
+
+/// The map of a page on plain entries: a key leads to the bytes after it, and a key that no entry has is not there.
+proof fn view_examples(p: Seq<u8>)
+    requires
+        nslots_of(p) == 2,
+        key_of(p, 0) != key_of(p, 1),
+    ensures
+        view_of(p).dom() =~= set![key_of(p, 0), key_of(p, 1)],
+        view_of(p)[key_of(p, 0)] == rest_of(p, 0),
+        view_of(p)[key_of(p, 1)] == rest_of(p, 1),
+{
+    reveal_with_fuel(view_to, 3);
+}
+
+/// What the map holds is what the read accessors return: `value` in a leaf, `child` in an interior page.
+proof fn rest_is_value_or_child(p: Seq<u8>, i: int)
+    requires
+        entry_ok(p, i),
+    ensures
+        is_leaf_of(p) ==> rest_of(p, i) == value_of(p, i),
+        !is_leaf_of(p) ==> child_in(rest_of(p, i)) == child_of(p, i),
+{
+    if !is_leaf_of(p) {
+        let (rest, tail) = (rest_of(p, i), p.subrange(child_at_of(p, i), p.len() as int));
+        assert(rest.subrange(0, 8) =~= tail.subrange(0, 8) && rest.subrange(8, 12) =~= tail.subrange(8, 12));
+    }
+}
+
 /// The contract of `validate`.
 pub open spec fn validate_post(p: &[u8], r: Result<(), &'static str>) -> bool {
     r is Ok ==> valid_page(p@)
