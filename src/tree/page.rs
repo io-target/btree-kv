@@ -269,10 +269,10 @@ pub fn set_child(p: &mut [u8], i: usize, c: ChildRef) {
 /// Two keys whose numbers differ compare as their numbers do. Two keys with the same number must be compared in
 /// full: they are the same in the first eight bytes, or differ only by zeros at the end.
 fn head(k: &[u8]) -> u64 {
-    match k.first_chunk() {
-        Some(word) => u64::from_be_bytes(*word),
-        None => (0..8).fold(0, |n, i| n << 8 | u64::from(k.get(i).copied().unwrap_or(0))),
-    }
+    let mut word = [0; 8];
+    let n = k.len().min(8);
+    word[..n].copy_from_slice(&k[..n]);
+    u64::from_be_bytes(word)
 }
 
 /// What the keys of an interior page start with in common, if `k` starts with it too: the index of the first key that
