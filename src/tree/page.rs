@@ -488,29 +488,25 @@ fn rebuild(p: &mut [u8], q: usize) {
     }
     pre.truncate(q);
     let mut heap = Vec::with_capacity(p.len());
-    let mut lens = Vec::with_capacity(n);
     for i in 0..n {
         let off = slot(p, i);
         let (len, klen) = (entry_len(p, off), u16_at(p, off));
-        let start = heap.len();
         heap.extend_from_slice(&le16(klen + back.len() - cut));
         heap.extend_from_slice(&p[off + 2..off + hdr]);
         heap.extend_from_slice(&back);
         heap.extend_from_slice(&p[off + hdr + cut..off + len]);
-        lens.push(heap.len() - start);
     }
     p[field::PREFIX_LEN] = q as u8;
     p[HDR..HDR + q].copy_from_slice(&pre);
-    let mut at = p.len();
-    let mut from = heap.len();
-    for i in (0..n).rev() {
-        at -= lens[i];
-        from -= lens[i];
-        p[at..at + lens[i]].copy_from_slice(&heap[from..from + lens[i]]);
-        put_u16(p, HDR + q + SLOT * i, at);
-    }
+    let mut at = p.len() - heap.len();
+    p[at..].copy_from_slice(&heap);
     put_u16(p, field::HEAP, at);
     put_u16(p, field::HOLES, 0);
+    // the entries lie one after the other
+    for i in 0..n {
+        put_u16(p, HDR + q + SLOT * i, at);
+        at += entry_len(p, at);
+    }
 }
 
 /// Make the page empty again: no entry, no prefix, the whole body free.
