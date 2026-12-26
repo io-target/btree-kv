@@ -222,8 +222,17 @@ pub fn suffix(p: &[u8], i: usize) -> &[u8] {
 pub fn key(p: &[u8], i: usize) -> Cow<'_, [u8]> {
     match prefix_len(p) {
         0 => Cow::Borrowed(suffix(p, i)),
-        _ => Cow::Owned([prefix(p), suffix(p, i)].concat()),
+        _ => Cow::Owned(joined(prefix(p), suffix(p, i))),
     }
+}
+
+/// `a` and then `b`, as one vector. Not inlined: with it inside `key`, a loop over `key` took five times as long.
+#[inline(never)]
+fn joined(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(a.len() + b.len());
+    v.extend_from_slice(a);
+    v.extend_from_slice(b);
+    v
 }
 
 /// The key of entry `i`, written to `out`.
@@ -260,10 +269,10 @@ pub fn set_child(p: &mut [u8], i: usize, c: ChildRef) {
 /// Two keys whose numbers differ compare as their numbers do. Two keys with the same number must be compared in
 /// full: they are the same in the first eight bytes, or differ only by zeros at the end.
 fn head(k: &[u8]) -> u64 {
-    match k.first_chunk() {
-        Some(word) => u64::from_be_bytes(*word),
-        None => (0..8).fold(0, |n, i| n << 8 | u64::from(k.get(i).copied().unwrap_or(0))),
-    }
+    let mut word = [0; 8];
+    let n = k.len().min(8);
+    word[..n].copy_from_slice(&k[..n]);
+    u64::from_be_bytes(word)
 }
 
 /// What the keys of an interior page start with in common, if `k` starts with it too: the index of the first key that
@@ -294,10 +303,11 @@ fn shared_start(p: &[u8], k: &[u8]) -> (usize, usize) {
 /// [`shared_start`].
 pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
     let pre = prefix(p);
-    let Some(k) = k.strip_prefix(pre) else {
+    if !k.starts_with(pre) {
         // every key starts with the prefix and `k` does not: it is below all of them or above all of them
         return Err(if k < pre { 0 } else { nslots(p) });
-    };
+    }
+    let k = &k[pre.len()..];
     let leaf = is_leaf(p);
     let (first, cut) = if leaf { (0, 0) } else { shared_start(p, k) };
     let key_at = cut + if leaf { 4 } else { 2 };
@@ -315,7 +325,11 @@ pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
             Some(word) => u64::from_be_bytes(bytes(word, 0)) & !(u64::MAX >> (8 * len)),
             None => head(&p[at..at + len]),
         };
-        match have.cmp(&want).then_with(|| p[at..at + len].cmp(k)) {
+        let order = match have.cmp(&want) {
+            Ordering::Equal => p[at..at + len].cmp(k),
+            decided => decided,
+        };
+        match order {
             Ordering::Equal => return Ok(mid),
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
@@ -362,7 +376,11 @@ fn used_with(p: &[u8], q: usize) -> usize {
 
 /// The number of bytes `a` and `b` start with in common.
 fn shared(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+    let mut n = 0;
+    while n < a.len() && n < b.len() && a[n] == b[n] {
+        n += 1;
+    }
+    n
 }
 
 /// The longest prefix a leaf can have: what all its keys share, and `extra` too. A page with one key has none.
@@ -377,9 +395,10 @@ fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
         q = old + suffix(p, 0).len();
     }
     if let Some(k) = extra {
-        q = q.min(match k.strip_prefix(prefix(p)) {
-            Some(rest) => old + shared(suffix(p, 0), rest),
-            None => shared(prefix(p), k),
+        q = q.min(if k.starts_with(prefix(p)) {
+            old + shared(suffix(p, 0), &k[old..])
+        } else {
+            shared(prefix(p), k)
         });
     }
     q.min(MAX_PREFIX)
