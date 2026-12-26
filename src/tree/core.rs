@@ -532,6 +532,32 @@ impl<D: Device> Core<D> {
         self.buf_mut(f)
     }
 
+    /// The clean pages in memory at `level`, in key order: the frame, what the parent names, and the first key.
+    #[cfg(test)]
+    pub fn clean_pages(&self, level: u8) -> Vec<(u32, ChildRef, Vec<u8>)> {
+        let page = |(i, f): (usize, &Option<Frame<D::Buf>>)| {
+            let f = f.as_ref()?;
+            let p = f.buf.as_ref()?.as_ref();
+            let clean = page::level(p) == level && !f.dirty;
+            clean.then(|| {
+                (
+                    i as u32,
+                    f.base.expect("a clean page has a base").at,
+                    page::key(p, 0).into_owned(),
+                )
+            })
+        };
+        let mut pages: Vec<_> = self.frames.iter().enumerate().filter_map(page).collect();
+        pages.sort_by(|a, b| a.2.cmp(&b.2));
+        pages
+    }
+
+    /// The page in frame `f`, to damage it.
+    #[cfg(test)]
+    pub fn page_mut(&mut self, f: u32) -> &mut [u8] {
+        self.buf_mut(f)
+    }
+
     /// Give the root, which must be in memory, an entry of a delta chain, as a wrong delta page would: for the test
     /// of [`Core::install`].
     #[cfg(test)]
@@ -1133,6 +1159,12 @@ impl<D: Device> Core<D> {
         while let Some((child, level)) = self.dead.pop() {
             match self.map.get(&child.addr) {
                 Some(&f) if self.frame(f).buf.is_some() => {
+                    // A page of another level is not the one the dead parent named: it is a page of the tree, and
+                    // it stays. The checksum is not compared: a page that was dirty when it died may have been
+                    // written since, and nothing brings the dead reference up to date.
+                    if page::level(self.buf(f)) != level {
+                        continue;
+                    }
                     let p = self.buf(f);
                     if level > 0 {
                         let children: Vec<_> = (0..page::nslots(p)).map(|i| (page::child(p, i), level - 1)).collect();
@@ -1335,10 +1367,15 @@ impl<D: Device> Core<D> {
                 continue;
             }
             let other = if l == index { r } else { l };
-            let Some(&of) = self.map.get(&page::child(self.buf(parent), other).addr) else {
+            let named = page::child(self.buf(parent), other);
+            let Some(&of) = self.map.get(&named.addr) else {
                 continue;
             };
-            if self.frame(of).buf.is_none() || used + page::full_used(self.buf(of)) > room {
+            // a page that is not the leaf the parent names is left alone: the call that goes to it gets the error
+            if self.frame(of).buf.is_none() || self.is_named(of, named, 0).is_err() {
+                continue;
+            }
+            if used + page::full_used(self.buf(of)) > room {
                 continue;
             }
             let (lf, rf) = if l == index { (leaf, of) } else { (of, leaf) };
