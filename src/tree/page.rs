@@ -159,12 +159,11 @@ fn put_u16(p: &mut [u8], at: usize, v: usize) {
     proof!(proof::others_stay(old(p)@, p@, at));
 }
 
-/// Write `parts` one after the other, from `at` on.
-fn put_parts(p: &mut [u8], mut at: usize, parts: &[&[u8]]) {
-    for part in parts {
-        p[at..at + part.len()].copy_from_slice(part);
-        at += part.len();
-    }
+/// Write `part` at `at` and return where it ends.
+fn put(p: &mut [u8], at: usize, part: &[u8]) -> usize {
+    let end = at + part.len();
+    p[at..end].copy_from_slice(part);
+    end
 }
 
 /// The length of a key or of a value, as an entry stores it.
@@ -554,7 +553,19 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
 
 /// Write a leaf entry at `off`: the key `k`, which is without the prefix of the page, and the value `v`.
 fn put_leaf(p: &mut [u8], off: usize, k: &[u8], v: &[u8]) {
-    put_parts(p, off, &[&len16(k), &len16(v), k, v]);
+    let at = put(p, off, &len16(k));
+    let at = put(p, at, &len16(v));
+    let at = put(p, at, k);
+    put(p, at, v);
+}
+
+/// Write an interior entry at `off`: the key `k` and the child `c`.
+fn put_child(p: &mut [u8], off: usize, k: &[u8], c: ChildRef) {
+    let (addr, crc) = (c.addr.to_le_bytes(), c.crc.to_le_bytes());
+    let at = put(p, off, &len16(k));
+    let at = put(p, at, k);
+    let end = put(p, at, &addr);
+    put(p, end, &crc);
 }
 
 /// Insert a leaf entry at index `i`. `false`: it does not fit and the page is unchanged.
@@ -589,7 +600,7 @@ pub fn insert_child(p: &mut [u8], i: usize, k: &[u8], c: ChildRef) -> bool {
     let Some(off) = open_entry(p, i, 2 + k.len() + ChildRef::LEN) else {
         return false;
     };
-    put_parts(p, off, &[&len16(k), k, &c.addr.to_le_bytes(), &c.crc.to_le_bytes()]);
+    put_child(p, off, k, c);
     true
 }
 
