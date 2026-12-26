@@ -160,13 +160,17 @@ fn put_u16(p: &mut [u8], at: usize, v: usize) {
 }
 
 /// Write `part` at `at` and return where it ends.
+#[cfg_attr(feature = "verify", verus_spec(end => requires proof::holds(old(p), at, part.len()) ensures proof::put_post(old(p)@, final(p)@, at, part@, end)))]
 fn put(p: &mut [u8], at: usize, part: &[u8]) -> usize {
     let end = at + part.len();
     p[at..end].copy_from_slice(part);
+    #[cfg(feature = "verify")]
+    proof!(proof::ranges_stay(old(p)@, p@, at, part@, end));
     end
 }
 
 /// The length of a key or of a value, as an entry stores it.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::le16_post(b.len(), r@)))]
 fn len16(b: &[u8]) -> [u8; 2] {
     le16(b.len())
 }
@@ -568,6 +572,7 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
 }
 
 /// Write a leaf entry at `off`: the key `k`, which is without the prefix of the page, and the value `v`.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::put_leaf_pre(old(p), off, k, v) ensures proof::leaf_entry_at(old(p)@, final(p)@, off, k@, v@)))]
 fn put_leaf(p: &mut [u8], off: usize, k: &[u8], v: &[u8]) {
     let at = put(p, off, &len16(k));
     let at = put(p, at, &len16(v));
@@ -576,12 +581,15 @@ fn put_leaf(p: &mut [u8], off: usize, k: &[u8], v: &[u8]) {
 }
 
 /// Write an interior entry at `off`: the key `k` and the child `c`.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::put_child_pre(old(p), off, k) ensures proof::child_entry_at(old(p)@, final(p)@, off, k@, c)))]
 fn put_child(p: &mut [u8], off: usize, k: &[u8], c: ChildRef) {
     let (addr, crc) = (c.addr.to_le_bytes(), c.crc.to_le_bytes());
     let at = put(p, off, &len16(k));
     let at = put(p, at, k);
     let end = put(p, at, &addr);
     put(p, end, &crc);
+    #[cfg(feature = "verify")]
+    proof!(proof::child_put(p@, at as int, addr@, crc@));
 }
 
 /// Insert a leaf entry at index `i`. `false`: it does not fit and the page is unchanged.

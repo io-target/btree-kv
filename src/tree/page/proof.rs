@@ -1969,6 +1969,89 @@ fn open_entry_keeps_its_contract(p: &mut [u8], i: usize, len: usize)
     }
 }
 
+/// The contract of `put`: `part` lies at `at` and ends at `end`, and no other byte changes. The last line follows from
+/// the one before: a caller reads numbers and keys as ranges.
+pub open spec fn put_post(old: Seq<u8>, new: Seq<u8>, at: usize, part: Seq<u8>, end: usize) -> bool {
+    &&& end == at + part.len()
+    &&& new.len() == old.len()
+    &&& new.subrange(at as int, end as int) =~= part
+    &&& forall|x: int| 0 <= x < old.len() && !(at <= x < end) ==> new[x] == old[x]
+    &&& forall|a: int, b: int|
+        0 <= a <= b <= new.len() && (b <= at || end <= a) ==> #[trigger] new.subrange(a, b) == old.subrange(a, b)
+}
+
+/// The hint in `put`: the bytes before `at` and from `end` on are the old ones, and so is every range of them.
+pub proof fn ranges_stay(old: Seq<u8>, new: Seq<u8>, at: usize, part: Seq<u8>, end: usize)
+    requires
+        end == at + part.len(),
+        end <= old.len(),
+        new == old.subrange(0, at as int) + part + old.subrange(end as int, old.len() as int),
+    ensures
+        put_post(old, new, at, part, end),
+{
+    assert forall|a: int, b: int| 0 <= a <= b <= new.len() && (b <= at || end <= a) implies #[trigger] new.subrange(
+        a,
+        b,
+    ) == old.subrange(a, b) by {
+        assert(new.subrange(a, b) =~= old.subrange(a, b));
+    }
+}
+
+/// What `put_leaf` needs: the entry lies in `p`.
+pub open spec fn put_leaf_pre(p: &[u8], off: usize, k: &[u8], v: &[u8]) -> bool {
+    off + 4 + k.len() + v.len() <= p.len()
+}
+
+/// The contract of `put_leaf`: the key `k`, without the prefix, the value `v` and their lengths, if they fit, lie at
+/// `off` as an entry, and no other byte changes.
+pub open spec fn leaf_entry_at(old: Seq<u8>, new: Seq<u8>, off: usize, k: Seq<u8>, v: Seq<u8>) -> bool {
+    let end = off + 4 + k.len() + v.len();
+    &&& new.len() == old.len()
+    &&& forall|x: int| 0 <= x < old.len() && !(off <= x < end) ==> new[x] == old[x]
+    &&& k.len() <= u16::MAX ==> u16_in(new, off as int) == k.len()
+    &&& v.len() <= u16::MAX ==> u16_in(new, off + 2) == v.len()
+    &&& new.subrange(off + 4, off + 4 + k.len()) =~= k
+    &&& new.subrange(off + 4 + k.len(), end) =~= v
+}
+
+/// What `put_child` needs: the entry lies in `p`.
+pub open spec fn put_child_pre(p: &[u8], off: usize, k: &[u8]) -> bool {
+    off + 2 + k.len() + 12 <= p.len()
+}
+
+/// The contract of `put_child`: the key `k`, its length, if it fits, and the child `c` lie at `off` as an entry, and
+/// no other byte changes.
+pub open spec fn child_entry_at(old: Seq<u8>, new: Seq<u8>, off: usize, k: Seq<u8>, c: super::ChildRef) -> bool {
+    let end = off + 2 + k.len() + 12;
+    &&& new.len() == old.len()
+    &&& forall|x: int| 0 <= x < old.len() && !(off <= x < end) ==> new[x] == old[x]
+    &&& k.len() <= u16::MAX ==> u16_in(new, off as int) == k.len()
+    &&& new.subrange(off + 2, off + 2 + k.len()) =~= k
+    &&& child_in(new.subrange(off + 2 + k.len(), new.len() as int)) == c
+}
+
+/// The hint in `put_child`: the child that `child_in` reads is the one in the two arrays. They are also written as
+/// the contracts of `to_le_bytes` have them.
+pub proof fn child_put(p: Seq<u8>, at: int, addr: Seq<u8>, crc: Seq<u8>)
+    requires
+        0 <= at,
+        at + 12 <= p.len(),
+        addr.len() == 8,
+        crc.len() == 4,
+        p.subrange(at, at + 8) == addr,
+        p.subrange(at + 8, at + 12) == crc,
+    ensures
+        child_in(p.subrange(at, p.len() as int)).addr == vstd::bytes::spec_u64_from_le_bytes(addr),
+        child_in(p.subrange(at, p.len() as int)).crc == vstd::bytes::spec_u32_from_le_bytes(crc),
+        addr == seq![addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7]],
+        crc == seq![crc[0], crc[1], crc[2], crc[3]],
+{
+    let tail = p.subrange(at, p.len() as int);
+    assert(tail.subrange(0, 8) =~= p.subrange(at, at + 8) && tail.subrange(8, 12) =~= p.subrange(at + 8, at + 12));
+    assert(addr =~= seq![addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7]]);
+    assert(crc =~= seq![crc[0], crc[1], crc[2], crc[3]]);
+}
+
 /// The contract of `validate`.
 pub open spec fn validate_post(p: &[u8], r: Result<(), &'static str>) -> bool {
     r is Ok ==> valid_page(p@)
