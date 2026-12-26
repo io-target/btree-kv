@@ -566,12 +566,16 @@ impl<D: Device + Clone> Tree<D> {
         Ok(Freeze::Done(pages))
     }
 
-    /// Bring a dead interior page into memory so that its children can be given up. A page that cannot be read
-    /// leaks, with what lies below it.
+    /// Bring a page that [`Core::reap`] asked for into memory: a dead interior page, so that its children can be given
+    /// up, or a page of the living tree on the way to a page that may be dead. A dead page that is damaged leaks, with
+    /// what lies below it. A living page that cannot be read is an error for the calls that need it, not here.
     async fn load_dead(&self, want: Want) -> Result<()> {
-        match self.make_available(want).await {
+        let r = self.make_available(want).await;
+        let mut core = self.core.borrow_mut();
+        match r {
+            Err(_) if core.is_way_lost(want) => Ok(()),
             Err(Error::Corrupt(_)) => {
-                self.core.borrow_mut().forget_dead(want.child.addr);
+                core.forget_dead(want.child.addr);
                 Ok(())
             }
             r => r,
@@ -1743,6 +1747,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dead_entry_that_names_a_live_leaf_does_not_take_it_away() {
+        // the dead entry is in the page that names the leaf, or in the next page of that level; and what is not in
+        // memory: nothing, the leaf, or the page that names it
+        for (next_page, evicted) in [(0, None), (0, Some(0)), (1, None), (1, Some(1))] {
+            let (mut t, model) = loaded();
+            let (from, to) = {
+                let mut core = t.0.core.borrow_mut();
+                let leaf = core.clean_pages(0)[0].1;
+                let above = core.clean_pages(1)[next_page].0;
+                let p = core.page_mut(above);
+                assert!(page::nslots(p) > 3);
+                page::set_child(p, 2, leaf);
+                (page::key(p, 1).into_owned(), page::key(p, 3).into_owned())
+            };
+            let (first, v) = model.iter().next().unwrap();
+            if let Some(level) = evicted {
+                let mut core = t.0.core.borrow_mut();
+                let f = core.clean_pages(level)[0].0;
+                core.evict(f);
+            }
+            // entry 2 lies wholly inside the range
+            block_on(t.0.del_range(&from, &to)).unwrap();
+            let got = block_on(t.0.get(first));
+            assert_eq!(got.unwrap().as_ref(), Some(v), "{next_page} {evicted:?}");
+            t.flush();
+            let got = block_on(t.0.get(first));
+            assert_eq!(got.unwrap().as_ref(), Some(v), "{next_page} {evicted:?}");
+        }
+    }
+
+    #[test]
     fn a_dead_entry_that_names_a_live_page_of_another_level_does_not_take_it_away() {
         let (mut t, model) = loaded();
         let (from, to) = {
@@ -1792,10 +1827,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_page_that_cannot_be_read_does_not_keep_dead_pages_in_memory() {
+        let (mut t, model) = loaded();
+        let (left, at, from, to) = {
+            let core = t.0.core.borrow();
+            let above = core.clean_pages(1);
+            (above[0].0, above[0].1, above[1].2.clone(), above[2].2.clone())
+        };
+        let mut b = Batch::new();
+        for (k, _) in model.range(from.clone()..to.clone()) {
+            b.put(k, b"dirty");
+        }
+        t.apply(&b).unwrap();
+        // The whole page above these leaves dies. The way to their keys now leads to the page on the left, which is not
+        // in memory and damaged on the device.
+        t.0.core.borrow_mut().evict(left);
+        t.dev().flip_byte(at.addr, 100);
+        block_on(t.0.del_range(&from, &to)).unwrap();
+        t.flush();
+        assert_eq!((t.0.leaked(), t.0.dirty_pages()), (0, 0));
+        let (last, v) = model.iter().next_back().unwrap();
+        assert_eq!(t.get(last).as_ref(), Some(v));
+    }
+
+    #[test]
     fn a_dead_page_that_the_checkpoint_writes_does_not_leak() {
-        // The range delete stops at page 1, which is dead and not in memory, and page 2 waits. `again`: page 2 changed
-        // after the freeze, so the checkpoint writes a copy of it, and the pages below it die with the page in memory.
-        for again in [false, true] {
+        // Not in memory: a dead page (1), or the page left of the range (0), which the way to the dead keys leads to.
+        // The range delete stops there, and page 2 waits. `again`: page 2 changed after the freeze, so the checkpoint
+        // writes a copy of it, and the pages below it die with the page in memory.
+        for (evicted, again) in [(1, false), (1, true), (0, false), (0, true)] {
             let mut t = tree();
             for n in 0..700 {
                 t.put(&key(n, 500), b"v").unwrap();
@@ -1805,18 +1865,19 @@ pub(crate) mod tests {
             assert_eq!(t.check(), Ok(700));
             let above = t.0.core.borrow().clean_pages(2);
             assert!(above.len() > 3);
+            let from = if evicted == 1 { key(8, 500) } else { above[1].2.clone() };
             t.put(&above[2].2, b"dirty").unwrap();
             {
                 let mut core = t.0.core.borrow_mut();
                 core.write_whole();
-                core.evict(above[1].0);
+                core.evict(above[evicted].0);
             }
             let mut b = Batch::new();
             if again {
                 b.put(&below(&above[3].2), b"later");
             }
             let mut del = Batch::new();
-            del.del_range(&key(8, 500), &above[3].2);
+            del.del_range(&from, &above[3].2);
             let change = || {
                 block_on(t.0.apply(&b)).unwrap();
                 block_on(t.0.apply(&del)).unwrap();
@@ -1826,8 +1887,8 @@ pub(crate) mod tests {
             t.0.evict_clean();
             block_on(t.0.checkpoint_end(b"")).unwrap();
             t.flush();
-            assert_eq!(t.0.leaked(), 0, "{again}");
-            assert!(t.reopen().check().is_ok(), "{again}");
+            assert_eq!(t.0.leaked(), 0, "{evicted} {again}");
+            assert!(t.reopen().check().is_ok(), "{evicted} {again}");
         }
     }
 

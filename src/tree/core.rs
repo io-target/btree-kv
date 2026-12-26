@@ -256,6 +256,8 @@ pub(crate) struct Core<D: Device> {
     pending: usize,
     /// Subtrees a range delete unlinked: their pages are still in use until [`Core::reap`] has gone through them.
     dead: Vec<(ChildRef, u8)>,
+    /// Pages of the living tree that [`Core::reap`] asked for and that could not be read. It does not ask again.
+    unreadable: AddrSet,
     /// Dead subtrees that could not be read: their pages stay in use until a repair.
     leaked: u64,
     /// Most pages to keep in memory. Dirty pages cannot leave, so there may be more for a while.
@@ -335,6 +337,7 @@ impl<D: Device> Core<D> {
             ckpt: None,
             pending: 0,
             dead: Vec::new(),
+            unreadable: AddrSet::default(),
             leaked: 0,
             cache_pages: cfg.cache_pages,
             hand: 0,
@@ -1183,11 +1186,16 @@ impl<D: Device> Core<D> {
         let (i, j) = (low.then(|| page::route(p, a)), high.then(|| page::route(p, b)));
         let (first, last) = (i.map_or(0, |i| i + 1), j.unwrap_or(n));
         if first < last {
+            let kept: AddrSet = (0..first).chain(last..n).map(|c| page::child(p, c).addr).collect();
             self.frame_mut(f).whole = true;
-        }
-        for c in (first..last).rev() {
-            self.dead.push((page::child(self.buf(f), c), level - 1));
-            page::remove(self.buf_mut(f), c);
+            for c in (first..last).rev() {
+                let child = page::child(self.buf(f), c);
+                // in a damaged page an entry that stays can name the same page: then it is not dead
+                if !kept.contains(&child.addr) {
+                    self.dead.push((child, level - 1));
+                }
+                page::remove(self.buf_mut(f), c);
+            }
         }
         if let Some(i) = i {
             let left = self.map[&page::child(self.buf(f), i).addr];
@@ -1203,8 +1211,8 @@ impl<D: Device> Core<D> {
     }
 
     /// Go through the dead subtrees and give up their pages. A leaf that is not in memory is given up by its address
-    /// alone, unread. An interior page must be in memory to name its children: `Some(want)` asks for the first one
-    /// that is not, and the rest waits.
+    /// alone, unread. An interior page must be in memory to name its children, and so must the way to a page that may
+    /// be of the living tree: `Some(want)` asks for the first one that is not, and the rest waits.
     pub fn reap(&mut self) -> Option<Want> {
         // made once, for the first page not in memory: a large device has thousands of them
         let mut own = None;
@@ -1218,6 +1226,16 @@ impl<D: Device> Core<D> {
                         continue;
                     }
                     let p = self.buf(f);
+                    // nor is a page that the tree still names: a damaged page named it a second time
+                    match self.is_live(child.addr, level, &first_key(p)) {
+                        Ok(true) => continue,
+                        Err(Stop::Want(way)) if !self.unreadable.contains(&way.child.addr) => {
+                            self.dead.push((child, level));
+                            return Some(way);
+                        }
+                        // on a damaged way it cannot be reached either
+                        Ok(false) | Err(_) => {}
+                    }
                     if level > 0 {
                         let children: Vec<_> = (0..page::nslots(p)).map(|i| (page::child(p, i), level - 1)).collect();
                         self.dead.extend(children);
@@ -1239,6 +1257,7 @@ impl<D: Device> Core<D> {
                 }
             }
         }
+        self.unreadable.clear();
         None
     }
 
@@ -1255,6 +1274,16 @@ impl<D: Device> Core<D> {
             self.dead.swap_remove(i);
             self.leaked += 1;
         }
+    }
+
+    /// The page `want` names, which [`Core::reap`] asked for, could not be read. Returns `true` if it is a page of the
+    /// living tree, on the way to a page that may be dead: then `reap` goes on without it.
+    pub fn is_way_lost(&mut self, want: Want) -> bool {
+        let lost = !self.dead.contains(&(want.child, want.level));
+        if lost {
+            self.unreadable.insert(want.child.addr);
+        }
+        lost
     }
 
     /// Dead subtrees that could not be read.
@@ -2110,6 +2139,12 @@ impl<D: Device> Core<D> {
             (child, parent) = (page::child(p, i), Some((f, i)));
         }
         Ok(parent)
+    }
+
+    /// True if the tree names the page at `addr`, found on the way to `key`, its first key.
+    fn is_live(&self, addr: u64, level: u8, key: &[u8]) -> Try<bool> {
+        let parent = self.parent_of((self.root, self.height - 1), key, level)?;
+        Ok(self.root.addr == addr || parent.is_some_and(|(f, i)| page::child(self.buf(f), i).addr == addr))
     }
 
     /// After the write of a page from [`Core::ckpt_take`]: give the buffer back; `written`: the page is clean now.
