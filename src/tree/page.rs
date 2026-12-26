@@ -438,12 +438,18 @@ pub fn used(p: &[u8]) -> usize {
 }
 
 /// Bytes the page would use without a prefix. Never less than [`used`] with any prefix, for a page with an entry.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::header_ok(p@) ensures r == proof::full_used_of(p@)))]
 pub fn full_used(p: &[u8]) -> usize {
+    #[cfg(feature = "verify")]
+    proof!(proof::full_used_fits(p@));
     used(p) - prefix_len(p) + nslots(p) * prefix_len(p)
 }
 
 /// Bytes the page would use with a prefix of `q` bytes.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::may_be_prefix(p@, q) ensures proof::used_with_post(p@, q, r)))]
 fn used_with(p: &[u8], q: usize) -> usize {
+    #[cfg(feature = "verify")]
+    proof!(proof::used_with_fits(p@, q));
     full_used(p) + q - nslots(p) * q
 }
 
@@ -459,7 +465,10 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// The longest prefix a leaf can have: what all its keys share, and `extra` too. A page with one key has none.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::whole_page(p@) ensures proof::best_prefix_post(p@, extra, r)))]
 fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
+    #[cfg(feature = "verify")]
+    proof!(proof::prefix_found(p@));
     let (n, old) = (nslots(p), prefix_len(p));
     if !is_leaf(p) || n == 0 || n == 1 && extra.is_none() {
         return 0;

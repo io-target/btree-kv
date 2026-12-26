@@ -1111,9 +1111,15 @@ pub open spec fn packed_of(p: Seq<u8>, n: int, q: int) -> int
     }
 }
 
-/// What `rebuild` needs: a whole page; a prefix that a leaf can have, which every key starts with; and room for the
-/// slots and the entries as they are then.
+/// What `rebuild` needs: a prefix that the page may get, and room for the slots and the entries as they are then.
 pub open(super) spec fn rebuild_pre(p: Seq<u8>, q: usize) -> bool {
+    let n = nslots_of(p);
+    &&& may_be_prefix(p, q)
+    &&& super::HDR + q + super::SLOT * n + packed_of(p, n, q as int) <= p.len()
+}
+
+/// `p` is a whole page that may get a prefix of `q` bytes: a leaf can have one, and every key starts with it.
+pub open(super) spec fn may_be_prefix(p: Seq<u8>, q: usize) -> bool {
     let (n, old) = (nslots_of(p), prefix_len_of(p));
     &&& whole_page(p)
     &&& q <= super::MAX_PREFIX
@@ -1121,7 +1127,6 @@ pub open(super) spec fn rebuild_pre(p: Seq<u8>, q: usize) -> bool {
     &&& q > old ==> n > 0 && forall|i: int|
         0 <= i < n ==> #[trigger] begins(suffix_of(p, i), suffix_of(p, 0).take(q - old))
     &&& q > old ==> q - old <= suffix_of(p, 0).len()
-    &&& super::HDR + q + super::SLOT * n + packed_of(p, n, q as int) <= p.len()
 }
 
 /// The contract of `rebuild`.
@@ -1207,7 +1212,7 @@ pub open(super) spec fn packed(
 /// Entry `j` is in the page, and its key has the bytes that `rebuild` moves into the prefix.
 proof fn key_has_cut(p: Seq<u8>, q: usize, j: int)
     requires
-        rebuild_pre(p, q),
+        may_be_prefix(p, q),
         0 <= j < nslots_of(p),
     ensures
         entry_ok(p, j),
@@ -1224,7 +1229,7 @@ proof fn key_has_cut(p: Seq<u8>, q: usize, j: int)
 /// An entry has bytes with any prefix that `rebuild` may give, so more entries take more.
 proof fn packed_grows(p: Seq<u8>, q: usize, i: int, n: int)
     requires
-        rebuild_pre(p, q),
+        may_be_prefix(p, q),
         0 <= i <= n <= nslots_of(p),
     ensures
         0 <= packed_of(p, i, q as int) <= packed_of(p, n, q as int),
@@ -1642,6 +1647,166 @@ fn rebuild_takes_any_prefix(p: &mut [u8], q: usize)
         view_of(final(p)@) == view_of(old(p)@),
 {
     super::rebuild(p, q);
+}
+
+/// Bytes in use if the page had no prefix: it goes once into every key.
+pub open(super) spec fn full_used_of(p: Seq<u8>) -> int {
+    space_in_use_of(p) - prefix_len_of(p) + nslots_of(p) * prefix_len_of(p)
+}
+
+/// The hint in `full_used`: the prefix is a part of what is in use, and the product is small.
+pub proof fn full_used_fits(p: Seq<u8>)
+    requires
+        header_ok(p),
+    ensures
+        space_in_use_of(p) >= prefix_len_of(p),
+        0 <= nslots_of(p) * prefix_len_of(p) <= super::MAX_PAGE / 2 * 255,
+{
+    let (n, q) = (nslots_of(p), prefix_len_of(p));
+    assert(0 <= n * q <= super::MAX_PAGE / 2 * 255) by (nonlinear_arith)
+        requires
+            0 <= n <= super::MAX_PAGE / 2,
+            0 <= q <= 255,
+    ;
+}
+
+/// The contract of `used_with`: the bytes of the prefix, of the slots, and of the entries as `rebuild` packs them.
+pub open(super) spec fn used_with_post(p: Seq<u8>, q: usize, r: usize) -> bool {
+    r <= super::MAX_PAGE * 257 && r == q + super::SLOT * nslots_of(p) + packed_of(p, nslots_of(p), q as int)
+}
+
+/// With a prefix of `q` bytes the first `n` entries take what they take now, and each of them the bytes that the prefix
+/// loses.
+proof fn packed_sum(p: Seq<u8>, n: int, q: int)
+    requires
+        n >= 0,
+    ensures
+        packed_of(p, n, q) == used_of(p, n) + n * (prefix_len_of(p) - q),
+    decreases n,
+{
+    let d = prefix_len_of(p) - q;
+    if n > 0 {
+        packed_sum(p, n - 1, q);
+        assert(n * d == (n - 1) * d + d) by (nonlinear_arith);
+    } else {
+        assert(n * d == 0) by (nonlinear_arith)
+            requires
+                n == 0,
+        ;
+    }
+}
+
+/// The hint in `used_with`: the sums do not overflow, and they give the bytes that `rebuild` packs.
+pub proof fn used_with_fits(p: Seq<u8>, q: usize)
+    requires
+        may_be_prefix(p, q),
+    ensures
+        full_used_of(p) + q - nslots_of(p) * q == q + 2 * nslots_of(p) + packed_of(p, nslots_of(p), q as int),
+        0 <= nslots_of(p) * q <= super::MAX_PAGE / 2 * 255,
+        packed_of(p, nslots_of(p), q as int) >= 0,
+        full_used_of(p) <= super::MAX_PAGE * 256,
+        2 * nslots_of(p) + packed_of(p, nslots_of(p), q as int) <= super::MAX_PAGE * 256,
+{
+    let (n, old) = (nslots_of(p), prefix_len_of(p));
+    packed_sum(p, n, q as int);
+    packed_grows(p, q, 0, n);
+    assert(0 <= n * q <= super::MAX_PAGE / 2 * 255 && 0 <= n * old <= super::MAX_PAGE / 2 * 255) by (nonlinear_arith)
+        requires
+            0 <= n <= super::MAX_PAGE / 2,
+            0 <= q <= 255,
+            0 <= old <= 255,
+    ;
+    assert(n * (old - q) == n * old - n * q) by (nonlinear_arith);
+}
+
+/// The contract of `best_prefix`: a prefix that the page may get, and that `extra` starts with. Not that it is the
+/// longest.
+pub open(super) spec fn best_prefix_post(p: Seq<u8>, extra: Option<&[u8]>, q: usize) -> bool {
+    &&& may_be_prefix(p, q)
+    &&& match extra {
+        Some(k) => begins(k@, prefix_for(p, q as int)),
+        None => true,
+    }
+}
+
+/// The hint in `best_prefix`, where `shared` counts the bytes that two keys share. What the first and the last key
+/// share, every key shares. And `k` starts with a new prefix if it starts with the old one and its rest shares the
+/// other bytes with the first key, or if it shares the new prefix with the old one.
+pub proof fn prefix_found(p: Seq<u8>)
+    requires
+        whole_page(p),
+    ensures
+        prefix_of(p).len() == prefix_len_of(p),
+        nslots_of(p) > 0 ==> suffix_of(p, 0).len() <= p.len(),
+        forall|cut: usize, c: int, i: int|
+            #![trigger
+                shared_post(suffix_of(p, 0), suffix_of(p, nslots_of(p) - 1), cut),
+                begins(suffix_of(p, i), suffix_of(p, 0).take(c)),
+            ]
+            shared_post(suffix_of(p, 0), suffix_of(p, nslots_of(p) - 1), cut) && 0 <= c <= cut && 0 <= i < nslots_of(p)
+                ==> begins(suffix_of(p, i), suffix_of(p, 0).take(c)),
+        forall|k: Seq<u8>, rest: Seq<u8>, cut: usize, q: int|
+            #![trigger shared_post(suffix_of(p, 0), rest, cut), begins(k, prefix_for(p, q))]
+            nslots_of(p) > 0 && begins(k, prefix_of(p)) && rest == k.skip(prefix_len_of(p)) && shared_post(
+                suffix_of(p, 0),
+                rest,
+                cut,
+            ) && 0 <= q <= prefix_len_of(p) + cut ==> begins(k, prefix_for(p, q)),
+        forall|k: Seq<u8>, cut: usize, q: int|
+            #![trigger shared_post(prefix_of(p), k, cut), begins(k, prefix_for(p, q))]
+            shared_post(prefix_of(p), k, cut) && 0 <= q <= cut ==> begins(k, prefix_for(p, q)),
+{
+    let (n, old, pre) = (nslots_of(p), prefix_len_of(p), prefix_of(p));
+    let (s0, last) = (suffix_of(p, 0), suffix_of(p, n - 1));
+    if n > 0 {
+        assert(entry_ok(p, 0));
+    }
+    assert forall|cut: usize, c: int, i: int|
+        shared_post(s0, last, cut) && 0 <= c <= cut && 0 <= i < n implies begins(suffix_of(p, i), s0.take(c)) by {
+        assert forall|x: int| 0 <= x < c implies s0[x] == last[x] by {
+            assert(s0.take(cut as int)[x] == last.take(cut as int)[x]);
+        }
+        if 0 < i {
+            keys_rise(p, 0, i);
+        }
+        if i < n - 1 {
+            keys_rise(p, i, n - 1);
+        }
+        between(s0, suffix_of(p, i), last, c);
+    }
+    assert forall|k: Seq<u8>, rest: Seq<u8>, cut: usize, q: int|
+        n > 0 && begins(k, pre) && rest == k.skip(old) && shared_post(s0, rest, cut) && 0 <= q <= old
+            + cut implies begins(k, prefix_for(p, q)) by {
+        assert forall|x: int| 0 <= x < q implies prefix_for(p, q)[x] == #[trigger] k[x] by {
+            if x >= old {
+                assert(s0.take(cut as int)[x - old] == rest.take(cut as int)[x - old]);
+            }
+        }
+    }
+    assert forall|k: Seq<u8>, cut: usize, q: int| #[trigger]
+        shared_post(pre, k, cut) && 0 <= q <= cut implies #[trigger] begins(k, prefix_for(p, q)) by {
+        assert forall|x: int| 0 <= x < q implies prefix_for(p, q)[x] == #[trigger] k[x] by {
+            assert(pre.take(cut as int)[x] == k.take(cut as int)[x]);
+        }
+    }
+}
+
+// `insert_leaf` counts with `used_with` what the page takes with the best prefix, and then rebuilds it. If one of the
+// contracts says less, Verus refuses this.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn a_prefix_is_counted_then_written(p: &mut [u8], k: &[u8])
+    requires
+        valid_page(old(p)@),
+{
+    let full = super::full_used(p);
+    assert(full == space_in_use_of(p@) - prefix_len_of(p@) + nslots_of(p@) * prefix_len_of(p@));
+    let q = super::best_prefix(p, Some(k));
+    if super::used_with(p, q) <= p.len() - super::HDR {
+        super::rebuild(p, q);
+        assert(valid_page(p@) && view_of(p@) == view_of(old(p)@));
+        assert(prefix_len_of(p@) == q && begins(k@, prefix_of(p@)));
+        assert(space_in_use_of(p@) == q + super::SLOT * nslots_of(p@) + used_of(p@, nslots_of(p@)));
+    }
 }
 
 /// The contract of `validate`.
