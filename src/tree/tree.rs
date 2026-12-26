@@ -1140,6 +1140,102 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn low_keys_come_back_after_the_first_leaves_are_gone() {
+        // the first separator of the parent is then above the keys that are put, and its first child splits below it
+        for (len, range) in [(300, false), (600, false), (600, true)] {
+            for n in 1..40 {
+                let mut t = tree();
+                let mut model = Model::new();
+                for i in 0..400 {
+                    t.put(&key(i, 8), &vec![0; len]).unwrap();
+                    model.insert(key(i, 8), vec![0; len]);
+                }
+                let mut b = Batch::new();
+                if range {
+                    b.del_range(&key(0, 8), &key(n, 8));
+                } else {
+                    for i in 0..n {
+                        b.del(&key(i, 8));
+                    }
+                }
+                t.apply(&b).unwrap();
+                for i in 0..n {
+                    t.put(&key(i, 8), &vec![1; len]).unwrap();
+                    model.insert(key(i, 8), vec![1; len]);
+                    t.check().unwrap();
+                }
+                assert_same(&mut t.reopen(), &model);
+            }
+        }
+    }
+
+    #[test]
+    fn low_keys_come_back_below_a_parent_that_is_full() {
+        // the first separator is short and the keys that come back are long: the parent has no room for the lowest key
+        // of its first child, and is split for it
+        let mut t = tree();
+        let mut keys = 0;
+        while t.height() < 3 {
+            t.put(&key(keys, 8), &[0; 300]).unwrap();
+            keys += 1;
+        }
+        // one key less, and the root is full and not split yet
+        let mut t = tree();
+        let mut model = Model::new();
+        for i in 0..keys - 1 {
+            t.put(&key(i, 8), &[0; 300]).unwrap();
+            model.insert(key(i, 8), vec![0; 300]);
+        }
+        assert_eq!(t.height(), 2);
+        del_range(&mut t, &mut model, &key(0, 8), &key(20, 8));
+        for i in 0..20 {
+            let k = key(i, page::max_key(PSZ));
+            t.put(&k, &[1; 300]).unwrap();
+            model.insert(k, vec![1; 300]);
+            assert_eq!(t.check(), Ok(model.len()));
+        }
+        assert_eq!(t.height(), 3);
+        assert_same(&mut t.reopen(), &model);
+    }
+
+    #[test]
+    fn keys_come_back_where_whole_subtrees_are_gone() {
+        // Pages of every level split below the first separator of their parent, and not only at the left edge of the
+        // tree. The keys that come back have any length.
+        for seed in 0..6 {
+            let mut rng = Rng::new(seed);
+            let mut t = tree();
+            let mut model = Model::new();
+            let max = page::max_key(PSZ) as u64;
+            for n in 0..1200 {
+                let k = key(n, 8 + rng.below(max - 7) as usize);
+                t.put(&k, &[0; 300]).unwrap();
+                model.insert(k, vec![0; 300]);
+            }
+            assert!(t.height() >= 4, "height {}", t.height());
+            for _ in 0..4 {
+                let from = rng.below(1000);
+                let to = from + 1 + rng.below(400);
+                del_range(&mut t, &mut model, &key(from, 8), &key(to, 8));
+                for i in 0..200 {
+                    let k = key(from + rng.below(to - from), 8 + rng.below(max - 7) as usize);
+                    let v = rng.bytes_below(480);
+                    t.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                    assert_eq!(t.check(), Ok(model.len()));
+                    // a page in memory must be named as it was written, or it cannot be read again
+                    if i % 20 == 0 {
+                        t.flush();
+                        t.0.evict_clean();
+                    }
+                }
+            }
+            assert_same(&mut t, &model);
+            assert_same(&mut t.reopen(), &model);
+        }
+    }
+
+    #[test]
     fn a_batch_that_splits_pages_on_its_way_still_finds_every_key() {
         // The apply phase goes the ways the prepare phase found, as long as the shape of the tree is the same. This
         // batch changes the shape many times: its puts split leaves and interior pages, and the operations after
@@ -1667,6 +1763,42 @@ pub(crate) mod tests {
         }
         let bad = block_on(t.0.get(first));
         assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+    }
+
+    #[test]
+    fn a_leaf_in_the_wrong_place_that_splits_below_the_first_separator_is_no_panic() {
+        let mut t = tree();
+        for i in 0..400 {
+            t.put(&key(i, 8), &[0; 300]).unwrap();
+        }
+        // room in the first leaf, so that it splits only after a few puts
+        for i in 2..6 {
+            t.del(&key(i, 8));
+        }
+        let mut t = t.reopen();
+        t.get(&key(399, 8));
+        let end: u64 = {
+            // The root names the first leaf as its child 2, and its first separator is just below the second one. All
+            // keys of that leaf are then below the first separator, and child 0 is not in memory.
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            let (first, third) = (page::child(root, 0), page::child(root, 2));
+            let sep = |i| String::from_utf8_lossy(page::suffix(root, i)).parse::<u64>().unwrap();
+            let (second, end) = (sep(1), sep(3));
+            page::set_child(root, 2, first);
+            page::remove(root, 0);
+            assert!(page::insert_child(root, 0, &key(second - 1, 8), third));
+            end
+        };
+        let leaves = page::nslots(t.0.core.borrow_mut().root_page_mut());
+        for i in (end - 8..end).rev() {
+            t.put(&key(i, 8), &[1; 300]).unwrap();
+        }
+        assert!(
+            page::nslots(t.0.core.borrow_mut().root_page_mut()) > leaves,
+            "the leaf was split"
+        );
+        assert!(matches!(t.check(), Err(Error::Corrupt(_))), "the damage is still found");
     }
 
     #[test]
