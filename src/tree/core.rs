@@ -1276,8 +1276,25 @@ impl<D: Device> Core<D> {
             return;
         }
         let Hop { frame: parent, index } = self.path[depth - 1];
+        if index == 0 && sep <= page::suffix(self.buf(parent), 0) {
+            // The page that was split is the first child, and it holds keys below its separator: the children before
+            // it were removed. It is linked again under its lowest key, which lies in the range of the parent.
+            // Another child splits here only if a wrong page was read: then the first one may not be in memory.
+            let left_ref = page::child(self.buf(parent), 0);
+            let low = page::key(self.buf(self.map[&left_ref.addr]), 0).into_owned();
+            page::remove(self.buf_mut(parent), 0);
+            // if this splits the parent, the half that stays has room for the second entry too
+            self.add_entry(depth, 0, &low, left_ref);
+        }
+        self.add_entry(depth, index + 1, sep, right_ref);
+    }
+
+    /// Put an entry at `index` of the interior page that the first `depth` hops of the path end in, and split that
+    /// page if it is full.
+    fn add_entry(&mut self, depth: usize, index: usize, sep: &[u8], child: ChildRef) {
+        let parent = self.path[depth - 1].frame;
         self.frame_mut(parent).whole = true;
-        if page::insert_child(self.buf_mut(parent), index + 1, sep, right_ref) {
+        if page::insert_child(self.buf_mut(parent), index, sep, child) {
             return;
         }
         let at = page::split_point(self.buf(parent), sep);
@@ -1286,10 +1303,7 @@ impl<D: Device> Core<D> {
         let into = if sep < up.as_slice() { parent } else { uncle };
         let p = self.buf_mut(into);
         let at = page::search(p, sep).expect_err("a new separator");
-        assert!(
-            page::insert_child(p, at, sep, right_ref),
-            "an entry fits after one split"
-        );
+        assert!(page::insert_child(p, at, sep, child), "an entry fits after one split");
         self.add_child(depth - 1, &up, uncle);
     }
 
