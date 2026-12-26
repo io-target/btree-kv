@@ -376,7 +376,11 @@ fn used_with(p: &[u8], q: usize) -> usize {
 
 /// The number of bytes `a` and `b` start with in common.
 fn shared(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+    let mut n = 0;
+    while n < a.len() && n < b.len() && a[n] == b[n] {
+        n += 1;
+    }
+    n
 }
 
 /// The longest prefix a leaf can have: what all its keys share, and `extra` too. A page with one key has none.
