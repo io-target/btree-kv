@@ -424,7 +424,7 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
 /// The longest prefix a leaf can have: what all its keys share, and `extra` too. A page with one key has none.
 fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
     let (n, old) = (nslots(p), prefix_len(p));
-    if !is_leaf(p) || n == 0 || n + usize::from(extra.is_some()) < 2 {
+    if !is_leaf(p) || n == 0 || n == 1 && extra.is_none() {
         return 0;
     }
     // the keys are sorted: what the first and the last share, all share
@@ -508,6 +508,11 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
     Some(off)
 }
 
+/// Write a leaf entry at `off`: the key `k`, which is without the prefix of the page, and the value `v`.
+fn put_leaf(p: &mut [u8], off: usize, k: &[u8], v: &[u8]) {
+    put_parts(p, off, &[&len16(k), &len16(v), k, v]);
+}
+
 /// Insert a leaf entry at index `i`. `false`: it does not fit and the page is unchanged.
 ///
 /// "Fit" does not depend on the prefix the page has now: if the entry does not fit as the page is, the page is
@@ -515,11 +520,13 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
 pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
     debug_assert!(is_leaf(p));
     let old = prefix_len(p);
-    let put = |p: &mut [u8], off: usize, k: &[u8]| put_parts(p, off, &[&len16(k), &len16(v), k, v]);
-    if k.starts_with(prefix(p))
-        && let Some(off) = open_entry(p, i, 4 + k.len() - old + v.len())
-    {
-        put(p, off, &k[old..]);
+    let room = if k.starts_with(prefix(p)) {
+        open_entry(p, i, 4 + k.len() - old + v.len())
+    } else {
+        None
+    };
+    if let Some(off) = room {
+        put_leaf(p, off, &k[old..], v);
         return true;
     }
     let q = best_prefix(p, Some(k));
@@ -528,7 +535,7 @@ pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
     }
     rebuild(p, q);
     let off = open_entry(p, i, 4 + k.len() - q + v.len()).expect("it was counted");
-    put(p, off, &k[q..]);
+    put_leaf(p, off, &k[q..], v);
     true
 }
 
