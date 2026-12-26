@@ -543,10 +543,11 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
     }
     // the entry goes right below the heap; the slots from `i` on make way for its slot
     let off = heap(p) - len;
-    let (here, end) = (slots_at(p) + SLOT * i, slots_at(p) + SLOT * nslots(p));
+    let (n, at) = (nslots(p), slots_at(p));
+    let (here, end) = (at + SLOT * i, at + SLOT * n);
     p.copy_within(here..end, here + SLOT);
     put_u16(p, here, off);
-    put_u16(p, field::NSLOTS, nslots(p) + 1);
+    put_u16(p, field::NSLOTS, n + 1);
     put_u16(p, field::HEAP, off);
     Some(off)
 }
