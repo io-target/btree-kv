@@ -619,11 +619,14 @@ pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
 }
 
 /// Insert an interior entry at index `i`. `false`: it does not fit and the page is unchanged.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::insert_child_pre(old(p)@, i, k@) ensures proof::insert_child_post(old(p)@, final(p)@, i, k@, c, r)))]
 pub fn insert_child(p: &mut [u8], i: usize, k: &[u8], c: ChildRef) -> bool {
     debug_assert!(!is_leaf(p));
     let Some(off) = open_entry(p, i, 2 + k.len() + ChildRef::LEN) else {
         return false;
     };
+    #[cfg(feature = "verify")]
+    proof!(proof::child_goes_in(old(p)@, p@, i, off, k@, c));
     put_child(p, off, k, c);
     true
 }

@@ -2052,6 +2052,365 @@ pub proof fn child_put(p: Seq<u8>, at: int, addr: Seq<u8>, crc: Seq<u8>)
     assert(crc =~= seq![crc[0], crc[1], crc[2], crc[3]]);
 }
 
+/// `new` is `old` with one entry more, at index `i`: the key `k`, and `rest` after it. The other entries keep their
+/// order, their keys and what follows the keys.
+pub open spec fn added(old: Seq<u8>, new: Seq<u8>, i: int, k: Seq<u8>, rest: Seq<u8>) -> bool {
+    let n = nslots_of(old);
+    &&& new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old)
+    &&& rest_of_header_stays(old, new)
+    &&& nslots_of(new) == n + 1
+    &&& key_of(new, i) == k && rest_of(new, i) == rest
+    &&& forall|j: int|
+        #![trigger key_of(new, j)]
+        #![trigger rest_of(new, j)]
+        0 <= j < i ==> key_of(new, j) == key_of(old, j) && rest_of(new, j) == rest_of(old, j)
+    &&& forall|j: int|
+        #![trigger key_of(old, j)]
+        #![trigger rest_of(old, j)]
+        i <= j < n ==> key_of(new, j + 1) == key_of(old, j) && rest_of(new, j + 1) == rest_of(old, j)
+    &&& view_of(new) == view_of(old).insert(k, rest)
+}
+
+/// The bytes of an entry are its lengths, its key without the prefix, and what comes after the key.
+proof fn len_of_entry(p: Seq<u8>, j: int)
+    requires
+        entry_ok(p, j),
+        prefix_of(p).len() == prefix_len_of(p),
+    ensures
+        entry_len_of(p, slot_of(p, j)) == (if is_leaf_of(p) { 4int } else { 2int }) + key_of(p, j).len()
+            - prefix_len_of(p) + rest_of(p, j).len(),
+{
+}
+
+/// The keys of a sorted page rise, as whole keys too.
+proof fn whole_keys_rise(p: Seq<u8>, a: int, b: int)
+    requires
+        entries_ok(p, nslots_of(p)),
+        0 <= a < b < nslots_of(p),
+        prefix_of(p).len() == prefix_len_of(p),
+    ensures
+        below(key_of(p, a), key_of(p, b)),
+{
+    keys_rise(p, a, b);
+    let q = prefix_len_of(p);
+    order_skips(key_of(p, a), key_of(p, b), q);
+    assert(key_of(p, a).skip(q) =~= suffix_of(p, a) && key_of(p, b).skip(q) =~= suffix_of(p, b));
+}
+
+/// The entries of `new` up to `m`, where `new` has the entries of `old` and one more at `i`, take what those of `old`
+/// take and the bytes of that one.
+proof fn used_with_one_more(old: Seq<u8>, new: Seq<u8>, i: int, m: int)
+    requires
+        0 <= i <= m,
+        forall|j: int|
+            0 <= j < i ==> entry_len_of(new, slot_of(new, j)) == entry_len_of(old, #[trigger] slot_of(old, j)),
+        forall|j: int|
+            i <= j < m ==> entry_len_of(new, slot_of(new, j + 1)) == entry_len_of(old, #[trigger] slot_of(old, j)),
+    ensures
+        used_of(new, i) == used_of(old, i),
+        used_of(new, m + 1) == used_of(old, m) + entry_len_of(new, slot_of(new, i)),
+    decreases m,
+{
+    if m > i {
+        used_with_one_more(old, new, i, m - 1);
+        assert(entry_len_of(new, slot_of(new, m)) == entry_len_of(old, slot_of(old, m - 1)));
+    } else {
+        assert forall|j: int| 0 <= j < i implies entry_len_of(new, #[trigger] slot_of(new, j)) == len_for(
+            old,
+            prefix_len_of(old),
+            j,
+        ) by {
+            assert(entry_len_of(new, slot_of(new, j)) == entry_len_of(old, slot_of(old, j)));
+        }
+        used_is_packed(old, new, prefix_len_of(old), i);
+        packed_as_is(old, i);
+    }
+}
+
+/// The map of `new`, which has the entries of `old` and one more at `i`, is the map of `old` with that one.
+proof fn view_with_one_more(old: Seq<u8>, new: Seq<u8>, i: int, m: int)
+    requires
+        0 <= i <= m,
+        forall|j: int|
+            #![trigger key_of(new, j)]
+            #![trigger rest_of(new, j)]
+            0 <= j < i ==> key_of(new, j) == key_of(old, j) && rest_of(new, j) == rest_of(old, j),
+        forall|j: int|
+            #![trigger key_of(old, j)]
+            i <= j < m ==> key_of(new, j + 1) == key_of(old, j) && rest_of(new, j + 1) == rest_of(old, j)
+                && key_of(old, j) != key_of(new, i),
+    ensures
+        view_to(new, m + 1) == view_to(old, m).insert(key_of(new, i), rest_of(new, i)),
+    decreases m,
+{
+    if m > i {
+        view_with_one_more(old, new, i, m - 1);
+        assert(key_of(new, m) == key_of(old, m - 1) && rest_of(new, m) == rest_of(old, m - 1) && key_of(old, m - 1)
+            != key_of(new, i));
+        assert(view_to(new, m + 1) =~= view_to(old, m).insert(key_of(new, i), rest_of(new, i)));
+    } else {
+        same_view(old, new, i);
+    }
+}
+
+/// `base` is `old`, or what `rebuild` made of it: the same page, maybe with another prefix.
+pub open spec fn rebuilt_from(old: Seq<u8>, base: Seq<u8>) -> bool {
+    &&& whole_page(base) && base.len() == old.len() && kind_of(base) == kind_of(old) && level_of(base) == level_of(old)
+    &&& rest_of_header_stays(old, base)
+    &&& same_entries(old, base) && view_of(base) == view_of(old)
+}
+
+/// Entry `j` of `old` is in `new`, after the entry that was written at `i`, and as long as it was in `base`.
+spec fn stayed(old: Seq<u8>, base: Seq<u8>, new: Seq<u8>, i: int, j: int, floor: int) -> bool {
+    let j2 = if j < i { j } else { j + 1 };
+    &&& entry_ok(new, j2) && floor <= slot_of(new, j2)
+    &&& key_of(new, j2) == key_of(old, j) && rest_of(new, j2) == rest_of(old, j)
+    &&& entry_len_of(new, slot_of(new, j2)) == entry_len_of(base, slot_of(base, j))
+}
+
+/// `new` is `mid` with the entry of the key `k` in the room that `open_entry` made in `base`: `len` bytes at `off`.
+/// `old` is the page before `insert_leaf` or `insert_child`.
+spec fn written(
+    old: Seq<u8>,
+    base: Seq<u8>,
+    mid: Seq<u8>,
+    new: Seq<u8>,
+    i: int,
+    len: int,
+    off: int,
+    k: Seq<u8>,
+) -> bool {
+    let (q, key) = (prefix_len_of(base), off + if is_leaf_of(old) { 4int } else { 2int });
+    &&& whole_page(old) && place(old, k, i, false) && k.len() <= max_key_of(old.len() as int)
+    &&& rebuilt_from(old, base) && begins(k, prefix_of(base))
+    &&& opened(base, mid, i, len, off)
+    &&& new.len() == mid.len()
+    &&& forall|x: int| 0 <= x < mid.len() && !(off <= x < off + len) ==> new[x] == mid[x]
+    &&& entry_len_of(new, off) == len
+    &&& u16_in(new, off) == k.len() - q
+    &&& new.subrange(key, key + k.len() - q) == k.skip(q)
+}
+
+/// What the page is after an entry was written into the room that `open_entry` made: the header, the new entry, and
+/// each entry that was there.
+proof fn written_at(old: Seq<u8>, base: Seq<u8>, mid: Seq<u8>, new: Seq<u8>, i: int, len: int, off: int, k: Seq<u8>)
+    requires
+        written(old, base, mid, new, i, len, off, k),
+    ensures
+        header_ok(new) && new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old),
+        rest_of_header_stays(old, new),
+        nslots_of(new) == nslots_of(old) + 1 && heap_of(new) == off && holes_of(new) == holes_of(mid),
+        prefix_len_of(new) == prefix_len_of(base) == prefix_of(new).len(),
+        slot_of(new, i) == off && end_of(new, i) == off + len && entry_ok(new, i) && key_of(new, i) == k,
+        forall|j: int| 0 <= j < nslots_of(old) ==> #[trigger] stayed(old, base, new, i, j, off + len),
+        forall|a: int, b: int| 0 <= a < b <= nslots_of(old) && a != i && b != i ==> #[trigger] apart(new, a, b),
+{
+    let n = nslots_of(old);
+    let q = prefix_len_of(base);
+    let at = slots_at_of(mid);
+    assert(new.subrange(10, 12) =~= mid.subrange(10, 12));
+    assert(new.subrange(12, 14) =~= mid.subrange(12, 14));
+    assert(new.subrange(14, 16) =~= mid.subrange(14, 16));
+    assert(prefix_of(new) =~= prefix_of(mid));
+    assert(prefix_of(base).len() == q);
+    assert forall|j: int| 0 <= j <= n implies #[trigger] slot_of(new, j) == slot_of(mid, j) by {
+        assert(new.subrange(at + 2 * j, at + 2 * j + 2) =~= mid.subrange(at + 2 * j, at + 2 * j + 2));
+    }
+    assert(suffix_of(new, i) =~= k.skip(q));
+    assert(key_of(new, i) =~= k);
+    assert forall|j: int| 0 <= j < n implies #[trigger] stayed(old, base, new, i, j, off + len) && end_of(
+        new,
+        if j < i { j } else { j + 1 },
+    ) == end_of(mid, if j < i { j } else { j + 1 }) by {
+        let j2 = if j < i { j } else { j + 1 };
+        assert(kept(base, mid, i, j, off + len));
+        assert(slot_of(new, j2) == slot_of(mid, j2));
+        entry_stays(mid, new, j2, j2, off + len);
+        assert(key_of(base, j) == key_of(old, j) && rest_of(base, j) == rest_of(old, j));
+        assert(entry_ok(base, j));
+        len_of_entry(base, j);
+        len_of_entry(new, j2);
+    }
+    assert forall|a: int, b: int| 0 <= a < b <= n && a != i && b != i implies #[trigger] apart(new, a, b) by {
+        let (ja, jb) = (if a < i { a } else { a - 1 }, if b < i { b } else { b - 1 });
+        assert(stayed(old, base, new, i, ja, off + len) && stayed(old, base, new, i, jb, off + len));
+        assert(apart(mid, a, b));
+    }
+}
+
+/// An entry written into the room that `open_entry` made is in the page, and the page is whole.
+proof fn written_in(old: Seq<u8>, base: Seq<u8>, mid: Seq<u8>, new: Seq<u8>, i: int, len: int, off: int, k: Seq<u8>)
+    requires
+        written(old, base, mid, new, i, len, off, k),
+    ensures
+        whole_page(new),
+        slot_of(new, i) == off,
+        added(old, new, i, k, rest_of(new, i)),
+{
+    let n = nslots_of(old);
+    let q = prefix_len_of(base);
+    written_at(old, base, mid, new, i, len, off, k);
+    assert forall|j: int| 0 <= j < n + 1 implies #[trigger] entry_ok(new, j) by {
+        if j != i {
+            assert(stayed(old, base, new, i, if j < i { j } else { j - 1 }, off + len));
+        }
+    }
+    assert forall|a: int, b: int| 0 <= a < b < n + 1 implies #[trigger] apart(new, a, b) by {
+        if a != i {
+            assert(stayed(old, base, new, i, if a < i { a } else { a - 1 }, off + len));
+        }
+        if b != i {
+            assert(stayed(old, base, new, i, if b < i { b } else { b - 1 }, off + len));
+        }
+    }
+    assert(prefix_of(old).len() == prefix_len_of(old));
+    assert forall|j: int| 0 < j < n + 1 implies #[trigger] rises(new, j) by {
+        let (ka, kb) = (key_of(new, j - 1), key_of(new, j));
+        if j == i {
+            assert(below(key_of(old, i - 1), k));
+            assert(stayed(old, base, new, i, i - 1, off + len));
+        } else if j - 1 == i {
+            assert(below(k, key_of(old, i)));
+            assert(stayed(old, base, new, i, i, off + len));
+        } else {
+            let j0 = if j < i { j } else { j - 1 };
+            whole_keys_rise(old, j0 - 1, j0);
+            assert(stayed(old, base, new, i, j0 - 1, off + len) && stayed(old, base, new, i, j0, off + len));
+        }
+        order_skips(ka, kb, q);
+        assert(ka.skip(q) =~= suffix_of(new, j - 1) && kb.skip(q) =~= suffix_of(new, j));
+    }
+    assert forall|j: int| 0 <= j < i implies entry_len_of(new, slot_of(new, j)) == entry_len_of(
+        base,
+        #[trigger] slot_of(base, j),
+    ) by {
+        assert(stayed(old, base, new, i, j, off + len));
+    }
+    assert forall|j: int| i <= j < n implies entry_len_of(new, slot_of(new, j + 1)) == entry_len_of(
+        base,
+        #[trigger] slot_of(base, j),
+    ) by {
+        assert(stayed(old, base, new, i, j, off + len));
+    }
+    used_with_one_more(base, new, i, n);
+    assert forall|j: int|
+        #![trigger key_of(new, j)]
+        #![trigger rest_of(new, j)]
+        0 <= j < i implies key_of(new, j) == key_of(old, j) && rest_of(new, j) == rest_of(old, j) by {
+        assert(stayed(old, base, new, i, j, off + len));
+    }
+    assert forall|j: int|
+        #![trigger key_of(old, j)]
+        #![trigger rest_of(old, j)]
+        i <= j < n implies key_of(new, j + 1) == key_of(old, j) && rest_of(new, j + 1) == rest_of(old, j)
+            && key_of(old, j) != key_of(new, i) by {
+        assert(stayed(old, base, new, i, j, off + len));
+        assert(below(k, key_of(old, j)));
+        order_equal(k, key_of(old, j));
+    }
+    view_with_one_more(old, new, i, n);
+}
+
+/// What `insert_child` needs: an interior page, which may be without an entry, as a new root is; a key that a page of
+/// this size takes; and `i` as the place of `k`, which is not in the page: what `search` gives as `Err(i)`.
+pub open spec fn insert_child_pre(p: Seq<u8>, i: usize, k: Seq<u8>) -> bool {
+    &&& whole_page(p) && !is_leaf_of(p)
+    &&& k.len() <= max_key_of(p.len() as int)
+    &&& place(p, k, i as int, false)
+}
+
+/// The contract of `insert_child`: `true` exactly if the entry and its slot fit.
+pub open(super) spec fn insert_child_post(
+    old: Seq<u8>,
+    new: Seq<u8>,
+    i: usize,
+    k: Seq<u8>,
+    c: super::ChildRef,
+    r: bool,
+) -> bool {
+    &&& r == (free_space_of(old) >= 2 + k.len() + 12 + super::SLOT)
+    &&& !r ==> new == old
+    &&& r ==> valid_page(new) && added(old, new, i as int, k, rest_of(new, i as int)) && child_of(new, i as int) == c
+}
+
+/// The hint in `insert_child`: the entry that `put_child` writes into the room is the entry that was asked for.
+pub proof fn child_goes_in(old: Seq<u8>, mid: Seq<u8>, i: usize, off: usize, k: Seq<u8>, c: super::ChildRef)
+    requires
+        insert_child_pre(old, i, k),
+        opened(old, mid, i as int, (14 + k.len()) as int, off as int),
+    ensures
+        off + 14 + k.len() <= mid.len(),
+        forall|new: Seq<u8>|
+            #[trigger] child_entry_at(mid, new, off, k, c) ==> valid_page(new) && added(
+                old,
+                new,
+                i as int,
+                k,
+                rest_of(new, i as int),
+            ) && child_of(new, i as int) == c,
+{
+    assert(prefix_of(old) =~= Seq::<u8>::empty());
+    assert(k.skip(0) =~= k);
+    assert forall|new: Seq<u8>| #[trigger] child_entry_at(mid, new, off, k, c) implies valid_page(new) && added(
+        old,
+        new,
+        i as int,
+        k,
+        rest_of(new, i as int),
+    ) && child_of(new, i as int) == c by {
+        written_in(old, old, mid, new, i as int, (14 + k.len()) as int, off as int, k);
+    }
+}
+
+// `insert_child` as `add_child` uses it on a new root: an interior page without an entry has room for the empty
+// key and then for any other. If its contract says less, Verus refuses this.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn a_new_root_takes_two_children(p: &mut [u8], low: &[u8], sep: &[u8], a: super::ChildRef, b: super::ChildRef)
+    requires
+        whole_page(old(p)@),
+        !is_leaf_of(old(p)@),
+        nslots_of(old(p)@) == 0,
+        low.len() == 0,
+        0 < sep.len() <= max_key_of(old(p)@.len() as int),
+{
+    proof {
+        reveal(crate::tree::trusted::bytes_order);
+    }
+    let first = super::insert_child(p, 0, low, a);
+    assert(first);
+    assert(valid_page(p@) && key_of(p@, 0) == low@ && child_of(p@, 0) == a);
+    assert(rest_of_header_stays(old(p)@, p@));
+    proof {
+        // what the first entry takes, and the child it holds
+        assert(entry_ok(p@, 0) && prefix_of(p@).len() == 0 && key_of(p@, 0).len() == 0);
+        assert(used_of(p@, 1) == 14) by {
+            reveal_with_fuel(used_of, 2);
+        }
+        rest_is_value_or_child(p@, 0);
+    }
+    let second = super::insert_child(p, 1, sep, b);
+    assert(second);
+    assert(valid_page(p@) && nslots_of(p@) == 2);
+    assert(key_of(p@, 0) == low@ && key_of(p@, 1) == sep@);
+    proof {
+        assert(entry_ok(p@, 0));
+        rest_is_value_or_child(p@, 0);
+    }
+    let (c, d) = (super::child(p, 0), super::child(p, 1));
+    assert(c == a && d == b);
+}
+
+// A parent that is full is split as it is: `insert_child` refused the entry and changed nothing.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_full_parent_stays_as_it_is(p: &mut [u8], i: usize, k: &[u8], c: super::ChildRef)
+    requires
+        insert_child_pre(old(p)@, i, k@),
+{
+    if !super::insert_child(p, i, k, c) {
+        assert(p@ == old(p)@ && free_space_of(p@) < 2 + k.len() + 12 + super::SLOT);
+    }
+}
+
 /// The contract of `validate`.
 pub open spec fn validate_post(p: &[u8], r: Result<(), &'static str>) -> bool {
     r is Ok ==> valid_page(p@)
