@@ -303,10 +303,11 @@ fn shared_start(p: &[u8], k: &[u8]) -> (usize, usize) {
 /// [`shared_start`].
 pub fn search(p: &[u8], k: &[u8]) -> Result<usize, usize> {
     let pre = prefix(p);
-    let Some(k) = k.strip_prefix(pre) else {
+    if !k.starts_with(pre) {
         // every key starts with the prefix and `k` does not: it is below all of them or above all of them
         return Err(if k < pre { 0 } else { nslots(p) });
-    };
+    }
+    let k = &k[pre.len()..];
     let leaf = is_leaf(p);
     let (first, cut) = if leaf { (0, 0) } else { shared_start(p, k) };
     let key_at = cut + if leaf { 4 } else { 2 };
@@ -386,9 +387,10 @@ fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
         q = old + suffix(p, 0).len();
     }
     if let Some(k) = extra {
-        q = q.min(match k.strip_prefix(prefix(p)) {
-            Some(rest) => old + shared(suffix(p, 0), rest),
-            None => shared(prefix(p), k),
+        q = q.min(if k.starts_with(prefix(p)) {
+            old + shared(suffix(p, 0), &k[old..])
+        } else {
+            shared(prefix(p), k)
         });
     }
     q.min(MAX_PREFIX)
