@@ -1492,6 +1492,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_chain_that_names_an_interior_page_is_an_error_not_a_panic() {
+        let (mut t, model) = filled(3000, &mut Rng::new(35));
+        let mut t = t.reopen();
+        assert!(t.height() > 1);
+        let (first, _) = model.iter().next().unwrap();
+        t.get(first);
+        // a put of a leaf entry: on an interior page it would be written over a child reference
+        let mut changes = Vec::new();
+        delta::push_put(&mut changes, b"", &[0xff; 20]);
+        t.0.core.borrow_mut().chain_on_root(changes);
+        t.0.evict_clean();
+        let bad = block_on(t.0.get(first));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+    }
+
+    #[test]
     fn a_child_that_names_a_page_in_memory_at_another_level_is_an_error() {
         let (mut t, model) = filled(3000, &mut Rng::new(36));
         let mut t = t.reopen();

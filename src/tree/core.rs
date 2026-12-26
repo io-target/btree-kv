@@ -532,6 +532,18 @@ impl<D: Device> Core<D> {
         self.buf_mut(f)
     }
 
+    /// Give the root, which must be in memory, an entry of a delta chain, as a wrong delta page would: for the test
+    /// of [`Core::install`].
+    #[cfg(test)]
+    pub fn chain_on_root(&mut self, changes: Vec<u8>) {
+        let checkpoint = page::lsn(self.root_page_mut());
+        let base = Base {
+            at: self.root,
+            checkpoint,
+        };
+        self.chain_add(base, changes, 0);
+    }
+
     /// The pages of the latest whole bitmap, and of the change lists written since.
     #[cfg(test)]
     pub fn bitmap_pages(&self) -> (Vec<u64>, Vec<u64>) {
@@ -732,6 +744,10 @@ impl<D: Device> Core<D> {
         };
         // the leaf is this version plus the entries written for exactly this version
         if let Some(chain) = self.chains.get(&addr).and_then(|v| v.iter().find(|c| c.base == base)) {
+            // the entries are leaf entries: on an interior page they would be written over child references
+            if want.level != 0 {
+                return Err(bad("a delta chain names a page that is not a leaf"));
+            }
             for (changes, _) in &chain.entries {
                 delta::apply(buf.as_mut(), changes).map_err(bad)?;
             }
