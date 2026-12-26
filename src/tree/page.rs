@@ -40,6 +40,7 @@ pub const MAGIC: u16 = 0x5442;
 #[cfg_attr(feature = "verify", verus_spec)]
 pub const VERSION: u8 = 2;
 /// Longest prefix a leaf stores once.
+#[cfg_attr(feature = "verify", verus_spec)]
 pub const MAX_PREFIX: usize = 255;
 #[cfg_attr(feature = "verify", verus_spec)]
 pub const LEAF: u8 = 1;
@@ -145,8 +146,17 @@ fn u16_at(p: &[u8], at: usize) -> usize {
     u16::from_le_bytes(bytes(p, at)) as usize
 }
 
+/// `v` as the two bytes a page stores it in.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::le16_post(v, r@)))]
+fn le16(v: usize) -> [u8; 2] {
+    (v as u16).to_le_bytes()
+}
+
+#[cfg_attr(feature = "verify", verus_spec(requires proof::holds(old(p), at, 2) ensures proof::put_u16_post(old(p)@, final(p)@, at, v)))]
 fn put_u16(p: &mut [u8], at: usize, v: usize) {
-    p[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes());
+    p[at..at + 2].copy_from_slice(&le16(v));
+    #[cfg(feature = "verify")]
+    proof!(proof::others_stay(old(p)@, p@, at));
 }
 
 /// Write `parts` one after the other, from `at` on.
@@ -159,7 +169,7 @@ fn put_parts(p: &mut [u8], mut at: usize, parts: &[&[u8]]) {
 
 /// The length of a key or of a value, as an entry stores it.
 fn len16(b: &[u8]) -> [u8; 2] {
-    (b.len() as u16).to_le_bytes()
+    le16(b.len())
 }
 
 /// Make `p` an empty page.
@@ -472,6 +482,7 @@ fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
 
 /// Write the page again with a prefix of `q` bytes, and with all free space in the gap. Every key must share `q`
 /// bytes, and the result must fit: see [`used_with`].
+#[cfg_attr(feature = "verify", verus_spec(requires proof::rebuild_pre(old(p)@, q) ensures proof::rebuild_post(old(p)@, final(p)@, q)))]
 fn rebuild(p: &mut [u8], q: usize) {
     let (n, old) = (nslots(p), prefix_len(p));
     let hdr = if is_leaf(p) { 4 } else { 2 };
@@ -483,32 +494,37 @@ fn rebuild(p: &mut [u8], q: usize) {
     }
     pre.truncate(q);
     let mut heap = Vec::with_capacity(p.len());
-    let mut lens = Vec::with_capacity(n);
+    #[cfg_attr(verus_only, verus_spec(invariant proof::packing(p@, q, n, hdr, back@, cut, heap@, i)))]
     for i in 0..n {
+        #[cfg(feature = "verify")]
+        proof!(proof::packs(p@, q, n, hdr, back@, cut, heap@, i));
         let off = slot(p, i);
         let (len, klen) = (entry_len(p, off), u16_at(p, off));
-        let start = heap.len();
-        heap.extend_from_slice(&((klen + back.len() - cut) as u16).to_le_bytes());
+        heap.extend_from_slice(&le16(klen + back.len() - cut));
         heap.extend_from_slice(&p[off + 2..off + hdr]);
         heap.extend_from_slice(&back);
         heap.extend_from_slice(&p[off + hdr + cut..off + len]);
-        lens.push(heap.len() - start);
     }
     p[field::PREFIX_LEN] = q as u8;
     p[HDR..HDR + q].copy_from_slice(&pre);
-    let mut at = p.len();
-    let mut from = heap.len();
-    for i in (0..n).rev() {
-        at -= lens[i];
-        from -= lens[i];
-        p[at..at + lens[i]].copy_from_slice(&heap[from..from + lens[i]]);
-        put_u16(p, HDR + q + SLOT * i, at);
-    }
+    let mut at = p.len() - heap.len();
+    p[at..].copy_from_slice(&heap);
     put_u16(p, field::HEAP, at);
     put_u16(p, field::HOLES, 0);
+    // the entries lie one after the other
+    #[cfg_attr(verus_only, verus_spec(invariant proof::placing(vstd::prelude::old(p)@, p@, q, n, hdr, back@, cut, heap@, at, i)))]
+    for i in 0..n {
+        #[cfg(feature = "verify")]
+        proof!(proof::places(vstd::prelude::old(p)@, p@, q, n, hdr, back@, cut, heap@, at, i));
+        put_u16(p, HDR + q + SLOT * i, at);
+        at += entry_len(p, at);
+    }
+    #[cfg(feature = "verify")]
+    proof!(proof::rebuilt(vstd::prelude::old(p)@, p@, q, n, hdr, back@, cut, heap@, at));
 }
 
 /// Make the page empty again: no entry, no prefix, the whole body free.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::header_ok(old(p)@) ensures proof::clear_post(old(p)@, final(p)@)))]
 fn clear(p: &mut [u8]) {
     p[field::PREFIX_LEN] = 0;
     put_u16(p, field::NSLOTS, 0);

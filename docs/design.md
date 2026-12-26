@@ -159,6 +159,7 @@ This file describes what is built. It grows with each commit.
 - [48. Verus: what is written is read back](#48-verus-what-is-written-is-read-back)
 - [49. Verus: a proof of `validate`](#49-verus-a-proof-of-validate)
 - [50. Verus: a proof of the read accessors of a page](#50-verus-a-proof-of-the-read-accessors-of-a-page)
+- [51. Verus: a page as a map, kept by `rebuild` and `clear`](#51-verus-a-page-as-a-map-kept-by-rebuild-and-clear)
 
 ## 1. `io`: the device and the clock
 
@@ -3804,9 +3805,10 @@ What the callers must keep. Verus does not check them. `validate` and
 
 A page in memory comes from `validate`, or from `init` and the functions
 of `page.rs` that change it; the device gives it back unchanged after a
-write. That those functions keep it valid is not proved: the model tests
-call `validate` after the changes. Nor is it proved that each caller
-passes `i < nslots(p)`.
+write. That those functions keep it valid is proved only for `rebuild`,
+and for `clear` of a leaf (section 51); for the others, the model tests
+call `validate` after the changes. It is not proved that each caller passes
+`i < nslots(p)`.
 
 Test: a wrong body is refused. If `validate` does not look at the result
 of `take`, or lets equal keys pass, Verus says `invariant not satisfied at
@@ -3874,11 +3876,12 @@ kind of the page:
 | `ChildRef::read` | 12 bytes | Only `child` calls it |
 | `shared_start` | As `search` | Only `search` calls it |
 
-As in section 49, it is not proved that a page stays valid when it
-changes. Nor is it proved that each caller passes an `i` in range and a
-page of the right kind. `lsn`, `full_used` and `split_point` read a page
-too and have no contract yet. `ChildRef::write` is marked `external`:
-Verus does not look at it, and nothing proved here calls it.
+That a page stays valid when it changes is proved only for `rebuild`, and
+for `clear` of a leaf (section 51). It is not proved that each caller
+passes an `i` in range and a page of the right kind. `lsn`, `full_used`
+and `split_point` read a page too and have no contract yet.
+`ChildRef::write` is marked `external`: Verus does not look at it, and
+nothing proved here calls it.
 
 Test: a wrong body is refused. If `value` starts at the key, if `search`
 takes equal numbers as equal keys, or if `route` gives `i` for `Err(i)`,
@@ -3886,3 +3889,85 @@ Verus says `postcondition not satisfied`; if `search` does not invert the
 mask of a short key, `invariant not satisfied at end of loop body`; if it
 sets `lo = mid`, `decreases not satisfied at end of loop`. If the contract
 of `search` lets the key at `i` be `k` after `Err(i)`, `assertion failed`.
+
+## 51. Verus: a page as a map, kept by `rebuild` and `clear`
+
+Sections 49 and 50 are about a page that is only read. This one is about
+the first two functions that change one. The others call them: an insert
+and a split may go through `rebuild`, a split and the last remove through
+`clear`.
+
+The proof needs a word for what a page holds:
+
+| Spec function | Says |
+|---|---|
+| `view_of(p)` | The page as a map. Each key leads to the bytes of its entry after the key: the value in a leaf, the 12 bytes of the child in an interior page. `rest_is_value_or_child` proves that these are what `value` and `child` return |
+| `same_entries(old, new)` | Entry `i` of `new` has the key of entry `i` of `old`, and the same bytes after it, for every `i`. The two maps are then equal |
+| `whole_page(p)` | `valid_page(p)` without one point: an interior page may have no entry |
+
+| Function | Proved |
+|---|---|
+| `le16(v)`, `put_u16(p, at, v)` | The two bytes hold `v`, if it is at most 65535, and `put_u16` changes no other byte |
+| `rebuild(p, q)` | A whole page stays whole, and a valid page valid. The prefix has `q` bytes, there are no holes, and the size and the other header fields stay. Each entry keeps its index, its key and the bytes after it, so the map stays too |
+| `clear(p)` | The page is whole and has no entry, no prefix and no holes. Its map is empty; the size and the other header fields stay. A leaf is then valid |
+
+`clear` does not give a valid interior page, because `valid_page` and
+`validate` refuse one without an entry.
+
+`writers_keep_their_contracts` in the proof file uses both as `open_entry`
+and `remove` do, on any valid page with an entry.
+`rebuild_takes_any_prefix` calls `rebuild` with any prefix that it allows,
+as `insert_leaf` and `split` do.
+
+How the proof of `rebuild` goes:
+
+1. The first loop packs the entries into `heap`, one after the other. Entry
+   `j` starts at the sum of the lengths before it (`packed_of`).
+2. `heap` goes to the end of the page in one piece.
+3. The second loop gives each slot the place of its entry. It finds the
+   next one by the length it reads from the page.
+4. An entry whose key lost bytes to the prefix, or got bytes back from it,
+   has the same key with the new prefix and the same bytes after it. Two
+   keys that lose or get the same bytes at the start order as before.
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each, one on each loop and one on `MAX_PREFIX`, and four hint lines: one in `put_u16`, three in `rebuild` | `src/tree/page.rs` |
+| The spec functions, the contracts, the invariants of the loops, the lemmas | `src/tree/page/proof.rs` |
+| Trusted, new: `u16::to_le_bytes`, in the words that section 48 has for `u32` and `u64` | `src/io/trusted.rs` |
+
+It also trusts `to_vec` (section 42) and `vstd`'s contracts for the other
+operations used, such as `extend_from_slice`, `truncate`,
+`copy_from_slice` and slices of slices.
+
+What the callers must keep. Verus does not check them. `clear` asks for a
+right header: `remove` calls it on a valid page, and `split` on a page
+whose header no step of `split` damages. `put_u16` asks that the two bytes
+lie in the page: its callers write to the header, or to a slot of a page
+that has the room for it. `rebuild(p, q)` asks:
+
+| Asked | `open_entry`, with the prefix the page has | `insert_leaf`, with `best_prefix(p, Some(k))` | `split`, with `best_prefix(p, None)` |
+|---|---|---|---|
+| The page is whole | Its callers pass a page between two changes, one that `init` made, or one just rebuilt. The page that `split` fills has no holes and never gets to `rebuild` here | The page is valid, and `open_entry` was not called or gave `None` before it wrote | Left: the entries that moved away are counted as holes. Right: whole entries were copied to an empty page, in order |
+| `q` is at most `MAX_PREFIX` | The length is read from one byte | `best_prefix` ends with that limit | The same |
+| Only a leaf has a prefix | The header is right | `best_prefix` gives 0 for an interior page | The same |
+| A longer prefix: every key starts with it | It is not longer | The keys are sorted, so what the first and the last share, all share | The same. With one entry `q` is 0 |
+| The slots and the entries fit | They take what they take now | It counts them on the line before | With two entries or more the prefix gets no shorter, so no entry grows. One entry grows by the bytes that the prefix loses |
+
+Not proved: that the callers keep this, and anything about `init`,
+`remove`, `set_value`, the inserts, `split`, `best_prefix` and
+`used_with`.
+
+Test: a wrong body is refused.
+
+| Mistake | Verus says |
+|---|---|
+| `rebuild` writes the old key length, or leaves the bytes that went into the prefix in the entry, or does not put the old prefix back | `invariant not satisfied at end of loop body` |
+| `rebuild` gives every slot the first entry | The same |
+| `rebuild` leaves the holes counted | `invariant not satisfied before loop` |
+| `clear` keeps the prefix or the holes, or changes the magic | `postcondition not satisfied` |
+| `put_u16` writes one byte further | `precondition not satisfied` |
+| The contract of `rebuild` leaves out the entries or the map, or that of either leaves out the other header fields | `assertion failed` |
+| The contract of `rebuild` promises the entries or the map only if the prefix stays | `postcondition not satisfied` |
+| The contract of `clear` calls an interior page without an entry valid | `postcondition not satisfied` |
+| `view_to` leaves out the last entry | `postcondition not satisfied` |

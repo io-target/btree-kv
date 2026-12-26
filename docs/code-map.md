@@ -34,7 +34,7 @@ against the source.
  src/io/slice.rs               Slice: a block range as a device
  src/io/event.rs               Event: "something changed, look again"
  src/io/crc.rs                 crc32c
- src/io/trusted.rs             what the proofs trust about the crate `crc32c` (feature `verify`)
+ src/io/trusted.rs             what the proofs trust about the crate `crc32c` and about `std` (feature `verify`)
  src/io/file.rs                FileDevice: a plain file, blocking; fill
  src/io/sim.rs                 SimDevice, SimClock, Executor, Rng: the test harness
  src/wal.rs                    Wal: the log ring
@@ -43,7 +43,7 @@ against the source.
  src/wal/tests.rs
  src/tree.rs                   re-exports
  src/tree/page.rs              the slotted page
- src/tree/page/proof.rs        what Verus proves about `validate` and the read accessors (feature `verify`)
+ src/tree/page/proof.rs        what Verus proves about `validate`, the read accessors, `rebuild` and `clear` (feature `verify`)
  src/tree/core.rs              Core: every step that does not wait
  src/tree/core/scan.rs         Cursor, one scan step, predecessor
  src/tree/tree.rs              Tree: the async layer

@@ -1,6 +1,7 @@
 //! What Verus proves about the page: [`validate`](super::validate) returns for any bytes, and what it accepts is a
 //! page as `valid_page` says; on such a page each read accessor returns what the format says, and `search` finds the
-//! place of a key. Only the feature `verify` compiles this file.
+//! place of a key; `rebuild` keeps a page and its entries, and `clear` gives an empty page. Only the feature
+//! `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -32,6 +33,38 @@ pub open spec fn u16_in(p: Seq<u8>, at: int) -> int {
 /// The contract of `u16_at`.
 pub open spec fn u16_post(p: &[u8], at: usize, r: usize) -> bool {
     r == u16_in(p@, at as int)
+}
+
+/// The contract of `le16`: a number that fits is read back from the two bytes.
+pub open spec fn le16_post(v: usize, r: Seq<u8>) -> bool {
+    r.len() == 2 && (v <= u16::MAX ==> vstd::bytes::spec_u16_from_le_bytes(r) == v)
+}
+
+/// The contract of `put_u16`: the two bytes at `at` hold `v`, if it fits, and no other byte changes. The last line is
+/// said of every `j` that is `at`, because a caller reads the number at a sum that the solver does not see as `at`.
+pub open spec fn put_u16_post(old: Seq<u8>, new: Seq<u8>, at: usize, v: usize) -> bool {
+    &&& new.len() == old.len()
+    &&& forall|i: int| 0 <= i < old.len() && !(at <= i < at + 2) ==> new[i] == old[i]
+    &&& forall|j: int|
+        0 <= j && j + 2 <= new.len() && (j + 2 <= at || at + 2 <= j)
+            ==> #[trigger] u16_in(new, j) == u16_in(old, j)
+    &&& v <= u16::MAX ==> forall|j: int| j == at ==> #[trigger] u16_in(new, j) == v
+}
+
+/// The hint in `put_u16`: a number that lies in bytes which did not change is the same number.
+pub proof fn others_stay(old: Seq<u8>, new: Seq<u8>, at: usize)
+    requires
+        new.len() == old.len(),
+        forall|i: int| 0 <= i < old.len() && !(at <= i < at + 2) ==> new[i] == old[i],
+    ensures
+        forall|j: int|
+            0 <= j && j + 2 <= new.len() && (j + 2 <= at || at + 2 <= j)
+                ==> #[trigger] u16_in(new, j) == u16_in(old, j),
+{
+    assert forall|j: int| 0 <= j && j + 2 <= new.len() && (j + 2 <= at || at + 2 <= j) implies #[trigger] u16_in(new, j)
+        == u16_in(old, j) by {
+        assert(new.subrange(j, j + 2) =~= old.subrange(j, j + 2));
+    }
 }
 
 /// Longest key a page of `psz` bytes takes.
@@ -947,14 +980,666 @@ pub open spec fn used_of(p: Seq<u8>, n: int) -> int
     }
 }
 
+/// A page as `valid_page` says, but for one point: an interior page may be without an entry.
+pub open spec fn whole_page(p: Seq<u8>) -> bool {
+    &&& sorted_page(p)
+    &&& used_of(p, nslots_of(p)) + holes_of(p) == p.len() - heap_of(p)
+}
+
 /// What a page is: the slot array lies below the heap, each entry lies inside the heap, entries share no byte, keys
 /// rise strictly, and the entries and the holes fill the heap. An interior page has an entry: one that is new, or
 /// whose last entry was removed, is not valid.
 pub open spec fn valid_page(p: Seq<u8>) -> bool {
-    &&& header_ok(p)
-    &&& is_leaf_of(p) || nslots_of(p) > 0
-    &&& entries_ok(p, nslots_of(p))
-    &&& used_of(p, nslots_of(p)) + holes_of(p) == p.len() - heap_of(p)
+    whole_page(p) && (is_leaf_of(p) || nslots_of(p) > 0)
+}
+
+/// The bytes of entry `i` after its key: the value of a leaf, the child of an interior page.
+pub open spec fn rest_of(p: Seq<u8>, i: int) -> Seq<u8> {
+    let at = slot_of(p, i) + (if is_leaf_of(p) { 4int } else { 2int }) + u16_in(p, slot_of(p, i));
+    p.subrange(at, end_of(p, i))
+}
+
+/// The first `n` entries as a map: from each key to what its entry holds after it.
+pub open spec fn view_to(p: Seq<u8>, n: int) -> Map<Seq<u8>, Seq<u8>>
+    decreases n,
+{
+    if n <= 0 {
+        Map::empty()
+    } else {
+        view_to(p, n - 1).insert(key_of(p, n - 1), rest_of(p, n - 1))
+    }
+}
+
+/// The page as a map from key to value, or to the 12 bytes of the child.
+pub open spec fn view_of(p: Seq<u8>) -> Map<Seq<u8>, Seq<u8>> {
+    view_to(p, nslots_of(p))
+}
+
+/// `new` has the entries of `old`, each at the same index: the same key, and the same bytes after it.
+pub open spec fn same_entries(old: Seq<u8>, new: Seq<u8>) -> bool {
+    &&& nslots_of(new) == nslots_of(old)
+    &&& forall|i: int|
+        #![trigger key_of(new, i)]
+        #![trigger rest_of(new, i)]
+        0 <= i < nslots_of(old) ==> key_of(new, i) == key_of(old, i) && rest_of(new, i) == rest_of(old, i)
+}
+
+/// The same entries give the same map.
+proof fn same_view(old: Seq<u8>, new: Seq<u8>, n: int)
+    requires
+        forall|i: int|
+            #![trigger key_of(new, i)]
+            #![trigger rest_of(new, i)]
+            0 <= i < n ==> key_of(new, i) == key_of(old, i) && rest_of(new, i) == rest_of(old, i),
+    ensures
+        view_to(new, n) == view_to(old, n),
+    decreases n,
+{
+    if n > 0 {
+        same_view(old, new, n - 1);
+        assert(key_of(new, n - 1) == key_of(old, n - 1) && rest_of(new, n - 1) == rest_of(old, n - 1));
+    }
+}
+
+/// The map of a page on plain entries: a key leads to the bytes after it, and a key that no entry has is not there.
+proof fn view_examples(p: Seq<u8>)
+    requires
+        nslots_of(p) == 2,
+        key_of(p, 0) != key_of(p, 1),
+    ensures
+        view_of(p).dom() =~= set![key_of(p, 0), key_of(p, 1)],
+        view_of(p)[key_of(p, 0)] == rest_of(p, 0),
+        view_of(p)[key_of(p, 1)] == rest_of(p, 1),
+{
+    reveal_with_fuel(view_to, 3);
+}
+
+/// What the map holds is what the read accessors return: `value` in a leaf, `child` in an interior page.
+proof fn rest_is_value_or_child(p: Seq<u8>, i: int)
+    requires
+        entry_ok(p, i),
+    ensures
+        is_leaf_of(p) ==> rest_of(p, i) == value_of(p, i),
+        !is_leaf_of(p) ==> child_in(rest_of(p, i)) == child_of(p, i),
+{
+    if !is_leaf_of(p) {
+        let (rest, tail) = (rest_of(p, i), p.subrange(child_at_of(p, i), p.len() as int));
+        assert(rest.subrange(0, 8) =~= tail.subrange(0, 8) && rest.subrange(8, 12) =~= tail.subrange(8, 12));
+    }
+}
+
+/// No byte of the header changed but those of the prefix length, the number of entries, the heap start and the holes.
+pub open(super) spec fn rest_of_header_stays(old: Seq<u8>, new: Seq<u8>) -> bool {
+    forall|x: int|
+        0 <= x < super::HDR && x != super::field::PREFIX_LEN && !(super::field::NSLOTS <= x < super::field::HOLES + 2)
+            ==> #[trigger] new[x] == old[x]
+}
+
+/// The contract of `clear`.
+pub open(super) spec fn clear_post(old: Seq<u8>, new: Seq<u8>) -> bool {
+    &&& whole_page(new)
+    &&& nslots_of(new) == 0 && prefix_len_of(new) == 0 && heap_of(new) == new.len() && holes_of(new) == 0
+    &&& new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old)
+    &&& rest_of_header_stays(old, new)
+    &&& view_of(new) == Map::<Seq<u8>, Seq<u8>>::empty()
+    &&& is_leaf_of(old) ==> valid_page(new)
+}
+
+/// Bytes of the old prefix that `rebuild` puts back into every entry.
+pub open spec fn back_of(p: Seq<u8>, q: int) -> Seq<u8> {
+    prefix_of(p).skip(if q < prefix_len_of(p) { q } else { prefix_len_of(p) })
+}
+
+/// Bytes of every key that `rebuild` moves into the prefix.
+pub open spec fn cut_for(p: Seq<u8>, q: int) -> int {
+    if q > prefix_len_of(p) { q - prefix_len_of(p) } else { 0 }
+}
+
+/// The bytes of entry `i` when the prefix has `q` bytes.
+pub open spec fn len_for(p: Seq<u8>, q: int, i: int) -> int {
+    entry_len_of(p, slot_of(p, i)) + prefix_len_of(p) - q
+}
+
+/// The bytes of the first `n` entries when the prefix has `q` bytes.
+pub open spec fn packed_of(p: Seq<u8>, n: int, q: int) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        packed_of(p, n - 1, q) + len_for(p, q, n - 1)
+    }
+}
+
+/// What `rebuild` needs: a whole page; a prefix that a leaf can have, which every key starts with; and room for the
+/// slots and the entries as they are then.
+pub open(super) spec fn rebuild_pre(p: Seq<u8>, q: usize) -> bool {
+    let (n, old) = (nslots_of(p), prefix_len_of(p));
+    &&& whole_page(p)
+    &&& q <= super::MAX_PREFIX
+    &&& q > 0 ==> is_leaf_of(p)
+    &&& q > old ==> n > 0 && forall|i: int|
+        0 <= i < n ==> #[trigger] begins(suffix_of(p, i), suffix_of(p, 0).take(q - old))
+    &&& q > old ==> q - old <= suffix_of(p, 0).len()
+    &&& super::HDR + q + super::SLOT * n + packed_of(p, n, q as int) <= p.len()
+}
+
+/// The contract of `rebuild`.
+pub open(super) spec fn rebuild_post(old: Seq<u8>, new: Seq<u8>, q: usize) -> bool {
+    &&& whole_page(new)
+    &&& new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old)
+    &&& rest_of_header_stays(old, new)
+    &&& prefix_len_of(new) == q && holes_of(new) == 0
+    &&& used_of(new, nslots_of(new)) == packed_of(old, nslots_of(old), q as int)
+    &&& same_entries(old, new)
+    &&& view_of(new) == view_of(old)
+    &&& valid_page(old) ==> valid_page(new)
+}
+
+/// `e` is entry `i` of `p` as `rebuild` writes it for a prefix of `q` bytes.
+#[verifier::opaque]
+pub open spec fn moved(p: Seq<u8>, q: int, i: int, e: Seq<u8>) -> bool {
+    let off = slot_of(p, i);
+    let hdr = if is_leaf_of(p) { 4int } else { 2int };
+    let (back, cut) = (back_of(p, q), cut_for(p, q));
+    &&& e.len() == len_for(p, q, i)
+    &&& u16_in(e, 0) == u16_in(p, off) + prefix_len_of(p) - q
+    &&& e.subrange(2, hdr) == p.subrange(off + 2, off + hdr)
+    &&& e.subrange(hdr, hdr + back.len()) == back
+    &&& e.subrange(hdr + back.len(), e.len() as int) == p.subrange(off + hdr + cut, end_of(p, i))
+}
+
+/// What holds in the first loop of `rebuild`: `heap` holds the first `i` entries one after the other, as they are
+/// with a prefix of `q` bytes. `n`, `hdr`, `back` and `cut` are what the function names so.
+pub open(super) spec fn packing(
+    p: Seq<u8>,
+    q: usize,
+    n: usize,
+    hdr: usize,
+    back: Seq<u8>,
+    cut: usize,
+    heap: Seq<u8>,
+    i: usize,
+) -> bool {
+    &&& rebuild_pre(p, q)
+    &&& n == nslots_of(p) && hdr == if is_leaf_of(p) { 4int } else { 2int }
+    &&& back =~= back_of(p, q as int) && cut == cut_for(p, q as int)
+    &&& i <= n
+    &&& heap.len() == packed_of(p, i as int, q as int) <= p.len()
+    &&& forall|j: int|
+        0 <= j < i ==> moved(
+            p,
+            q as int,
+            j,
+            heap.subrange(#[trigger] packed_of(p, j, q as int), packed_of(p, j + 1, q as int)),
+        )
+}
+
+/// What one turn of the first loop of `rebuild` knows: entry `i` lies in the page, the bytes that leave its key are
+/// there, and with the entry written to the end of `heap`, the loop may go on.
+pub open(super) spec fn packed(
+    p: Seq<u8>,
+    q: usize,
+    n: usize,
+    hdr: usize,
+    back: Seq<u8>,
+    cut: usize,
+    heap: Seq<u8>,
+    i: usize,
+) -> bool {
+    let off = slot_of(p, i as int);
+    let klen = u16_in(p, off);
+    &&& entry_ok(p, i as int)
+    &&& cut <= klen
+    &&& klen + back.len() - cut <= u16::MAX
+    &&& forall|v: usize, two: Seq<u8>, new: Seq<u8>, i2: usize|
+        {
+            &&& #[trigger] le16_post(v, two) && v == klen + back.len() - cut
+            &&& new =~= heap + two + p.subrange(off + 2, off + hdr) + back + p.subrange(
+                off + hdr + cut,
+                off + entry_len_of(p, off),
+            )
+            &&& i2 == i + 1
+        } ==> #[trigger] packing(p, q, n, hdr, back, cut, new, i2)
+}
+
+/// Entry `j` is in the page, and its key has the bytes that `rebuild` moves into the prefix.
+proof fn key_has_cut(p: Seq<u8>, q: usize, j: int)
+    requires
+        rebuild_pre(p, q),
+        0 <= j < nslots_of(p),
+    ensures
+        entry_ok(p, j),
+        0 <= slot_of(p, j),
+        0 <= cut_for(p, q as int) <= u16_in(p, slot_of(p, j)),
+        len_for(p, q as int, j) >= if is_leaf_of(p) { 4int } else { 14int },
+        back_of(p, q as int).len() - cut_for(p, q as int) == prefix_len_of(p) - q,
+        prefix_of(p).len() == prefix_len_of(p),
+{
+    assert(entry_ok(p, j));
+    assert(q > prefix_len_of(p) ==> begins(suffix_of(p, j), suffix_of(p, 0).take(q - prefix_len_of(p))));
+}
+
+/// An entry has bytes with any prefix that `rebuild` may give, so more entries take more.
+proof fn packed_grows(p: Seq<u8>, q: usize, i: int, n: int)
+    requires
+        rebuild_pre(p, q),
+        0 <= i <= n <= nslots_of(p),
+    ensures
+        0 <= packed_of(p, i, q as int) <= packed_of(p, n, q as int),
+    decreases n,
+{
+    if i < n {
+        packed_grows(p, q, i, n - 1);
+        key_has_cut(p, q, n - 1);
+    } else if n > 0 {
+        packed_grows(p, q, n - 1, n - 1);
+        key_has_cut(p, q, n - 1);
+    }
+}
+
+/// The four parts that `rebuild` writes for entry `i` are that entry, moved.
+proof fn moves(p: Seq<u8>, q: int, i: int, two: Seq<u8>)
+    requires
+        entry_ok(p, i),
+        0 <= slot_of(p, i),
+        cut_for(p, q) <= u16_in(p, slot_of(p, i)),
+        0 <= q,
+        two.len() == 2,
+        u16_in(two, 0) == u16_in(p, slot_of(p, i)) + prefix_len_of(p) - q,
+        prefix_of(p).len() == prefix_len_of(p),
+    ensures
+        ({
+            let off = slot_of(p, i);
+            let hdr = if is_leaf_of(p) { 4int } else { 2int };
+            let e = two + p.subrange(off + 2, off + hdr) + back_of(p, q) + p.subrange(
+                off + hdr + cut_for(p, q),
+                off + entry_len_of(p, off),
+            );
+            moved(p, q, i, e) && e.len() == len_for(p, q, i)
+        }),
+{
+    reveal(moved);
+    let off = slot_of(p, i);
+    let hdr = if is_leaf_of(p) { 4int } else { 2int };
+    let (back, cut) = (back_of(p, q), cut_for(p, q));
+    let (a, b) = (p.subrange(off + 2, off + hdr), p.subrange(off + hdr + cut, off + entry_len_of(p, off)));
+    let e = two + a + back + b;
+    assert(e.subrange(0, 2) =~= two.subrange(0, 2));
+    assert(e.subrange(2, hdr) =~= a);
+    assert(e.subrange(hdr, hdr + back.len()) =~= back);
+    assert(e.subrange(hdr + back.len(), e.len() as int) =~= b);
+}
+
+/// The hint in the first loop of `rebuild`.
+pub proof fn packs(p: Seq<u8>, q: usize, n: usize, hdr: usize, back: Seq<u8>, cut: usize, heap: Seq<u8>, i: usize)
+    requires
+        packing(p, q, n, hdr, back, cut, heap, i),
+        i < n,
+    ensures
+        packed(p, q, n, hdr, back, cut, heap, i),
+{
+    let qi = q as int;
+    let off = slot_of(p, i as int);
+    let klen = u16_in(p, off);
+    key_has_cut(p, q, i as int);
+    packed_grows(p, q, i + 1, n as int);
+    let (a, b) = (p.subrange(off + 2, off + hdr), p.subrange(off + hdr + cut, off + entry_len_of(p, off)));
+    assert forall|v: usize, two: Seq<u8>, new: Seq<u8>, i2: usize|
+        {
+            &&& #[trigger] le16_post(v, two) && v == klen + back.len() - cut
+            &&& new == heap + two + a + back + b
+            &&& i2 == i + 1
+        } implies #[trigger] packing(p, q, n, hdr, back, cut, new, i2) by {
+        let e = two + a + back + b;
+        assert(two.subrange(0, 2) =~= two);
+        moves(p, qi, i as int, two);
+        assert(new =~= heap + e);
+        assert forall|j: int| 0 <= j < i + 1 implies moved(
+            p,
+            qi,
+            j,
+            new.subrange(#[trigger] packed_of(p, j, qi), packed_of(p, j + 1, qi)),
+        ) by {
+            packed_grows(p, q, j, j + 1);
+            packed_grows(p, q, j + 1, i as int + 1);
+            if j < i {
+                packed_grows(p, q, j + 1, i as int);
+                assert(new.subrange(packed_of(p, j, qi), packed_of(p, j + 1, qi)) =~= heap.subrange(
+                    packed_of(p, j, qi),
+                    packed_of(p, j + 1, qi),
+                ));
+            } else {
+                assert(new.subrange(packed_of(p, j, qi), packed_of(p, j + 1, qi)) =~= e);
+            }
+        }
+    }
+}
+
+/// The prefix that `rebuild` writes.
+pub open spec fn prefix_for(p: Seq<u8>, q: int) -> Seq<u8> {
+    if q <= prefix_len_of(p) {
+        prefix_of(p).take(q)
+    } else {
+        prefix_of(p) + suffix_of(p, 0).take(q - prefix_len_of(p))
+    }
+}
+
+/// What holds in the second loop of `rebuild`: the header, the new prefix and the entries are in `new`, and the first
+/// `i` slots; entry `i` starts at `at`.
+pub open(super) spec fn placing(
+    old: Seq<u8>,
+    new: Seq<u8>,
+    q: usize,
+    n: usize,
+    hdr: usize,
+    back: Seq<u8>,
+    cut: usize,
+    heap: Seq<u8>,
+    at: usize,
+    i: usize,
+) -> bool {
+    let top = new.len() - heap.len();
+    &&& packing(old, q, n, hdr, back, cut, heap, n)
+    &&& new.len() == old.len() <= super::MAX_PAGE
+    &&& super::HDR + q + super::SLOT * n <= top
+    &&& forall|x: int| super::field::NSLOTS <= x < super::field::HEAP ==> #[trigger] new[x] == old[x]
+    &&& rest_of_header_stays(old, new)
+    &&& prefix_len_of(new) == q
+    &&& forall|x: int|
+        super::HDR <= x < super::HDR + q ==> #[trigger] new[x] == prefix_for(old, q as int)[x - super::HDR]
+    &&& forall|x: int| top <= x < new.len() ==> #[trigger] new[x] == heap[x - top]
+    &&& heap_of(new) == top && holes_of(new) == 0
+    &&& i <= n && at == top + packed_of(old, i as int, q as int)
+    &&& forall|j: int| 0 <= j < i ==> slot_of(new, j) == top + #[trigger] packed_of(old, j, q as int)
+}
+
+/// The entry `e`, which lies at `s` in `new`, is entry `j` of `old`: as long as counted, with the key that lost or
+/// got bytes at its start, and with the same bytes after the key.
+proof fn lands(old: Seq<u8>, new: Seq<u8>, q: int, j: int, e: Seq<u8>, s: int)
+    requires
+        moved(old, q, j, e),
+        entry_ok(old, j),
+        0 <= slot_of(old, j),
+        0 <= cut_for(old, q) <= u16_in(old, slot_of(old, j)),
+        0 <= q,
+        prefix_of(old).len() == prefix_len_of(old),
+        0 <= s,
+        s + e.len() <= new.len(),
+        new.subrange(s, s + e.len()) == e,
+        is_leaf_of(new) == is_leaf_of(old),
+    ensures
+        entry_len_of(new, s) == len_for(old, q, j),
+        u16_in(new, s) == u16_in(old, slot_of(old, j)) + prefix_len_of(old) - q,
+        slot_of(new, j) == s ==> suffix_of(new, j) == back_of(old, q) + suffix_of(old, j).skip(cut_for(old, q)),
+        slot_of(new, j) == s ==> rest_of(new, j) == rest_of(old, j),
+{
+    reveal(moved);
+    let off = slot_of(old, j);
+    let hdr = if is_leaf_of(old) { 4int } else { 2int };
+    let (back, cut) = (back_of(old, q), cut_for(old, q));
+    let klen = u16_in(old, off);
+    assert(new.subrange(s, s + 2) =~= e.subrange(0, 2));
+    if is_leaf_of(old) {
+        assert(new.subrange(s + 2, s + 4) =~= e.subrange(2, 4));
+        assert(old.subrange(off + 2, off + 4) =~= old.subrange(off + 2, off + hdr));
+    }
+    if slot_of(new, j) == s {
+        let tail = old.subrange(off + hdr + cut, end_of(old, j));
+        assert(e.subrange(hdr + back.len(), e.len() as int) == tail);
+        assert(suffix_of(new, j) =~= e.subrange(hdr, hdr + back.len()) + tail.take(klen - cut));
+        assert(tail.take(klen - cut) =~= suffix_of(old, j).skip(cut));
+        assert(rest_of(new, j) =~= tail.skip(klen - cut));
+        assert(tail.skip(klen - cut) =~= rest_of(old, j));
+    }
+}
+
+/// Entry `j` lies in `new` where the entries before it end, and it is entry `j` of `old`, moved.
+proof fn placed_at(
+    old: Seq<u8>,
+    new: Seq<u8>,
+    q: usize,
+    n: usize,
+    hdr: usize,
+    back: Seq<u8>,
+    cut: usize,
+    heap: Seq<u8>,
+    at: usize,
+    i: usize,
+    j: int,
+)
+    requires
+        placing(old, new, q, n, hdr, back, cut, heap, at, i),
+        0 <= j < n,
+    ensures
+        ({
+            let s = new.len() - heap.len() + packed_of(old, j, q as int);
+            let e = heap.subrange(packed_of(old, j, q as int), packed_of(old, j + 1, q as int));
+            &&& moved(old, q as int, j, e) && e.len() == len_for(old, q as int, j)
+            &&& super::HDR + q + super::SLOT * n <= s && s + e.len() <= new.len()
+            &&& new.subrange(s, s + e.len()) == e
+            &&& is_leaf_of(new) == is_leaf_of(old)
+        }),
+{
+    let qi = q as int;
+    packed_grows(old, q, j, j + 1);
+    packed_grows(old, q, j + 1, n as int);
+    key_has_cut(old, q, j);
+    let s = new.len() - heap.len() + packed_of(old, j, qi);
+    let e = heap.subrange(packed_of(old, j, qi), packed_of(old, j + 1, qi));
+    assert(new.subrange(s, s + e.len()) =~= e);
+}
+
+/// What one turn of the second loop of `rebuild` knows: the entry at `at` is entry `i`, and it lies in the page.
+pub open(super) spec fn placed(old: Seq<u8>, new: Seq<u8>, q: usize, n: usize, at: usize, i: usize) -> bool {
+    &&& entry_len_of(new, at as int) == len_for(old, q as int, i as int) >= 4
+    &&& super::HDR + q + super::SLOT * n <= at && at + len_for(old, q as int, i as int) <= new.len()
+    &&& packed_of(old, i + 1, q as int) == packed_of(old, i as int, q as int) + len_for(old, q as int, i as int)
+}
+
+/// The hint in the second loop of `rebuild`.
+pub proof fn places(
+    old: Seq<u8>,
+    new: Seq<u8>,
+    q: usize,
+    n: usize,
+    hdr: usize,
+    back: Seq<u8>,
+    cut: usize,
+    heap: Seq<u8>,
+    at: usize,
+    i: usize,
+)
+    requires
+        placing(old, new, q, n, hdr, back, cut, heap, at, i),
+        i < n,
+    ensures
+        placed(old, new, q, n, at, i),
+{
+    let qi = q as int;
+    placed_at(old, new, q, n, hdr, back, cut, heap, at, i, i as int);
+    key_has_cut(old, q, i as int);
+    lands(old, new, qi, i as int, heap.subrange(packed_of(old, i as int, qi), packed_of(old, i + 1, qi)), at as int);
+}
+
+/// The new prefix and the new rest of a key are the old key.
+proof fn same_key(pre: Seq<u8>, first: Seq<u8>, suf: Seq<u8>, q: int)
+    requires
+        0 <= q,
+        q > pre.len() ==> q - pre.len() <= first.len() && begins(suf, first.take(q - pre.len())),
+    ensures
+        ({
+            let cut = if q > pre.len() { q - pre.len() } else { 0 };
+            let new_pre = if q <= pre.len() { pre.take(q) } else { pre + first.take(q - pre.len()) };
+            new_pre + (pre.skip(if q < pre.len() { q } else { pre.len() as int }) + suf.skip(cut)) == pre + suf
+        }),
+{
+    let cut = if q > pre.len() { q - pre.len() } else { 0 };
+    let new_pre = if q <= pre.len() { pre.take(q) } else { pre + first.take(q - pre.len()) };
+    let back = pre.skip(if q < pre.len() { q } else { pre.len() as int });
+    if q > pre.len() {
+        assert(suf.take(cut) =~= first.take(cut));
+    }
+    assert(new_pre + (back + suf.skip(cut)) =~= pre + suf);
+}
+
+/// The entries that `rebuild` wrote take the bytes that were counted for them.
+proof fn used_is_packed(old: Seq<u8>, new: Seq<u8>, q: int, n: int)
+    requires
+        forall|j: int| 0 <= j < n ==> entry_len_of(new, #[trigger] slot_of(new, j)) == len_for(old, q, j),
+    ensures
+        used_of(new, n) == packed_of(old, n, q),
+    decreases n,
+{
+    if n > 0 {
+        used_is_packed(old, new, q, n - 1);
+        assert(entry_len_of(new, slot_of(new, n - 1)) == len_for(old, q, n - 1));
+    }
+}
+
+/// Two keys still order the same when each lost the same `cut` bytes at its start and got `back` there.
+proof fn still_rises(a: Seq<u8>, b: Seq<u8>, back: Seq<u8>, cut: int)
+    requires
+        below(a, b),
+        0 <= cut <= a.len(),
+        cut <= b.len(),
+        forall|i: int| 0 <= i < cut ==> a[i] == b[i],
+    ensures
+        below(back + a.skip(cut), back + b.skip(cut)),
+{
+    order_skips(a, b, cut);
+    let (x, y) = (back + a.skip(cut), back + b.skip(cut));
+    order_skips(x, y, back.len() as int);
+    assert(x.skip(back.len() as int) =~= a.skip(cut) && y.skip(back.len() as int) =~= b.skip(cut));
+}
+
+/// What `rebuilt` knows of entry `j` of the new page.
+spec fn entry_same(old: Seq<u8>, new: Seq<u8>, q: int, j: int) -> bool {
+    &&& slot_of(new, j) == new.len() - packed_of(old, nslots_of(old), q) + packed_of(old, j, q)
+    &&& entry_len_of(new, slot_of(new, j)) == len_for(old, q, j)
+    &&& u16_in(new, slot_of(new, j)) == u16_in(old, slot_of(old, j)) + prefix_len_of(old) - q
+    &&& suffix_of(new, j) == back_of(old, q) + suffix_of(old, j).skip(cut_for(old, q))
+    &&& rest_of(new, j) == rest_of(old, j)
+    &&& key_of(new, j) == key_of(old, j)
+}
+
+/// The hint at the end of `rebuild`.
+pub proof fn rebuilt(
+    old: Seq<u8>,
+    new: Seq<u8>,
+    q: usize,
+    n: usize,
+    hdr: usize,
+    back: Seq<u8>,
+    cut: usize,
+    heap: Seq<u8>,
+    at: usize,
+)
+    requires
+        placing(old, new, q, n, hdr, back, cut, heap, at, n),
+    ensures
+        rebuild_post(old, new, q),
+{
+    let qi = q as int;
+    assert(new.subrange(10, 12) =~= old.subrange(10, 12));
+    assert(nslots_of(new) == n && kind_of(new) == kind_of(old) && level_of(new) == level_of(old));
+    assert(prefix_of(new) =~= prefix_for(old, qi));
+    assert forall|j: int| 0 <= j < n implies #[trigger] entry_same(old, new, qi, j) by {
+        key_has_cut(old, q, j);
+        placed_at(old, new, q, n, hdr, back, cut, heap, at, n, j);
+        let s = new.len() - heap.len() + packed_of(old, j, qi);
+        lands(old, new, qi, j, heap.subrange(packed_of(old, j, qi), packed_of(old, j + 1, qi)), s);
+        same_key(prefix_of(old), suffix_of(old, 0), suffix_of(old, j), qi);
+    }
+    assert forall|j: int| 0 <= j < n implies #[trigger] entry_ok(new, j) by {
+        assert(entry_same(old, new, qi, j));
+        key_has_cut(old, q, j);
+        packed_grows(old, q, j, j + 1);
+        packed_grows(old, q, j + 1, n as int);
+    }
+    assert forall|i: int, j: int| 0 <= i < j < n implies #[trigger] apart(new, i, j) by {
+        assert(entry_same(old, new, qi, i) && entry_same(old, new, qi, j));
+        packed_grows(old, q, i + 1, j);
+    }
+    assert forall|j: int| 0 < j < n implies #[trigger] rises(new, j) by {
+        assert(entry_same(old, new, qi, j - 1) && entry_same(old, new, qi, j));
+        key_has_cut(old, q, j - 1);
+        key_has_cut(old, q, j);
+        assert(rises(old, j));
+        let (a, b) = (suffix_of(old, j - 1), suffix_of(old, j));
+        if cut > 0 {
+            let c = suffix_of(old, 0).take(cut as int);
+            assert(begins(a, c) && begins(b, c));
+        }
+        still_rises(a, b, back, cut as int);
+    }
+    assert forall|j: int| 0 <= j < n implies entry_len_of(new, #[trigger] slot_of(new, j)) == len_for(old, qi, j) by {
+        assert(entry_same(old, new, qi, j));
+    }
+    used_is_packed(old, new, qi, n as int);
+    assert forall|j: int| 0 <= j < n implies key_of(new, j) == key_of(old, j) && rest_of(new, j) == rest_of(old, j) by {
+        assert(entry_same(old, new, qi, j));
+    }
+    same_view(old, new, n as int);
+}
+
+/// With the prefix it has, a page packs to the bytes its entries take now.
+pub proof fn packed_as_is(p: Seq<u8>, n: int)
+    ensures
+        packed_of(p, n, prefix_len_of(p)) == used_of(p, n),
+    decreases n,
+{
+    if n > 0 {
+        packed_as_is(p, n - 1);
+    }
+}
+
+// The contracts as a caller uses them. `open_entry` moves the entries of a page together: that keeps the page valid,
+// each entry in its place and the map. `remove` and `split` clear a page: a leaf is then valid and has no entry. If
+// one of the two loses its contract, or says less, Verus refuses this or `rebuild_takes_any_prefix`.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn writers_keep_their_contracts(p: &mut [u8], i: usize)
+    requires
+        valid_page(old(p)@),
+        i < nslots_of(old(p)@),
+{
+    let q = super::prefix_len(p);
+    proof {
+        packed_as_is(p@, nslots_of(p@));
+    }
+    super::rebuild(p, q);
+    assert(valid_page(p@) && p@.len() == old(p)@.len());
+    assert(holes_of(p@) == 0 && prefix_len_of(p@) == prefix_len_of(old(p)@));
+    assert(nslots_of(p@) == nslots_of(old(p)@) && kind_of(p@) == kind_of(old(p)@) && level_of(p@) == level_of(old(p)@));
+    assert(key_of(p@, i as int) == key_of(old(p)@, i as int) && rest_of(p@, i as int) == rest_of(old(p)@, i as int));
+    assert(view_of(p@) == view_of(old(p)@));
+    assert(gap_of(p@) == free_space_of(old(p)@));
+    super::clear(p);
+    assert(nslots_of(p@) == 0 && prefix_len_of(p@) == 0 && holes_of(p@) == 0 && heap_of(p@) == p@.len());
+    assert(view_of(p@) == Map::<Seq<u8>, Seq<u8>>::empty());
+    assert(is_leaf_of(old(p)@) ==> valid_page(p@));
+    assert(sorted_page(p@));
+    assert(p@.len() == old(p)@.len() && kind_of(p@) == kind_of(old(p)@) && level_of(p@) == level_of(old(p)@));
+    assert(rest_of_header_stays(old(p)@, p@));
+}
+
+// `insert_leaf` and `split` give `rebuild` another prefix than the page has: all of its contract holds for any `q`.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn rebuild_takes_any_prefix(p: &mut [u8], q: usize)
+    requires
+        rebuild_pre(old(p)@, q),
+    ensures
+        whole_page(final(p)@),
+        valid_page(old(p)@) ==> valid_page(final(p)@),
+        final(p)@.len() == old(p)@.len(),
+        kind_of(final(p)@) == kind_of(old(p)@) && level_of(final(p)@) == level_of(old(p)@),
+        rest_of_header_stays(old(p)@, final(p)@),
+        prefix_len_of(final(p)@) == q && holes_of(final(p)@) == 0,
+        used_of(final(p)@, nslots_of(final(p)@)) == packed_of(old(p)@, nslots_of(old(p)@), q as int),
+        same_entries(old(p)@, final(p)@),
+        view_of(final(p)@) == view_of(old(p)@),
+{
+    super::rebuild(p, q);
 }
 
 /// The contract of `validate`.
