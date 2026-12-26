@@ -424,7 +424,7 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
 /// The longest prefix a leaf can have: what all its keys share, and `extra` too. A page with one key has none.
 fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
     let (n, old) = (nslots(p), prefix_len(p));
-    if !is_leaf(p) || n == 0 || n + usize::from(extra.is_some()) < 2 {
+    if !is_leaf(p) || n == 0 || n == 1 && extra.is_none() {
         return 0;
     }
     // the keys are sorted: what the first and the last share, all share
