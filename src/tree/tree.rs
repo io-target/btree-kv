@@ -1492,6 +1492,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dead_child_that_names_a_live_page_does_not_take_it_away() {
+        let (mut t, model) = filled(3000, &mut Rng::new(36));
+        let mut t = t.reopen();
+        for k in model.keys() {
+            t.get(k);
+        }
+        assert_eq!(t.height(), 3);
+        let (from, to) = {
+            // the second child of the root names the first leaf of the tree, which is two levels down
+            let mut core = t.0.core.borrow_mut();
+            let leaf = core.clean_pages(0)[0].1;
+            let root = core.root_page_mut();
+            assert!(page::nslots(root) >= 3);
+            let range = (page::key(root, 1).into_owned(), page::key(root, 2).into_owned());
+            page::set_child(root, 1, leaf);
+            range
+        };
+        // from just below the second child to the third: the second child lies wholly inside and is given up
+        let mut below = from.clone();
+        *below.last_mut().unwrap() -= 1;
+        let mut b = Batch::new();
+        b.del_range(&below, &to);
+        t.apply(&b).unwrap();
+        // the leaf is still a page of the tree: a read of its first key ends, with the value
+        let (first, v) = model.iter().next().unwrap();
+        assert_eq!(block_on(t.0.get(first)).unwrap().as_ref(), Some(v));
+    }
+
+    #[test]
+    fn a_range_delete_while_a_checkpoint_writes_gives_up_every_dead_page() {
+        for seed in 0..12 {
+            let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));
+            let mut t = on(dev.clone());
+            for n in 0..3000 {
+                t.put(&key(n, 8), &[7; 300]).unwrap();
+            }
+            {
+                let tree = &t.0;
+                let frozen = Cell::new(false);
+                let mut ex = Executor::new(seed);
+                ex.spawn(async {
+                    tree.checkpoint_begin(|| frozen.set(true)).await.unwrap();
+                    tree.checkpoint_end(b"x").await.unwrap();
+                });
+                // the pages that die here are dirty and frozen: the checkpoint writes them before they are given up
+                ex.spawn(async {
+                    while !frozen.get() {
+                        yield_now().await;
+                    }
+                    tree.del_range(&key(5, 8), &key(2990, 8)).await.unwrap();
+                });
+                ex.run();
+            }
+            t.flush();
+            t.flush();
+            // `check` counts the pages in memory against those it reaches
+            assert_eq!(t.check(), Ok(15), "seed {seed}");
+        }
+    }
+
+    #[test]
     fn a_neighbour_that_is_not_the_leaf_its_parent_names_is_not_merged() {
         let (mut t, model) = filled(3000, &mut Rng::new(36));
         let mut t = t.reopen();

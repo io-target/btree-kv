@@ -1159,6 +1159,12 @@ impl<D: Device> Core<D> {
         while let Some((child, level)) = self.dead.pop() {
             match self.map.get(&child.addr) {
                 Some(&f) if self.frame(f).buf.is_some() => {
+                    // A page of another level is not the one the dead parent named: it is a page of the tree, and
+                    // it stays. The checksum is not compared: a page that was dirty when it died may have been
+                    // written since, and nothing brings the dead reference up to date.
+                    if page::level(self.buf(f)) != level {
+                        continue;
+                    }
                     let p = self.buf(f);
                     if level > 0 {
                         let children: Vec<_> = (0..page::nslots(p)).map(|i| (page::child(p, i), level - 1)).collect();
