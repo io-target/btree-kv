@@ -145,8 +145,13 @@ fn u16_at(p: &[u8], at: usize) -> usize {
     u16::from_le_bytes(bytes(p, at)) as usize
 }
 
+/// `v` as the two bytes a page stores it in.
+fn le16(v: usize) -> [u8; 2] {
+    (v as u16).to_le_bytes()
+}
+
 fn put_u16(p: &mut [u8], at: usize, v: usize) {
-    p[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes());
+    p[at..at + 2].copy_from_slice(&le16(v));
 }
 
 /// Write `parts` one after the other, from `at` on.
@@ -159,7 +164,7 @@ fn put_parts(p: &mut [u8], mut at: usize, parts: &[&[u8]]) {
 
 /// The length of a key or of a value, as an entry stores it.
 fn len16(b: &[u8]) -> [u8; 2] {
-    (b.len() as u16).to_le_bytes()
+    le16(b.len())
 }
 
 /// Make `p` an empty page.
@@ -488,7 +493,7 @@ fn rebuild(p: &mut [u8], q: usize) {
         let off = slot(p, i);
         let (len, klen) = (entry_len(p, off), u16_at(p, off));
         let start = heap.len();
-        heap.extend_from_slice(&((klen + back.len() - cut) as u16).to_le_bytes());
+        heap.extend_from_slice(&le16(klen + back.len() - cut));
         heap.extend_from_slice(&p[off + 2..off + hdr]);
         heap.extend_from_slice(&back);
         heap.extend_from_slice(&p[off + hdr + cut..off + len]);
