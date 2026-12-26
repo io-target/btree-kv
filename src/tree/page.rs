@@ -626,7 +626,6 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
         return Err("an interior page is empty");
     }
     let min = if leaf { 4 } else { 2 + ChildRef::LEN };
-    let mut prev: Option<&[u8]> = None;
     // one bit for each byte of the page: set where an entry lies
     let mut taken = [0u64; MAX_PAGE / 64];
     let mut entries = 0;
@@ -643,11 +642,9 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
             return Err("two entries share bytes");
         }
         entries += len;
-        let k = suffix(p, i);
-        if prev.is_some_and(|prev| prev >= k) {
+        if i > 0 && suffix(p, i - 1) >= suffix(p, i) {
             return Err("keys are not in order");
         }
-        prev = Some(k);
     }
     // Free space is counted from this. If it said more than there is, an insert would move the entries together
     // and then find no room.
