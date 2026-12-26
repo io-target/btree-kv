@@ -1,6 +1,6 @@
 //! What Verus proves about the page: [`validate`](super::validate) returns for any bytes, and what it accepts is a
 //! page as `valid_page` says; on such a page each read accessor returns what the format says, and `search` finds the
-//! place of a key. Only the feature `verify` compiles this file.
+//! place of a key; `clear` gives an empty page. Only the feature `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -979,14 +979,17 @@ pub open spec fn used_of(p: Seq<u8>, n: int) -> int
     }
 }
 
+/// A page as `valid_page` says, but for one point: an interior page may be without an entry.
+pub open spec fn whole_page(p: Seq<u8>) -> bool {
+    &&& sorted_page(p)
+    &&& used_of(p, nslots_of(p)) + holes_of(p) == p.len() - heap_of(p)
+}
+
 /// What a page is: the slot array lies below the heap, each entry lies inside the heap, entries share no byte, keys
 /// rise strictly, and the entries and the holes fill the heap. An interior page has an entry: one that is new, or
 /// whose last entry was removed, is not valid.
 pub open spec fn valid_page(p: Seq<u8>) -> bool {
-    &&& header_ok(p)
-    &&& is_leaf_of(p) || nslots_of(p) > 0
-    &&& entries_ok(p, nslots_of(p))
-    &&& used_of(p, nslots_of(p)) + holes_of(p) == p.len() - heap_of(p)
+    whole_page(p) && (is_leaf_of(p) || nslots_of(p) > 0)
 }
 
 /// The bytes of entry `i` after its key: the value of a leaf, the child of an interior page.
@@ -1062,6 +1065,39 @@ proof fn rest_is_value_or_child(p: Seq<u8>, i: int)
         let (rest, tail) = (rest_of(p, i), p.subrange(child_at_of(p, i), p.len() as int));
         assert(rest.subrange(0, 8) =~= tail.subrange(0, 8) && rest.subrange(8, 12) =~= tail.subrange(8, 12));
     }
+}
+
+/// No byte of the header changed but those of the prefix length, the number of entries, the heap start and the holes.
+pub open(super) spec fn rest_of_header_stays(old: Seq<u8>, new: Seq<u8>) -> bool {
+    forall|x: int|
+        0 <= x < super::HDR && x != super::field::PREFIX_LEN && !(super::field::NSLOTS <= x < super::field::HOLES + 2)
+            ==> #[trigger] new[x] == old[x]
+}
+
+/// The contract of `clear`.
+pub open(super) spec fn clear_post(old: Seq<u8>, new: Seq<u8>) -> bool {
+    &&& whole_page(new)
+    &&& nslots_of(new) == 0 && prefix_len_of(new) == 0 && heap_of(new) == new.len() && holes_of(new) == 0
+    &&& new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old)
+    &&& rest_of_header_stays(old, new)
+    &&& view_of(new) == Map::<Seq<u8>, Seq<u8>>::empty()
+    &&& is_leaf_of(old) ==> valid_page(new)
+}
+
+// The contract as a caller uses it. `remove` and `split` clear a page: a leaf is then valid and has no entry. If
+// `clear` loses its contract, or says less, Verus refuses this.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn writers_keep_their_contracts(p: &mut [u8])
+    requires
+        valid_page(old(p)@),
+{
+    super::clear(p);
+    assert(nslots_of(p@) == 0 && prefix_len_of(p@) == 0 && holes_of(p@) == 0 && heap_of(p@) == p@.len());
+    assert(view_of(p@) == Map::<Seq<u8>, Seq<u8>>::empty());
+    assert(is_leaf_of(old(p)@) ==> valid_page(p@));
+    assert(sorted_page(p@));
+    assert(p@.len() == old(p)@.len() && kind_of(p@) == kind_of(old(p)@) && level_of(p@) == level_of(old(p)@));
+    assert(rest_of_header_stays(old(p)@, p@));
 }
 
 /// The contract of `validate`.

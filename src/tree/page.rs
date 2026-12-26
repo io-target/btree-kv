@@ -514,6 +514,7 @@ fn rebuild(p: &mut [u8], q: usize) {
 }
 
 /// Make the page empty again: no entry, no prefix, the whole body free.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::header_ok(old(p)@) ensures proof::clear_post(old(p)@, final(p)@)))]
 fn clear(p: &mut [u8]) {
     p[field::PREFIX_LEN] = 0;
     put_u16(p, field::NSLOTS, 0);
