@@ -1308,7 +1308,11 @@ impl<D: Device> Core<D> {
         while let Some(key) = self.thinned.pop() {
             // as above: the leaf may be unlinked
             let Ok(leaf) = self.locate(&key) else { continue };
-            self.merge(leaf);
+            // A merge changes the parent, so it must be changeable. It is if the leaf is, and the leaf that the key of
+            // an unlinked one leads to need not be.
+            if self.frame(leaf).dirty && !self.is_frozen(leaf) {
+                self.merge(leaf);
+            }
         }
     }
 

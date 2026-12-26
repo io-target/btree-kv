@@ -2336,6 +2336,69 @@ pub(crate) mod tests {
         assert_eq!(t.check(), Ok(4000 - 900));
     }
 
+    #[test]
+    fn a_batch_merges_no_leaf_that_it_did_not_change() {
+        // long keys, so that an interior page has few children; no delta entries, so that a changed leaf is written
+        let long = |n| key(n, 300);
+        let cfg = Config { delta_cap: 0, ..CFG };
+        // `beside`: the batch comes while a checkpoint runs that has not written that parent and its leaves yet
+        for beside in [false, true] {
+            let mut t = tree();
+            for n in 0..400 {
+                t.put(&long(n), b"").unwrap();
+            }
+            // the first key of every leaf, and of every leaf that is the first one of its parent: a cold tree reads
+            // one page for the one and two for the other
+            let mut t = t.reopen_with(cfg);
+            assert_eq!(t.height(), 3);
+            let (mut leaves, mut firsts) = (Vec::new(), Vec::new());
+            for n in 0..400 {
+                let reads = t.dev().stats().reads;
+                t.get(&long(n)).unwrap();
+                let reads = t.dev().stats().reads - reads;
+                if reads > 0 {
+                    leaves.push(n);
+                }
+                if reads > 1 {
+                    firsts.push(n);
+                }
+            }
+            // under the second parent: a first leaf that is thin, and could not merge while the next one was full
+            let first = firsts[1];
+            let at = leaves.iter().position(|&n| n == first).unwrap();
+            let (second, third) = (leaves[at + 1], leaves[at + 2]);
+            for n in (first + 2..second).chain(second + 5..third) {
+                assert!(t.del(&long(n)));
+            }
+            let left = t.check().unwrap();
+            // the batch empties every leaf under the first parent: their keys now lead to that thin leaf, whose
+            // parent the batch did not make changeable
+            let mut b = Batch::new();
+            for n in 0..first {
+                b.del(&long(n));
+            }
+            let pages = t.0.pages_in_memory();
+            if beside {
+                block_on(t.0.checkpoint_begin(|| block_on(t.0.apply(&b)).unwrap())).unwrap();
+                block_on(t.0.checkpoint_end(&[])).unwrap();
+                assert_eq!(open(t.dev()).check(), Ok(left));
+            } else {
+                t.flush();
+                t.apply(&b).unwrap();
+            }
+            let left = left - first as usize;
+            assert_eq!(t.check(), Ok(left));
+            // a page that is changed below a clean parent would never be written
+            t.flush();
+            assert_eq!(t.0.dirty_pages(), 0);
+            assert_eq!(t.reopen().check(), Ok(left));
+            // the leaf is still thin, and merges with the next one when a delete changes it
+            let before = t.0.pages_in_memory();
+            assert!(before < pages && t.del(&long(first)));
+            assert_eq!(t.0.pages_in_memory(), before - 1);
+        }
+    }
+
     // ---------------------------------------------------------------- key prefixes
 
     /// Keys of families with long shared beginnings, and now and then a key of its own.
