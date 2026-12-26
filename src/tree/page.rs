@@ -516,9 +516,12 @@ pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
     debug_assert!(is_leaf(p));
     let old = prefix_len(p);
     let put = |p: &mut [u8], off: usize, k: &[u8]| put_parts(p, off, &[&len16(k), &len16(v), k, v]);
-    if k.starts_with(prefix(p))
-        && let Some(off) = open_entry(p, i, 4 + k.len() - old + v.len())
-    {
+    let room = if k.starts_with(prefix(p)) {
+        open_entry(p, i, 4 + k.len() - old + v.len())
+    } else {
+        None
+    };
+    if let Some(off) = room {
         put(p, off, &k[old..]);
         return true;
     }
