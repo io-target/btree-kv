@@ -299,7 +299,7 @@ Details: [`design.md`](design.md) sections 6.3, 8, 11, 19 to 22, 29 and
 
 ```mermaid
 flowchart TD
-    open["Store::open(dev, cfg, replay)"] --> sb{"superblock in block 0,<br/>or its copy in block 1:<br/>whole, version 2,<br/>no unknown feature bit?"}
+    open["Store::open(dev, cfg, replay)<br/>syncs the device first"] --> sb{"superblock in block 0,<br/>or its copy in block 1:<br/>whole, version 2,<br/>no unknown feature bit?"}
     sb -- no --> nas([NotAStore])
     sb -- yes --> same{"id, page size and log_blocks as in cfg,<br/>block size as the device has it?"}
     same -- no --> nas
@@ -318,6 +318,9 @@ flowchart TD
 
 Replay uses the same `apply` as a live commit. There is one way to change
 the tree.
+
+The sync comes before the first read. If only the process died, open can
+read a write that no sync covered; a power loss later must not take it away.
 
 ## 7. The read path
 

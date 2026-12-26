@@ -234,7 +234,7 @@ here on, in place of a new version for each change:
 | Use | What happens |
 |---|---|
 | `Store::create` | Written **last**: block 1 and `sync`, then block 0 and `sync`. A device is a store only once everything else is in place. By then two checkpoints exist: the tree's own first one (slot B, `seq` 1, no meta) and the store's (slot A, `seq` 2, meta "nothing to replay") |
-| `Store::open` | Block 0 is read. If its magic or checksum is wrong, or it cannot be read, block 1 is taken instead. Then: version 2, no unknown bit in `ro_compat` or `incompat`, `checksum_type` 1; `id`, `block_size`, `page_size` and `log_blocks` equal to the caller's `Config` and device; the log and the tree inside the device, after block 1, not over each other. Else `NotAStore`. (`BadConfig` if a page is not a whole number of blocks; `Io` if block 0 cannot be read and block 1 is not a superblock) |
+| `Store::open` | `sync`, so that a power loss cannot take away what it reads. Then block 0 is read. If its magic or checksum is wrong, or it cannot be read, block 1 is taken instead. Then: version 2, no unknown bit in `ro_compat` or `incompat`, `checksum_type` 1; `id`, `block_size`, `page_size` and `log_blocks` equal to the caller's `Config` and device; the log and the tree inside the device, after block 1, not over each other. Else `NotAStore`. (`BadConfig` if a page is not a whole number of blocks; `Io` if block 0 cannot be read and block 1 is not a superblock) |
 | Block 0 is damaged | The store opens from block 1. Block 0 is not written again |
 | Block 0 is whole but of another version or feature | Refused. The copy is for damage, not for a second opinion |
 | A change of `page_size`, `log_blocks` or `id`, or a device with another block size | Open fails. `cache_pages`, `delta_cap`, `checkpoint_interval` and the two checkpoint shares are not stored and may change |
@@ -969,7 +969,8 @@ does. No flush request shows in this trace: the loop device reports no
 volatile write cache, so the kernel has nothing to flush, in the `sync`
 mode and in the `fua` mode alike. On a drive with a write cache the
 `sync` mode adds a flush at each durability point (after each log unit,
-before and after the root slot); that was not traced here.
+before and after the root slot, at the start of open), and the other
+modes add one when the device is opened; that was not traced here.
 
 ## 10. Versions
 

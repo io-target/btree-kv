@@ -1,5 +1,6 @@
 use super::*;
 use crate::io::sim::{Executor, Rng, SimDevice, block_on, poll_once};
+use crate::io::{Geometry, IoResult};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -1018,4 +1019,133 @@ fn a_checkpoint_that_starts_the_log_after_its_next_batch_is_refused() {
     drop(s);
     let r = block_on(Store::open(d, CFG, |_, _| {}));
     assert!(matches!(r, Err(Error::Corrupt(_))));
+}
+
+// ---------------------------------------------------------------- a device with a volatile cache
+
+/// A read finds every write that came back; a power loss takes away writes that no sync covered. The process can die
+/// in a sync, and then the cache stays.
+struct Cached {
+    cache: SimDevice,
+    media: SimDevice,
+    /// The writes that no sync covered, oldest first.
+    unsynced: RefCell<Vec<(u64, Vec<u8>)>>,
+    /// The process dies in the sync after this many more.
+    syncs_left: Cell<u64>,
+}
+
+impl Cached {
+    fn new(seed: u64) -> Rc<Cached> {
+        let cache = SimDevice::new(512, 1 << 14, seed);
+        Rc::new(Cached {
+            media: cache.restart(),
+            cache,
+            unsynced: RefCell::default(),
+            syncs_left: Cell::new(u64::MAX),
+        })
+    }
+
+    fn open(self: &Rc<Self>) -> Store<Rc<Cached>> {
+        self.syncs_left.set(u64::MAX);
+        block_on(Store::open(self.clone(), CFG, |_, _| {})).unwrap()
+    }
+
+    /// What is on the media after a power loss that takes the `lost` oldest writes that no sync covered.
+    fn power_loss(&self, lost: usize) -> Dev {
+        let media = self.media.restart();
+        for (block, buf) in self.unsynced.borrow().iter().skip(lost) {
+            block_on(media.write_at(*block, buf.clone())).0.unwrap();
+        }
+        Rc::new(media)
+    }
+}
+
+impl Device for Cached {
+    type Buf = Vec<u8>;
+
+    fn geometry(&self) -> Geometry {
+        self.cache.geometry()
+    }
+
+    fn alloc(&self, len: usize) -> Vec<u8> {
+        self.cache.alloc(len)
+    }
+
+    async fn read_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        self.cache.read_at(block, buf).await
+    }
+
+    async fn write_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        self.unsynced.borrow_mut().push((block, buf.clone()));
+        self.cache.write_at(block, buf).await
+    }
+
+    async fn sync(&self) -> crate::io::Result<()> {
+        let Some(left) = self.syncs_left.get().checked_sub(1) else {
+            return Err(crate::io::Error::Dead);
+        };
+        self.syncs_left.set(left);
+        for (block, buf) in self.unsynced.take() {
+            self.media.write_at(block, buf).await.0?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_batch_that_open_found_in_the_cache_survives_a_power_loss() {
+    let d = Cached::new(26);
+    let s = block_on(Store::create(d.clone(), CFG)).unwrap();
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    // the process dies after the unit is written, before it is synced
+    d.syncs_left.set(0);
+    assert!(block_on(s.commit(b)).is_err());
+    drop(s);
+    let s = d.open();
+    assert_eq!(block_on(s.durable(1)), Ok(()));
+    drop(s);
+    let s = open(&d.power_loss(usize::MAX));
+    assert_eq!(block_on(s.get(b"k")).unwrap().as_deref(), Some(&b"v"[..]));
+}
+
+#[test]
+fn a_checkpoint_that_open_found_in_the_cache_survives_a_power_loss() {
+    let d = Cached::new(27);
+    let s = block_on(Store::create(d.clone(), CFG)).unwrap();
+    let put = |s: &Store<Rc<Cached>>, v: u8| {
+        let mut b = s.batch(&[]);
+        for n in 0..100 {
+            b.put(&key(n), &[v; 100]);
+        }
+        b
+    };
+    block_on(s.commit(put(&s, 1))).unwrap();
+    block_on(s.checkpoint()).unwrap();
+    block_on(s.commit(put(&s, 2))).unwrap();
+    // the process dies after the root slot is written, before it is synced: the sync before it is that of the pages
+    d.syncs_left.set(1);
+    assert!(block_on(s.checkpoint()).is_err());
+    drop(s);
+    let s = d.open();
+    assert_eq!(s.checkpointed_lsn(), 2);
+    // the next checkpoint writes over pages of the first one, and dies before their sync
+    block_on(s.apply_unlogged(&put(&s, 3))).unwrap();
+    d.syncs_left.set(0);
+    assert!(block_on(s.checkpoint()).is_err());
+    drop(s);
+    // the power loss takes the oldest write: without a sync in `open`, that is the root slot
+    let s = open(&d.power_loss(1));
+    assert_eq!(s.last_lsn(), 2);
+    assert_eq!(block_on(s.check()), Ok(100));
+    assert_eq!(block_on(s.get(&key(0))).unwrap().as_deref(), Some(&[2; 100][..]));
+}
+
+#[test]
+fn open_fails_if_its_sync_fails() {
+    let d = Cached::new(28);
+    drop(block_on(Store::create(d.clone(), CFG)).unwrap());
+    d.syncs_left.set(0);
+    let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::Io(crate::io::Error::Dead))));
 }

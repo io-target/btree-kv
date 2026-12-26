@@ -384,8 +384,15 @@ impl UringDevice {
     /// With direct I/O the block size must be a multiple of the sector size of the drive. The engine's 4 KiB block
     /// is that for every drive: on one with 512-byte sectors a block is eight sectors. Such a block can tear in a
     /// power loss; the checksums of pages and log units find it.
+    ///
+    /// In the modes where `sync` does nothing, the file is synced once here: a run before in the mode
+    /// [`Durability::Sync`] may have left writes that no sync covered.
     pub fn open_with(path: &Path, block_size: u32, blocks: u64, opts: Options) -> Result<UringDevice> {
         let file = Self::options(block_size, opts)?.open(path).map_err(io)?;
+        if opts.durability != Durability::Sync {
+            // a run before in the mode `Sync` may have died before its sync, and `sync` does nothing in this mode
+            file.sync_data().map_err(io)?;
+        }
         UringDevice::with(file, block_size, blocks, opts)
     }
 
@@ -951,6 +958,38 @@ mod tests {
             assert_eq!((r, buf.as_ref()), (Ok(()), &[7; 4096][..]));
             let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
             assert_eq!((r, buf.as_ref()), (Ok(()), &[0; 4096][..]));
+        }
+    }
+
+    /// Bytes 0 to 4096 of the file wait in the page cache for a sync. `None`: the kernel cannot say (before Linux 6.5).
+    fn unsynced(file: &File) -> Option<bool> {
+        const CACHESTAT: libc::c_long = 451; // `libc` does not name it for every target
+        let range = [0u64, 4096];
+        let mut stat = [0u64; 5]; // cached, dirty, in writeback, evicted, recently evicted
+        // SAFETY: the kernel reads `range` and writes `stat`; both have the size of its structs and outlive the call.
+        let r = unsafe { libc::syscall(CACHESTAT, file.as_raw_fd(), range.as_ptr(), stat.as_mut_ptr(), 0) };
+        (r == 0).then_some(stat[1] + stat[2] > 0)
+    }
+
+    #[test]
+    fn open_syncs_what_a_run_before_left_if_sync_does_nothing() {
+        for durability in [Durability::WriteThrough, Durability::Fua] {
+            let tmp = Temp::new(&format!("left{durability:?}"));
+            drop(UringDevice::create(&tmp.0, 4096, 8).unwrap());
+            // the run before: a write in the page cache, and no sync
+            let before = UringDevice::open(&tmp.0, 4096, 8).unwrap();
+            block_on(before.write_at(0, filled(1, 4096))).0.unwrap();
+            if unsynced(&before.file) != Some(true) {
+                eprintln!("skipped: an old kernel, or a file system in memory");
+                return;
+            }
+            let opts = Options {
+                direct: true,
+                durability,
+                arena: 0,
+            };
+            let _now = UringDevice::open_with(&tmp.0, 4096, 8, opts).unwrap();
+            assert_eq!(unsynced(&before.file), Some(false), "{durability:?}");
         }
     }
 

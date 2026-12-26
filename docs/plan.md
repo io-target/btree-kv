@@ -268,7 +268,7 @@ pub trait Clock {
 |---|---|
 | The device owns the buffer type | Some backends must use their own memory (SPDK hugepages, registered io_uring buffers). ceph-rust does the same (`BlockDev::Buf`) |
 | A buffer goes in by value and comes back with the result | The only shape that works for completion-based and direct I/O |
-| `sync()` is in the trait from the first commit | The engine calls it at its two durability points: a WAL unit and the root slot. A write-through backend returns at once. A cached drive or a buffered file needs no engine change later |
+| `sync()` is in the trait from the first commit | The engine calls it at its durability points, such as a WAL unit, the pages of a checkpoint, the root slot, and the start of `open`. A write-through backend returns at once. A cached drive or a buffered file needs no engine change later |
 | Generic (`Store<D: Device>`), no `dyn` | `async fn` in a trait needs no boxing this way |
 | `wal` and `tree` each take a device handle | One device sliced into regions, or two devices (a WAL on a faster drive) |
 | `Clock` is a trait | The engine depends on no runtime; the simulator uses virtual time |

@@ -490,12 +490,18 @@ impl<D: Device + Clone> Store<D> {
     /// Open the store on `dev` and recover it: the tree of the latest checkpoint, plus every log record after it.
     ///
     /// `replay` is called for each record that is applied again, in LSN order, with the payload its batch carried.
+    ///
+    /// The device is synced before the first read, so a power loss cannot take away what `open` found. An error of
+    /// that sync is returned as [`Error::Io`].
     pub async fn open(dev: D, cfg: Config, mut replay: impl FnMut(Lsn, &[u8])) -> Result<Self> {
         cfg.check()?;
         let bs = dev.geometry().block_size as usize;
         if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
             return Err(Error::BadConfig("a page must be a whole number of device blocks"));
         }
+        // if only the process died, the reads below can find writes that no sync covered; a later power loss must not
+        // take away what this store builds on
+        dev.sync().await.map_err(Error::Io)?;
         // block 0, or its copy if block 0 is damaged or cannot be read
         let mut lay = Err(Error::NotAStore("no superblock"));
         for block in 0..SB_BLOCKS {

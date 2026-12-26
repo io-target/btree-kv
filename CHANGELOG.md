@@ -15,11 +15,13 @@ The first release on crates.io.
 - Reads: `get`, `get_with` and `get_le_with` without a copy, and `scan`
   with a `ScanCursor` that can stop and go on.
 - Checkpoints beside commits, and recovery from the last checkpoint plus
-  the log. Back-pressure instead of a `Busy` error.
+  the log. `open` syncs the device before it reads. Back-pressure instead
+  of a `Busy` error.
 - Hooks: an opaque payload per batch, a replay hook at open, a
   checkpoint hook.
 - Devices: `io::file::FileDevice`, `sim::SimDevice` with faults and crashes
   for tests, and `uring::UringDevice` with the feature `uring` (Linux).
+  Its `open_with` syncs the file once in the modes `WriteThrough` and `Fua`.
 - One flat `Error`; `Error`, `io::Error`, `Config` and `Stats` are
   `#[non_exhaustive]`, and `Config::default()` is the place to start.
 - Rust 1.88 or newer.

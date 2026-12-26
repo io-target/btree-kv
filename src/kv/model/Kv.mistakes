@@ -15,3 +15,5 @@ Order	s/LAMBDA r : r.lsn > lsn/LAMBDA r : r.lsn >= lsn/
 Release	s/safe' = \[safe EXCEPT !.slot = dev.slot\]/safe' = safe/
 # the log is released up to its end, not up to the checkpoint
 Release	s/Released(ring, start)/Released(ring, head)/
+# open does not sync what it reads after the process died
+VisibleBeforeDurable	s/^Die == Restart(dev) .*/Die == Restart(dev) \/\\ safe' = safe/
