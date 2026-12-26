@@ -508,6 +508,11 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
     Some(off)
 }
 
+/// Write a leaf entry at `off`: the key `k`, which is without the prefix of the page, and the value `v`.
+fn put_leaf(p: &mut [u8], off: usize, k: &[u8], v: &[u8]) {
+    put_parts(p, off, &[&len16(k), &len16(v), k, v]);
+}
+
 /// Insert a leaf entry at index `i`. `false`: it does not fit and the page is unchanged.
 ///
 /// "Fit" does not depend on the prefix the page has now: if the entry does not fit as the page is, the page is
@@ -515,14 +520,13 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
 pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
     debug_assert!(is_leaf(p));
     let old = prefix_len(p);
-    let put = |p: &mut [u8], off: usize, k: &[u8]| put_parts(p, off, &[&len16(k), &len16(v), k, v]);
     let room = if k.starts_with(prefix(p)) {
         open_entry(p, i, 4 + k.len() - old + v.len())
     } else {
         None
     };
     if let Some(off) = room {
-        put(p, off, &k[old..]);
+        put_leaf(p, off, &k[old..], v);
         return true;
     }
     let q = best_prefix(p, Some(k));
@@ -531,7 +535,7 @@ pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
     }
     rebuild(p, q);
     let off = open_entry(p, i, 4 + k.len() - q + v.len()).expect("it was counted");
-    put(p, off, &k[q..]);
+    put_leaf(p, off, &k[q..], v);
     true
 }
 
