@@ -97,11 +97,13 @@ pub struct ChildRef {
     pub crc: u32,
 }
 
+#[cfg_attr(feature = "verify", verus_verify)]
 impl ChildRef {
     /// Bytes of a reference inside an interior entry.
     #[cfg_attr(feature = "verify", verus_spec)]
     const LEN: usize = 12;
 
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::holds(b, 0, 12) ensures r == proof::child_in(b@)))]
     fn read(b: &[u8]) -> ChildRef {
         ChildRef {
             addr: u64::from_le_bytes(bytes(b, 0)),
@@ -109,6 +111,7 @@ impl ChildRef {
         }
     }
 
+    #[cfg_attr(feature = "verify", verus_verify(external))]
     fn write(self, b: &mut [u8]) {
         b[..8].copy_from_slice(&self.addr.to_le_bytes());
         b[8..Self::LEN].copy_from_slice(&self.crc.to_le_bytes());
@@ -217,6 +220,7 @@ fn prefix_len(p: &[u8]) -> usize {
 }
 
 /// The bytes every key of the page starts with, stored once.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::prefix_pre(p) ensures r@ == proof::prefix_of(p@)))]
 pub fn prefix(p: &[u8]) -> &[u8] {
     &p[HDR..slots_at(p)]
 }
@@ -233,6 +237,7 @@ fn slot(p: &[u8], i: usize) -> usize {
 }
 
 /// Free bytes between the slots and the heap.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::gap_pre(p) ensures r == proof::gap_of(p@)))]
 fn gap(p: &[u8]) -> usize {
     heap(p) - (slots_at(p) + SLOT * nslots(p))
 }
@@ -257,6 +262,7 @@ pub fn suffix(p: &[u8], i: usize) -> &[u8] {
 }
 
 /// The key of entry `i`. It is a copy only if the page has a prefix.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::key_pre(p, i) ensures proof::key_post(p, i, r@)))]
 pub fn key(p: &[u8], i: usize) -> Cow<'_, [u8]> {
     match prefix_len(p) {
         0 => Cow::Borrowed(suffix(p, i)),
@@ -265,6 +271,7 @@ pub fn key(p: &[u8], i: usize) -> Cow<'_, [u8]> {
 }
 
 /// `a` and then `b`, as one vector. Not inlined: with it inside `key`, a loop over `key` took five times as long.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::joined_pre(a, b) ensures r@ == a@ + b@))]
 #[inline(never)]
 fn joined(a: &[u8], b: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(a.len() + b.len());
@@ -274,6 +281,7 @@ fn joined(a: &[u8], b: &[u8]) -> Vec<u8> {
 }
 
 /// The key of entry `i`, written to `out`.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::key_pre(p, i) ensures proof::key_post(p, i, final(out)@)))]
 pub fn key_into(p: &[u8], i: usize, out: &mut Vec<u8>) {
     out.clear();
     out.extend_from_slice(prefix(p));
@@ -281,18 +289,21 @@ pub fn key_into(p: &[u8], i: usize, out: &mut Vec<u8>) {
 }
 
 /// The value of entry `i` of a leaf.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::value_pre(p, i) ensures r@ == proof::value_of(p@, i as int)))]
 pub fn value(p: &[u8], i: usize) -> &[u8] {
     let off = slot(p, i);
     let (klen, vlen) = (u16_at(p, off), u16_at(p, off + 2));
     &p[off + 4 + klen..off + 4 + klen + vlen]
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::child_pre(p, i) ensures r == proof::child_at_of(p@, i as int)))]
 fn child_at(p: &[u8], i: usize) -> usize {
     let off = slot(p, i);
     off + 2 + u16_at(p, off)
 }
 
 /// The child reference of entry `i` of an interior page.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::child_pre(p, i) ensures r == proof::child_of(p@, i as int)))]
 pub fn child(p: &[u8], i: usize) -> ChildRef {
     ChildRef::read(&p[child_at(p, i)..])
 }
@@ -393,11 +404,13 @@ pub fn route(p: &[u8], k: &[u8]) -> usize {
 }
 
 /// Bytes a new entry may take, its slot included.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::gap_pre(p) ensures r == proof::free_space_of(p@)))]
 pub fn free_space(p: &[u8]) -> usize {
     gap(p) + holes(p)
 }
 
 /// Bytes in use by the prefix, the entries and their slots.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::header_ok(p@) ensures r == proof::space_in_use_of(p@)))]
 pub fn used(p: &[u8]) -> usize {
     p.len() - HDR - free_space(p)
 }

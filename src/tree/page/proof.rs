@@ -1,5 +1,6 @@
 //! What Verus proves about the page: [`validate`](super::validate) returns for any bytes, and what it accepts is a
-//! page as `valid_page` says. Only the feature `verify` compiles this file.
+//! page as `valid_page` says; on such a page each read accessor returns what the format says, and `search` finds the
+//! place of a key. Only the feature `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -124,6 +125,90 @@ pub open spec fn entry_len_pre(p: &[u8], off: usize) -> bool {
 /// What `suffix` needs: slot `i` lies inside `p`, and entry `i` inside the heap.
 pub open spec fn suffix_pre(p: &[u8], i: usize) -> bool {
     slot_pre(p, i) && entry_ok(p@, i as int)
+}
+
+/// The bytes every key of the page starts with.
+pub open spec fn prefix_of(p: Seq<u8>) -> Seq<u8> {
+    p.subrange(super::HDR as int, slots_at_of(p))
+}
+
+/// What `prefix` needs: the prefix lies inside `p`.
+pub open spec fn prefix_pre(p: &[u8]) -> bool {
+    has_header(p) && slots_at_of(p@) <= p.len()
+}
+
+/// Free bytes between the slots and the heap.
+pub open(super) spec fn gap_of(p: Seq<u8>) -> int {
+    heap_of(p) - (slots_at_of(p) + super::SLOT * nslots_of(p))
+}
+
+/// What `gap` and `free_space` need: the slot array ends at or below the heap.
+pub open(super) spec fn gap_pre(p: &[u8]) -> bool {
+    has_header(p) && gap_of(p@) >= 0
+}
+
+/// Bytes a new entry may take, its slot included.
+pub open(super) spec fn free_space_of(p: Seq<u8>) -> int {
+    gap_of(p) + holes_of(p)
+}
+
+/// Bytes in use by the prefix, the entries and their slots.
+pub open(super) spec fn space_in_use_of(p: Seq<u8>) -> int {
+    p.len() - super::HDR - free_space_of(p)
+}
+
+/// The key of entry `i`.
+pub open spec fn key_of(p: Seq<u8>, i: int) -> Seq<u8> {
+    prefix_of(p) + suffix_of(p, i)
+}
+
+/// What `key` and `key_into` need: what `suffix` needs, and the prefix lies inside `p`.
+pub open spec fn key_pre(p: &[u8], i: usize) -> bool {
+    suffix_pre(p, i) && prefix_pre(p)
+}
+
+/// What `joined` needs: the two lengths can be added.
+pub open spec fn joined_pre(a: &[u8], b: &[u8]) -> bool {
+    a.len() + b.len() <= usize::MAX
+}
+
+/// The contract of `key` and `key_into`.
+pub open spec fn key_post(p: &[u8], i: usize, r: Seq<u8>) -> bool {
+    r =~= key_of(p@, i as int)
+}
+
+/// The value of entry `i` of a leaf.
+pub open spec fn value_of(p: Seq<u8>, i: int) -> Seq<u8> {
+    let at = slot_of(p, i) + 4 + u16_in(p, slot_of(p, i));
+    p.subrange(at, at + u16_in(p, slot_of(p, i) + 2))
+}
+
+/// What `value` needs: what `suffix` needs, of a leaf.
+pub open spec fn value_pre(p: &[u8], i: usize) -> bool {
+    suffix_pre(p, i) && is_leaf_of(p@)
+}
+
+/// Where the child reference of entry `i` of an interior page starts.
+pub open spec fn child_at_of(p: Seq<u8>, i: int) -> int {
+    slot_of(p, i) + 2 + u16_in(p, slot_of(p, i))
+}
+
+/// The child reference in the first 12 bytes of `b`.
+pub open spec fn child_in(b: Seq<u8>) -> super::ChildRef {
+    super::ChildRef {
+        addr: vstd::bytes::spec_u64_from_le_bytes(b.subrange(0, 8)),
+        crc: vstd::bytes::spec_u32_from_le_bytes(b.subrange(8, 12)),
+    }
+}
+
+/// The child reference of entry `i` of an interior page.
+pub open spec fn child_of(p: Seq<u8>, i: int) -> super::ChildRef {
+    child_in(p.subrange(child_at_of(p, i), p.len() as int))
+}
+
+/// What `child` needs: what `suffix` needs, of an interior page.
+pub open spec fn child_pre(p: &[u8], i: usize) -> bool {
+    suffix_pre(p, i) && !is_leaf_of(p@)
 }
 
 /// Bit `at` of `bits` is set.
