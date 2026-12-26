@@ -1111,6 +1111,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_batch_may_name_keys_of_a_leaf_that_it_empties_and_unlinks() {
+        // After the batch, every key of an unlinked leaf leads to another leaf, which is not in memory if the batch
+        // names no key of it: to the leaf before it, or to the next one if it was the first leaf of its parent.
+        // `again`: a put and a delete empty the first leaf of the batch a second time.
+        for (from, again) in (0..14).flat_map(|from| [(from, false), (from, true)]) {
+            for n in 1..30 {
+                let mut t = tree();
+                let mut model = Model::new();
+                for i in 0..100 {
+                    t.put(&key(i, 8), &[0; 300]).unwrap();
+                    model.insert(key(i, 8), vec![0; 300]);
+                }
+                let mut t = t.reopen();
+                let mut b = Batch::new();
+                for i in from..from + n {
+                    b.del(&key(i, 8));
+                    model.remove(&key(i, 8));
+                }
+                if again {
+                    b.put(&key(from, 8), b"x").del(&key(from, 8));
+                }
+                t.apply(&b).unwrap();
+                assert_same(&mut t, &model);
+                assert_same(&mut t.reopen(), &model);
+            }
+        }
+    }
+
+    #[test]
     fn a_batch_that_splits_pages_on_its_way_still_finds_every_key() {
         // The apply phase goes the ways the prepare phase found, as long as the shape of the tree is the same. This
         // batch changes the shape many times: its puts split leaves and interior pages, and the operations after
@@ -2305,6 +2334,69 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(t.check(), Ok(4000 - 900));
+    }
+
+    #[test]
+    fn a_batch_merges_no_leaf_that_it_did_not_change() {
+        // long keys, so that an interior page has few children; no delta entries, so that a changed leaf is written
+        let long = |n| key(n, 300);
+        let cfg = Config { delta_cap: 0, ..CFG };
+        // `beside`: the batch comes while a checkpoint runs that has not written that parent and its leaves yet
+        for beside in [false, true] {
+            let mut t = tree();
+            for n in 0..400 {
+                t.put(&long(n), b"").unwrap();
+            }
+            // the first key of every leaf, and of every leaf that is the first one of its parent: a cold tree reads
+            // one page for the one and two for the other
+            let mut t = t.reopen_with(cfg);
+            assert_eq!(t.height(), 3);
+            let (mut leaves, mut firsts) = (Vec::new(), Vec::new());
+            for n in 0..400 {
+                let reads = t.dev().stats().reads;
+                t.get(&long(n)).unwrap();
+                let reads = t.dev().stats().reads - reads;
+                if reads > 0 {
+                    leaves.push(n);
+                }
+                if reads > 1 {
+                    firsts.push(n);
+                }
+            }
+            // under the second parent: a first leaf that is thin, and could not merge while the next one was full
+            let first = firsts[1];
+            let at = leaves.iter().position(|&n| n == first).unwrap();
+            let (second, third) = (leaves[at + 1], leaves[at + 2]);
+            for n in (first + 2..second).chain(second + 5..third) {
+                assert!(t.del(&long(n)));
+            }
+            let left = t.check().unwrap();
+            // the batch empties every leaf under the first parent: their keys now lead to that thin leaf, whose
+            // parent the batch did not make changeable
+            let mut b = Batch::new();
+            for n in 0..first {
+                b.del(&long(n));
+            }
+            let pages = t.0.pages_in_memory();
+            if beside {
+                block_on(t.0.checkpoint_begin(|| block_on(t.0.apply(&b)).unwrap())).unwrap();
+                block_on(t.0.checkpoint_end(&[])).unwrap();
+                assert_eq!(open(t.dev()).check(), Ok(left));
+            } else {
+                t.flush();
+                t.apply(&b).unwrap();
+            }
+            let left = left - first as usize;
+            assert_eq!(t.check(), Ok(left));
+            // a page that is changed below a clean parent would never be written
+            t.flush();
+            assert_eq!(t.0.dirty_pages(), 0);
+            assert_eq!(t.reopen().check(), Ok(left));
+            // the leaf is still thin, and merges with the next one when a delete changes it
+            let before = t.0.pages_in_memory();
+            assert!(before < pages && t.del(&long(first)));
+            assert_eq!(t.0.pages_in_memory(), before - 1);
+        }
     }
 
     // ---------------------------------------------------------------- key prefixes
