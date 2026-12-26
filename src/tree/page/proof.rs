@@ -1,7 +1,7 @@
 //! What Verus proves about the page: [`validate`](super::validate) returns for any bytes, and what it accepts is a
 //! page as `valid_page` says; on such a page each read accessor returns what the format says, and `search` finds the
-//! place of a key; `rebuild` keeps a page and its entries, and `clear` gives an empty page. Only the feature
-//! `verify` compiles this file.
+//! place of a key; `rebuild` keeps a page and its entries, `clear` gives an empty page, and `set_value` changes one
+//! value. Only the feature `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -210,9 +210,14 @@ pub open spec fn key_post(p: &[u8], i: usize, r: Seq<u8>) -> bool {
     r =~= key_of(p@, i as int)
 }
 
+/// Where the value of entry `i` of a leaf starts.
+pub open spec fn value_at_of(p: Seq<u8>, i: int) -> int {
+    slot_of(p, i) + 4 + u16_in(p, slot_of(p, i))
+}
+
 /// The value of entry `i` of a leaf.
 pub open spec fn value_of(p: Seq<u8>, i: int) -> Seq<u8> {
-    let at = slot_of(p, i) + 4 + u16_in(p, slot_of(p, i));
+    let at = value_at_of(p, i);
     p.subrange(at, at + u16_in(p, slot_of(p, i) + 2))
 }
 
@@ -1640,6 +1645,226 @@ fn rebuild_takes_any_prefix(p: &mut [u8], q: usize)
         view_of(final(p)@) == view_of(old(p)@),
 {
     super::rebuild(p, q);
+}
+
+/// The two entries have different keys.
+proof fn keys_differ(p: Seq<u8>, i: int, j: int)
+    requires
+        entries_ok(p, nslots_of(p)),
+        0 <= i < nslots_of(p),
+        0 <= j < nslots_of(p),
+        i != j,
+    ensures
+        key_of(p, i) != key_of(p, j),
+{
+    let (a, b) = (suffix_of(p, i), suffix_of(p, j));
+    if i < j {
+        keys_rise(p, i, j);
+    } else {
+        keys_rise(p, j, i);
+    }
+    order_equal(a, b);
+    let n = prefix_of(p).len() as int;
+    assert(key_of(p, i).skip(n) =~= a && key_of(p, j).skip(n) =~= b);
+}
+
+/// Entry `a` of `old` is entry `b` of `new`, if it starts at the same place and its bytes did not change.
+proof fn stays(old: Seq<u8>, new: Seq<u8>, a: int, b: int)
+    requires
+        entry_ok(old, a),
+        0 <= slot_of(old, a) == slot_of(new, b),
+        new.len() == old.len(),
+        is_leaf_of(new) == is_leaf_of(old),
+        prefix_len_of(new) == prefix_len_of(old),
+        prefix_of(new) == prefix_of(old),
+        forall|x: int| slot_of(old, a) <= x < end_of(old, a) ==> new[x] == old[x],
+    ensures
+        entry_ok(new, b) <==> heap_of(new) <= slot_of(new, b),
+        end_of(new, b) == end_of(old, a),
+        suffix_of(new, b) == suffix_of(old, a),
+        key_of(new, b) == key_of(old, a),
+        rest_of(new, b) == rest_of(old, a),
+{
+    let off = slot_of(old, a);
+    assert(new.subrange(off, off + 2) =~= old.subrange(off, off + 2));
+    if is_leaf_of(old) {
+        assert(new.subrange(off + 2, off + 4) =~= old.subrange(off + 2, off + 4));
+    }
+    assert(suffix_of(new, b) =~= suffix_of(old, a));
+    assert(rest_of(new, b) =~= rest_of(old, a));
+}
+
+/// The numbers of a header whose bytes did not change are the same.
+proof fn header_stays(old: Seq<u8>, new: Seq<u8>)
+    requires
+        new.len() == old.len(),
+        old.len() >= super::HDR,
+        forall|x: int| 0 <= x < super::HDR ==> new[x] == old[x],
+    ensures
+        nslots_of(new) == nslots_of(old) && heap_of(new) == heap_of(old) && holes_of(new) == holes_of(old),
+{
+    assert forall|j: int| 0 <= j && j + 2 <= super::HDR implies #[trigger] u16_in(new, j) == u16_in(old, j) by {
+        assert(new.subrange(j, j + 2) =~= old.subrange(j, j + 2));
+    }
+}
+
+/// What `set_value` needs: a leaf, and an entry `i` in it. The last part follows from the others; with it here, the
+/// body needs no hint.
+pub open(super) spec fn set_value_pre(p: Seq<u8>, i: usize) -> bool {
+    valid_page(p) && is_leaf_of(p) && i < nslots_of(p) && entry_ok(p, i as int)
+}
+
+/// The contract of `set_value`: `true` exactly if `v` is as long as the value that is there. `false`: no byte changed.
+pub open(super) spec fn set_value_post(old: Seq<u8>, new: Seq<u8>, i: usize, v: Seq<u8>, r: bool) -> bool {
+    let at = value_at_of(old, i as int);
+    &&& r == (v.len() == value_of(old, i as int).len())
+    &&& !r ==> new == old
+    &&& r ==> {
+        &&& valid_page(new)
+        &&& new.len() == old.len()
+        &&& forall|x: int| 0 <= x < old.len() && !(at <= x < at + v.len()) ==> new[x] == old[x]
+        &&& nslots_of(new) == nslots_of(old)
+        &&& forall|j: int|
+            #![trigger key_of(new, j)]
+            #![trigger rest_of(new, j)]
+            0 <= j < nslots_of(old) ==> key_of(new, j) == key_of(old, j) && rest_of(new, j) == (if j == i {
+                v
+            } else {
+                rest_of(old, j)
+            })
+        &&& view_of(new) == view_of(old).insert(key_of(old, i as int), v)
+    }
+}
+
+/// Entry `j` of `new` is that of `old`, but for the value of entry `i`, which is `v`.
+spec fn entry_with(old: Seq<u8>, new: Seq<u8>, i: int, v: Seq<u8>, j: int) -> bool {
+    &&& slot_of(new, j) == slot_of(old, j) && end_of(new, j) == end_of(old, j)
+    &&& u16_in(new, slot_of(new, j)) == u16_in(old, slot_of(old, j))
+    &&& suffix_of(new, j) == suffix_of(old, j) && key_of(new, j) == key_of(old, j)
+    &&& rest_of(new, j) == if j == i { v } else { rest_of(old, j) }
+}
+
+/// A value of the same length leaves `used_of` as it was.
+proof fn used_with_value(old: Seq<u8>, new: Seq<u8>, i: int, v: Seq<u8>, n: int)
+    requires
+        forall|j: int| 0 <= j < n ==> #[trigger] entry_with(old, new, i, v, j),
+    ensures
+        used_of(new, n) == used_of(old, n),
+    decreases n,
+{
+    if n > 0 {
+        used_with_value(old, new, i, v, n - 1);
+        assert(entry_with(old, new, i, v, n - 1));
+    }
+}
+
+/// The map of the first `n` entries gets `v` at the key of entry `i`, once that is one of them.
+proof fn view_with(old: Seq<u8>, new: Seq<u8>, i: int, v: Seq<u8>, n: int)
+    requires
+        entries_ok(old, nslots_of(old)),
+        0 <= i < nslots_of(old),
+        0 <= n <= nslots_of(old),
+        forall|j: int| 0 <= j < n ==> #[trigger] entry_with(old, new, i, v, j),
+    ensures
+        n <= i ==> view_to(new, n) == view_to(old, n),
+        n > i ==> view_to(new, n) == view_to(old, n).insert(key_of(old, i), v),
+    decreases n,
+{
+    if n > 0 {
+        view_with(old, new, i, v, n - 1);
+        assert(entry_with(old, new, i, v, n - 1));
+        if n - 1 > i {
+            keys_differ(old, i, n - 1);
+        }
+        if n > i {
+            assert(view_to(new, n) =~= view_to(old, n).insert(key_of(old, i), v));
+        }
+    }
+}
+
+/// The hint in `set_value`.
+pub(super) proof fn value_set(old: Seq<u8>, new: Seq<u8>, i: usize, v: Seq<u8>)
+    requires
+        set_value_pre(old, i),
+        v.len() == value_of(old, i as int).len(),
+        new.len() == old.len(),
+        ({
+            let at = value_at_of(old, i as int);
+            &&& new.subrange(at, at + v.len()) == v
+            &&& forall|x: int| 0 <= x < old.len() && !(at <= x < at + v.len()) ==> new[x] == old[x]
+        }),
+    ensures
+        set_value_post(old, new, i, v, true),
+{
+    let at = value_at_of(old, i as int);
+    let n = nslots_of(old);
+    header_stays(old, new);
+    assert(prefix_of(new) =~= prefix_of(old));
+    assert forall|j: int| 0 <= j < n implies slot_of(new, j) == #[trigger] slot_of(old, j) by {
+        let s = slots_at_of(old) + super::SLOT * j;
+        assert(new.subrange(s, s + 2) =~= old.subrange(s, s + 2));
+    }
+    assert forall|j: int| 0 <= j < n implies #[trigger] entry_with(old, new, i as int, v, j) by {
+        assert(entry_ok(old, j) && slot_of(new, j) == slot_of(old, j));
+        if j == i {
+            let off = slot_of(old, j);
+            assert(new.subrange(off, off + 2) =~= old.subrange(off, off + 2));
+            assert(new.subrange(off + 2, off + 4) =~= old.subrange(off + 2, off + 4));
+            assert(suffix_of(new, j) =~= suffix_of(old, j));
+        } else {
+            assert(if j < i { apart(old, j, i as int) } else { apart(old, i as int, j) });
+            stays(old, new, j, j);
+        }
+    }
+    assert forall|j: int| 0 <= j < n implies #[trigger] entry_ok(new, j) by {
+        assert(entry_with(old, new, i as int, v, j) && entry_ok(old, j));
+    }
+    assert forall|j: int, k: int| 0 <= j < k < n implies #[trigger] apart(new, j, k) by {
+        assert(entry_with(old, new, i as int, v, j) && entry_with(old, new, i as int, v, k) && apart(old, j, k));
+    }
+    assert forall|j: int| 0 < j < n implies #[trigger] rises(new, j) by {
+        assert(entry_with(old, new, i as int, v, j - 1) && entry_with(old, new, i as int, v, j) && rises(old, j));
+    }
+    assert forall|j: int|
+        #![trigger key_of(new, j)]
+        #![trigger rest_of(new, j)]
+        0 <= j < n implies key_of(new, j) == key_of(old, j) && rest_of(new, j) == (if j == i {
+        v
+    } else {
+        rest_of(old, j)
+    }) by {
+        assert(entry_with(old, new, i as int, v, j));
+    }
+    used_with_value(old, new, i as int, v, n);
+    view_with(old, new, i as int, v, n);
+}
+
+// `put_in` and `delta::apply` have a valid leaf and an index in it. If `set_value` loses its contract, asks for more or
+// says less, Verus refuses this.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn set_value_keeps_its_contract(p: &mut [u8], i: usize, v: &[u8])
+    requires
+        valid_page(old(p)@),
+        is_leaf_of(old(p)@),
+        i < nslots_of(old(p)@),
+{
+    let ghost k = key_of(p@, i as int);
+    let ghost at = value_at_of(p@, i as int);
+    assert(entry_ok(p@, i as int));
+    let same_length = super::value(p, i).len() == v.len();
+    if super::set_value(p, i, v) {
+        assert(same_length);
+        assert(valid_page(p@) && nslots_of(p@) == nslots_of(old(p)@));
+        assert(view_of(p@) == view_of(old(p)@).insert(k, v@));
+        assert(key_of(p@, i as int) == k && rest_of(p@, i as int) == v@);
+        assert(i > 0 ==> key_of(p@, 0) == key_of(old(p)@, 0) && rest_of(p@, 0) == rest_of(old(p)@, 0));
+        assert(p@.len() == old(p)@.len());
+        assert(forall|x: int| 0 <= x < at ==> p@[x] == old(p)@[x]);
+        assert(forall|x: int| at + v.len() <= x < p@.len() ==> p@[x] == old(p)@[x]);
+    } else {
+        assert(!same_length);
+        assert(p@ == old(p)@);
+    }
 }
 
 /// The contract of `validate`.

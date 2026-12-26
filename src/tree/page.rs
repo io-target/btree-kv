@@ -620,6 +620,7 @@ pub fn remove(p: &mut [u8], i: usize) {
 ///
 /// Without this an overwrite is a removal and an insert. The removal leaves a hole, and in a full page the insert
 /// must then move every entry to join the free space.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::set_value_pre(old(p)@, i) ensures proof::set_value_post(old(p)@, final(p)@, i, v@, r)))]
 pub fn set_value(p: &mut [u8], i: usize, v: &[u8]) -> bool {
     debug_assert!(is_leaf(p));
     let off = slot(p, i);
@@ -628,6 +629,8 @@ pub fn set_value(p: &mut [u8], i: usize, v: &[u8]) -> bool {
         return false;
     }
     p[off + 4 + klen..off + 4 + klen + vlen].copy_from_slice(v);
+    #[cfg(feature = "verify")]
+    proof!(proof::value_set(old(p)@, p@, i, v@));
     true
 }
 
