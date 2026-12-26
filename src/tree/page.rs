@@ -317,7 +317,10 @@ pub fn set_child(p: &mut [u8], i: usize, c: ChildRef) {
 ///
 /// Two keys whose numbers differ compare as their numbers do. Two keys with the same number must be compared in
 /// full: they are the same in the first eight bytes, or differ only by zeros at the end.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures r == proof::head_of(k@)))]
 fn head(k: &[u8]) -> u64 {
+    #[cfg(feature = "verify")]
+    proof!(reveal(crate::tree::trusted::be64));
     let mut word = [0; 8];
     let n = k.len().min(8);
     word[..n].copy_from_slice(&k[..n]);
@@ -426,8 +429,10 @@ fn used_with(p: &[u8], q: usize) -> usize {
 }
 
 /// The number of bytes `a` and `b` start with in common.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::shared_post(a@, b@, r)))]
 fn shared(a: &[u8], b: &[u8]) -> usize {
     let mut n = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant proof::shared_inv(a@, b@, n), decreases a.len() - n))]
     while n < a.len() && n < b.len() && a[n] == b[n] {
         n += 1;
     }

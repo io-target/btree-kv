@@ -211,6 +211,28 @@ pub open spec fn child_pre(p: &[u8], i: usize) -> bool {
     suffix_pre(p, i) && !is_leaf_of(p@)
 }
 
+/// The first 8 bytes of `k`, with zeros after a shorter one.
+pub open spec fn padded(k: Seq<u8>) -> Seq<u8> {
+    Seq::new(8, |i: int| if i < k.len() { k[i] } else { 0u8 })
+}
+
+/// The first 8 bytes of a key as a number; a shorter key is filled with zeros.
+pub open spec fn head_of(k: Seq<u8>) -> u64 {
+    crate::tree::trusted::be64(padded(k))
+}
+
+/// The contract of `shared`: `a` and `b` are the same in their first `n` bytes, and not in the next one.
+pub open spec fn shared_post(a: Seq<u8>, b: Seq<u8>, n: usize) -> bool {
+    &&& n <= a.len() && n <= b.len()
+    &&& a.take(n as int) == b.take(n as int)
+    &&& n < a.len() && n < b.len() ==> a[n as int] != b[n as int]
+}
+
+/// What holds in the loop of `shared`.
+pub open spec fn shared_inv(a: Seq<u8>, b: Seq<u8>, n: usize) -> bool {
+    n <= a.len() && n <= b.len() && a.take(n as int) =~= b.take(n as int)
+}
+
 /// Bit `at` of `bits` is set.
 pub open spec fn is_set(bits: Seq<u64>, at: int) -> bool {
     bits[at / 64] >> ((at % 64) as u64) & 1 == 1
@@ -441,6 +463,15 @@ proof fn examples() {
     assert(below(seq![1u8, 255], seq![2u8]));
     assert(!below(seq![1u8, 2], seq![1u8, 2]) && !below(seq![], seq![]));
     assert(!below(seq![1u8, 2, 0], seq![1u8, 2]) && !below(seq![2u8], seq![1u8, 255]));
+}
+
+/// `head` on plain bytes: the first byte is the highest, and a short key is filled with zeros.
+proof fn head_examples() {
+    reveal(crate::tree::trusted::be64);
+    assert(padded(seq![1u8, 2])[0] == 1 && padded(seq![1u8, 2])[1] == 2 && padded(seq![1u8, 2])[2] == 0);
+    assert(head_of(seq![1u8, 2]) == 0x0102_0000_0000_0000) by (compute);
+    assert(head_of(seq![]) == 0) by (compute);
+    assert(head_of(seq![1u8, 2, 3, 4, 5, 6, 7, 8, 9]) == 0x0102_0304_0506_0708) by (compute);
 }
 
 // If `validate` loses its contract, or `valid_page` says less, Verus refuses this. Without it, Verus would pass and
