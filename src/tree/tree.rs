@@ -1792,6 +1792,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dead_page_that_the_checkpoint_writes_does_not_leak() {
+        // The range delete stops at page 1, which is dead and not in memory, and page 2 waits. `again`: page 2 changed
+        // after the freeze, so the checkpoint writes a copy of it, and the pages below it die with the page in memory.
+        for again in [false, true] {
+            let mut t = tree();
+            for n in 0..700 {
+                t.put(&key(n, 500), b"v").unwrap();
+            }
+            let mut t = t.reopen();
+            assert_eq!(t.height(), 4);
+            assert_eq!(t.check(), Ok(700));
+            let above = t.0.core.borrow().clean_pages(2);
+            assert!(above.len() > 3);
+            t.put(&above[2].2, b"dirty").unwrap();
+            {
+                let mut core = t.0.core.borrow_mut();
+                core.write_whole();
+                core.evict(above[1].0);
+            }
+            let mut b = Batch::new();
+            if again {
+                b.put(&below(&above[3].2), b"later");
+            }
+            let mut del = Batch::new();
+            del.del_range(&key(8, 500), &above[3].2);
+            let change = || {
+                block_on(t.0.apply(&b)).unwrap();
+                block_on(t.0.apply(&del)).unwrap();
+                assert!(t.0.core.borrow().has_dead(), "page 2 waits");
+            };
+            block_on(t.0.checkpoint_begin(change)).unwrap();
+            t.0.evict_clean();
+            block_on(t.0.checkpoint_end(b"")).unwrap();
+            t.flush();
+            assert_eq!(t.0.leaked(), 0, "{again}");
+            assert!(t.reopen().check().is_ok(), "{again}");
+        }
+    }
+
+    #[test]
     fn a_range_delete_while_a_checkpoint_writes_gives_up_every_dead_page() {
         for seed in 0..12 {
             let dev = Rc::new(SimDevice::new(4096, 1 << 14, seed));

@@ -1212,8 +1212,8 @@ impl<D: Device> Core<D> {
             match self.map.get(&child.addr) {
                 Some(&f) if self.frame(f).buf.is_some() => {
                     // A page of another level is not the one the dead parent named: it is a page of the tree, and
-                    // it stays. The checksum is not compared: a page that was dirty when it died may have been
-                    // written since, and nothing brings the dead reference up to date.
+                    // it stays. The checksum is not compared: a leaf that was dirty when it died may have been
+                    // written since, and nothing brings the dead reference to a leaf up to date.
                     if page::level(self.buf(f)) != level {
                         continue;
                     }
@@ -2058,6 +2058,7 @@ impl<D: Device> Core<D> {
             // the tree in memory still uses this page: its parent there must name the written version too
             let p = buf.as_ref();
             self.name_in_parent(&first_key(p), page::level(p), named);
+            self.name_in_dead(&first_key(p), page::level(p), named);
         }
         self.ckpt = Some(ck);
         (addr, buf, live)
@@ -2069,18 +2070,40 @@ impl<D: Device> Core<D> {
             self.root = named;
             return;
         }
-        if let Ok(Some((f, i))) = self.parent_of(key, level)
+        self.name_below((self.root, self.height - 1), key, level, named);
+    }
+
+    /// Put `named` where the dead subtrees name the page with that address: [`Core::reap`] may have to read it again.
+    /// It does not read a leaf, so an old reference to one does no harm.
+    fn name_in_dead(&mut self, key: &[u8], level: u8, named: ChildRef) {
+        if level == 0 {
+            return;
+        }
+        for d in 0..self.dead.len() {
+            let top = self.dead[d];
+            if top.0.addr == named.addr {
+                self.dead[d].0 = named;
+            } else if top.1 > level {
+                // a page that changed after the freeze and then died: the checkpoint has only its copy
+                self.name_below(top, key, level, named);
+            }
+        }
+    }
+
+    /// Put `named` where the subtree `top` names the page with that address, found on the way to `key`.
+    fn name_below(&mut self, top: (ChildRef, u8), key: &[u8], level: u8, named: ChildRef) {
+        if let Ok(Some((f, i))) = self.parent_of(top, key, level)
             && page::child(self.buf(f), i).addr == named.addr
         {
             page::set_child(self.buf_mut(f), i, named);
         }
     }
 
-    /// The page above `level` on the way to `key`, and its entry that leads on. `None`: the root is not above that
-    /// level.
-    fn parent_of(&self, key: &[u8], level: u8) -> Try<Option<(u32, usize)>> {
-        let (mut child, mut parent) = (self.root, None);
-        for lv in (level + 1..self.height).rev() {
+    /// The page above `level` on the way from `top`, a page and its level, to `key`, and its entry that leads on.
+    /// `None`: `top` is not above that level.
+    fn parent_of(&self, top: (ChildRef, u8), key: &[u8], level: u8) -> Try<Option<(u32, usize)>> {
+        let (mut child, mut parent) = (top.0, None);
+        for lv in (level + 1..=top.1).rev() {
             let f = self.resident(child, lv)?;
             let p = self.buf(f);
             let i = page::route(p, key);
