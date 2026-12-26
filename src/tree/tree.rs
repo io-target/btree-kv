@@ -1716,6 +1716,32 @@ pub(crate) mod tests {
         assert_eq!(t.get(&first).as_deref(), Some(&b"v"[..]));
     }
 
+    /// A key just below `k`: the last byte is one less.
+    fn below(k: &[u8]) -> Vec<u8> {
+        let mut k = k.to_vec();
+        *k.last_mut().unwrap() -= 1;
+        k
+    }
+
+    #[test]
+    fn a_dead_entry_at_an_address_that_is_not_in_use_is_passed_over() {
+        for level in [1, 2] {
+            let (mut t, model) = loaded();
+            let (from, to) = {
+                let mut core = t.0.core.borrow_mut();
+                let above = core.clean_pages(level)[0].0;
+                let p = core.page_mut(above);
+                page::set_child(p, 1, ChildRef { addr: 60000, crc: 7 });
+                (page::key(p, 1).into_owned(), page::key(p, 2).into_owned())
+            };
+            block_on(t.0.del_range(&below(&from), &to)).unwrap();
+            t.flush();
+            t.flush();
+            let (first, v) = model.iter().next().unwrap();
+            assert_eq!(t.get(first).as_ref(), Some(v), "level {level}");
+        }
+    }
+
     #[test]
     fn a_range_delete_while_a_checkpoint_writes_gives_up_every_dead_page() {
         for seed in 0..12 {

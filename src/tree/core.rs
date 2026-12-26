@@ -1215,6 +1215,8 @@ impl<D: Device> Core<D> {
                     }
                     self.drop_page(f);
                 }
+                // a damaged page named it: there is no page to give up
+                None if self.given_up(child.addr) => {}
                 None if level == 0 => drop(self.retired.insert(child.addr)),
                 _ => {
                     self.dead.push((child, level));
