@@ -686,9 +686,13 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
 }
 
 /// Set the bits `from..to`. `false`: one of them was set before, and nothing more is said about `bits`.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::take_pre(old(bits)@, from, to) ensures proof::take_post(old(bits)@, final(bits)@, from, to, r)))]
 fn take(bits: &mut [u64], from: usize, to: usize) -> bool {
     let mut at = from;
+    #[cfg_attr(verus_only, verus_spec(invariant proof::take_inv(old(bits)@, bits@, from, to, at), decreases to - at))]
     while at < to {
+        #[cfg(feature = "verify")]
+        proof!(proof::taking_a_word(old(bits)@, bits@, from, to, at));
         let (word, bit) = (at / 64, at % 64);
         let n = (64 - bit).min(to - at);
         let mask = (u64::MAX >> (64 - n)) << bit;

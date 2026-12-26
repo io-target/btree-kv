@@ -125,4 +125,106 @@ pub open spec fn suffix_pre(p: &[u8], i: usize) -> bool {
     slot_pre(p, i) && entry_ok(p@, i as int)
 }
 
+/// Bit `at` of `bits` is set.
+pub open spec fn is_set(bits: Seq<u64>, at: int) -> bool {
+    bits[at / 64] >> ((at % 64) as u64) & 1 == 1
+}
+
+/// `new` is `old` with the bits `from..to` set, and none of them was set in `old`.
+pub open spec fn took(old: Seq<u64>, new: Seq<u64>, from: int, to: int) -> bool {
+    &&& new.len() == old.len()
+    &&& forall|b: int| from <= b < to ==> !#[trigger] is_set(old, b)
+    &&& forall|b: int| 0 <= b < old.len() * 64 ==> #[trigger] is_set(new, b) == (is_set(old, b) || from <= b < to)
+}
+
+/// What `take` needs: the bits `from..to` are bits of `bits`.
+pub open spec fn take_pre(bits: Seq<u64>, from: usize, to: usize) -> bool {
+    from <= to <= bits.len() * 64
+}
+
+/// The contract of `take`. On `false` it says nothing about the bits.
+pub open spec fn take_post(old: Seq<u64>, new: Seq<u64>, from: usize, to: usize, r: bool) -> bool {
+    new.len() == old.len() && (r ==> took(old, new, from as int, to as int))
+}
+
+/// What holds in the loop of `take`: the bits `from..at` are taken.
+pub open spec fn take_inv(old: Seq<u64>, bits: Seq<u64>, from: usize, to: usize, at: usize) -> bool {
+    from <= at <= to <= bits.len() * 64 && took(old, bits, from as int, at as int)
+}
+
+/// The mask that `take` makes for `n` bits from `bit` on has exactly these bits. So if `w` has none of them, they are
+/// not set in `w`, and `w | mask` is `w` with them set.
+proof fn mask_bits(w: u64, bit: u64, n: u64, j: u64)
+    requires
+        j < 64,
+        1 <= n,
+        bit + n <= 64,
+    ensures
+        ({
+            let mask = (u64::MAX >> ((64 - n) as u64)) << bit;
+            &&& w & mask == 0 && bit <= j < bit + n ==> w >> j & 1 != 1
+            &&& (w | mask) >> j & 1 == 1 <==> w >> j & 1 == 1 || bit <= j < bit + n
+        }),
+{
+    let mask = (u64::MAX >> ((64 - n) as u64)) << bit;
+    assert(j < 64 && 1 <= n && bit + n <= 64 ==> (mask >> j & 1 == 1 <==> bit <= j < bit + n)) by (bit_vector)
+        requires
+            mask == (u64::MAX >> ((64 - n) as u64)) << bit,
+    ;
+    assert(mask >> j & 1 == 1 && w & mask == 0 ==> w >> j & 1 != 1) by (bit_vector);
+    assert((w | mask) >> j & 1 == 1 <==> w >> j & 1 == 1 || mask >> j & 1 == 1) by (bit_vector);
+}
+
+/// One turn of the loop of `take`: if no bit of the mask is set in its word, setting them takes the bits up to the
+/// end of the word, or up to `to`.
+pub(super) proof fn taking_a_word(old: Seq<u64>, bits: Seq<u64>, from: usize, to: usize, at: usize)
+    requires
+        take_inv(old, bits, from, to, at),
+        at < to,
+    ensures
+        ({
+            let (word, bit) = (at / 64, at % 64);
+            let n = if 64 - bit <= to - at { 64 - bit } else { to - at };
+            let mask = (u64::MAX >> ((64 - n) as usize)) << bit;
+            bits[word as int] & mask == 0 ==> take_inv(
+                old,
+                bits.update(word as int, bits[word as int] | mask),
+                from,
+                to,
+                (at + n) as usize,
+            )
+        }),
+{
+    let (word, bit) = (at / 64, at % 64);
+    let n = if 64 - bit <= to - at { 64 - bit } else { to - at };
+    let mask = (u64::MAX >> ((64 - n) as usize)) << bit;
+    let w = bits[word as int];
+    let new = bits.update(word as int, w | mask);
+    if w & mask == 0 {
+        assert forall|b: int| from <= b < at + n implies !#[trigger] is_set(old, b) by {
+            if b >= at {
+                mask_bits(w, bit as u64, n as u64, (b % 64) as u64);
+                assert(is_set(bits, b) == is_set(old, b));
+            }
+        }
+        assert forall|b: int| 0 <= b < old.len() * 64 implies #[trigger] is_set(new, b) == (is_set(old, b) || from <= b < at
+            + n) by {
+            assert(is_set(bits, b) == (is_set(old, b) || from <= b < at));
+            if b / 64 == word {
+                mask_bits(w, bit as u64, n as u64, (b % 64) as u64);
+            }
+        }
+    }
+}
+
+// A call of `take` on plain numbers, over the end of a word. If its contract says less, Verus refuses this.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn take_keeps_its_contract(bits: &mut [u64]) {
+    if bits.len() > 1 && super::take(bits, 60, 70) {
+        assert(is_set(bits@, 64));
+        assert(!is_set(old(bits)@, 64));
+        assert(is_set(bits@, 70) == is_set(old(bits)@, 70));
+    }
+}
+
 } // verus!
