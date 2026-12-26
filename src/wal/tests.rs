@@ -209,6 +209,61 @@ fn a_record_that_is_gone_after_a_crash_does_not_come_back_after_the_next_one() {
     }
 }
 
+/// Two runs append a record of three blocks at the same place, and the power goes in each. The first crash loses the
+/// last block of the unit. The second one, at the first or the second sync, keeps only the last block of the latest
+/// write if that has three: it holds the same bytes in both units.
+#[test]
+fn a_torn_unit_is_not_made_whole_by_the_next_unit_at_its_place() {
+    for second in 0..2 {
+        let d = dev(1024, 1);
+        drop(block_on(Wal::create(d.clone(), ID)).unwrap());
+        for (n, syncs, kept) in [(1, 0, 0..2), (2, second, 2..3)] {
+            let cached = Rc::new(Cached {
+                media: d.clone(),
+                cache: RefCell::default(),
+                syncs: Cell::new(syncs),
+            });
+            let mut got = 0;
+            let wal = block_on(Wal::open(cached.clone(), ID, Position::START, |_, _| got += 1)).unwrap();
+            assert_eq!(got, 0, "run {n}");
+            let mut r = rec(n, 8);
+            r.resize(1200, 9);
+            wal.append(r).unwrap();
+            block_on(wal.durable(1)).unwrap_err();
+            let (at, buf) = cached.cache.take().pop().unwrap();
+            for (i, block) in buf.chunks(512).enumerate().filter(|(i, _)| kept.contains(i)) {
+                block_on(d.write_at(at + i as u64, block.to_vec())).0.unwrap();
+            }
+        }
+        let (_, got) = replay(&d, Position::START);
+        assert!(got.is_empty(), "sync {second}: a record that the run did not have");
+    }
+}
+
+#[test]
+fn a_pad_unit_at_the_place_of_a_torn_unit_stays() {
+    const LEN: usize = 60 * 512 - HDR - 4;
+    let d = dev(256, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    for n in 1..=4 {
+        wal.append(rec(n, LEN)).unwrap();
+        block_on(wal.durable(n)).unwrap();
+        wal.release(wal.position_after(n));
+    }
+    let start = wal.position_after(4);
+    wal.append(rec(5, 1200)).unwrap();
+    block_on(wal.durable(5)).unwrap();
+    d.flip_byte(start.block + 2, 0);
+
+    let (wal, got) = replay(&d, start);
+    assert!(got.is_empty(), "the unit is torn");
+    wal.append(rec(6, LEN)).unwrap();
+    block_on(wal.durable(5)).unwrap();
+    assert_eq!(wal.position_after(5).block, 60, "after a pad, the unit went to block 0");
+    let (_, got) = replay(&d, start);
+    assert!(got == [(5, rec(6, LEN))], "a durable record is gone");
+}
+
 #[test]
 fn the_ring_wraps_and_released_space_is_used_again() {
     let d = dev(300, 1);

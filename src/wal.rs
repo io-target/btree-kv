@@ -13,7 +13,8 @@
 //! a record:     length u32 | bytes
 //! ```
 //!
-//! * A unit is one device write. Its checksum covers the header and the records, so a torn unit is not a unit.
+//! * A unit is one device write. Its checksum covers the header and the records, so a torn unit is not a unit. The
+//!   first write after a replay that ended at one clears its header: the next unit must not make it whole.
 //! * Units are chained: each holds the checksum of the unit before it and the LSN it starts at. Replay follows the
 //!   chain and stops at the first block that is not the next unit. Old bytes in the ring can never be taken for it.
 //! * A unit never wraps around the end of the ring. If it does not fit there, a pad unit fills the rest and the unit
@@ -22,7 +23,7 @@
 //!   unit.
 
 use crate::io::{Device, Event, crc32c};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 #[cfg(verus_only)]
@@ -225,6 +226,8 @@ pub struct Wal<D: Device> {
     id: u64,
     shape: Shape,
     st: RefCell<State>,
+    /// The block of a torn unit where the replay ended, until the first write clears it.
+    torn: Cell<Option<u64>>,
     changed: Event,
 }
 
@@ -322,6 +325,7 @@ impl<D: Device> Wal<D> {
                 failed: None,
                 written: 0,
             }),
+            torn: Cell::new(None),
             changed: Event::default(),
         })
     }
@@ -334,10 +338,14 @@ impl<D: Device> Wal<D> {
     /// checksum of the one before it, so the first block is the only one to clear.
     pub async fn create(dev: D, id: u64) -> Result<Self> {
         let wal = Wal::with(dev, id)?;
-        let (r, _) = wal.dev.write_at(0, wal.dev.alloc(wal.shape.bs)).await;
-        r.map_err(Error::Io)?;
-        wal.dev.sync().await.map_err(Error::Io)?;
+        wal.clear(0).await.map_err(Error::Io)?;
         Ok(wal)
+    }
+
+    /// Write `block` with zeroes and make that durable.
+    async fn clear(&self, block: u64) -> crate::io::Result<()> {
+        self.dev.write_at(block, self.dev.alloc(self.shape.bs)).await.0?;
+        self.dev.sync().await
     }
 
     /// Open the log `id` and replay it from `start`: `f` gets every record from there on, in order, with its LSN.
@@ -407,6 +415,7 @@ impl<D: Device> Wal<D> {
             let again = self.read(at.block, buf.as_ref().len()).await?;
             let same = again.as_ref()[..HDR] == buf.as_ref()[..HDR];
             if same && self.check_unit(again.as_ref(), at, blocks).is_none() {
+                self.torn.set(Some(at.block));
                 return Ok(None);
             }
         }
@@ -584,6 +593,11 @@ impl<D: Device> Wal<D> {
     }
 
     async fn write_unit(&self, pad: Option<D::Buf>, unit: Unit, buf: D::Buf) -> crate::io::Result<()> {
+        if let Some(block) = self.torn.take() {
+            // durable before the new unit: if a crash tears that one too, the blocks it keeps can be the ones that the
+            // old unit lost, with the same bytes, and the old unit would be whole again
+            self.clear(block).await?;
+        }
         if let Some(pad) = pad {
             // the pad starts where the ring ended for this unit: one block before the wrap is enough to find it
             let at = self

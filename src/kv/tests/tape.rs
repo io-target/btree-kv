@@ -50,6 +50,7 @@ impl Taped {
             page_blocks: cfg.page_size as u64 / u64::from(geo.block_size),
             events: Vec::new(),
             units: Vec::new(),
+            opening: false,
             in_checkpoint: false,
             pages_synced: false,
             page_writes: 0,
@@ -73,9 +74,15 @@ impl Taped {
         self.note(|t| t.event(format!("\"ret\", {lsn}")));
     }
 
+    /// The store on this device went down, and one is about to be opened on what it left.
+    pub fn opening(&self) {
+        self.note(|t| t.opening = true);
+    }
+
     /// The store on this device went down, and `s` was opened on what it left.
     pub fn opened(&self, s: &Store<Rc<Taped>>) {
         self.note(|t| {
+            t.opening = false;
             t.in_checkpoint = false;
             t.pages_synced = false;
             t.page_writes = 0;
@@ -108,6 +115,8 @@ pub fn save(test: &str, traces: &[String]) {
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
     Log,
+    /// The header of a torn unit, written with zeroes. The model has no step for it: there, a torn unit is no unit.
+    Clear,
     Slot,
     Page,
 }
@@ -120,6 +129,8 @@ struct Tape {
     /// The first block of each unit so far, and the block after it. The index here is the block in the model, where a
     /// unit takes one block.
     units: Vec<(u64, u64)>,
+    /// `Store::open` runs. Its sync is no event: in the model it is part of the step in which the store goes down.
+    opening: bool,
     in_checkpoint: bool,
     /// The pages of this checkpoint are synced: no more may be written.
     pages_synced: bool,
@@ -136,10 +147,14 @@ impl Tape {
         self.events.push(format!("<<{e}>>"));
     }
 
-    fn place(&self, block: u64) -> Place {
+    fn place(&self, block: u64, b: &[u8]) -> Place {
         assert!(block >= self.lay.log.0, "a write to the superblock");
         if block < self.lay.tree.0 {
-            Place::Log
+            if b.iter().all(|&x| x == 0) {
+                Place::Clear
+            } else {
+                Place::Log
+            }
         } else if block < self.lay.tree.0 + 2 * self.page_blocks {
             Place::Slot
         } else {
@@ -159,7 +174,7 @@ impl Tape {
     /// A write is called. The fields are those of `docs/disk-format.md`.
     fn write(&mut self, block: u64, b: &[u8]) {
         self.came_back = None;
-        match self.place(block) {
+        match self.place(block, b) {
             Place::Log => {
                 assert_eq!(u32_at(b, 36), 0, "a pad unit: the model has none");
                 let at = block - self.lay.log.0;
@@ -169,6 +184,11 @@ impl Tape {
                 self.units.push((at, at + (b.len() / self.block_size) as u64));
                 self.event(format!("\"unit\", {unit}, {}, {}", u64_at(b, 16), u32_at(b, 24)));
             }
+            Place::Clear => assert_eq!(
+                self.units.last().map(|u| u.0),
+                Some(block - self.lay.log.0),
+                "a clear that is not at the last unit"
+            ),
             Place::Slot => {
                 let page = (block - self.lay.tree.0) / self.page_blocks;
                 let (lsn, start) = decode_meta(&b[128..128 + u32_at(b, 104) as usize]).unwrap();
@@ -202,8 +222,8 @@ impl Tape {
         })
     }
 
-    fn wrote(&mut self, block: u64) {
-        let place = self.place(block);
+    fn wrote(&mut self, block: u64, b: &[u8]) {
+        let place = self.place(block, b);
         if place == Place::Page {
             self.page_writes -= 1;
         }
@@ -211,8 +231,12 @@ impl Tape {
     }
 
     fn synced(&mut self) {
+        if self.opening {
+            return;
+        }
         match self.came_back {
             Some(Place::Log) => self.event("\"usync\"".into()),
+            Some(Place::Clear) => self.came_back = None,
             Some(Place::Slot) => {
                 self.in_checkpoint = false;
                 self.pages_synced = false;
@@ -250,7 +274,7 @@ impl Device for Taped {
         }
         let (r, buf) = self.sim.write_at(block, buf).await;
         if r.is_ok() {
-            self.note(|t| t.wrote(block));
+            self.note(|t| t.wrote(block, &buf));
         }
         (r, buf)
     }
