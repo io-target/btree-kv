@@ -246,8 +246,10 @@ pub(crate) struct Core<D: Device> {
     /// Number of frames with the dirty mark: kept as a count, because every commit asks for it.
     dirty: usize,
     /// Leaf versions whose chains wait to be folded back into a whole leaf, oldest first from the end; and how many
-    /// were folded since the latest freeze.
+    /// were folded since the latest freeze. `fold_built`: the queue was built since then, so an empty one is not
+    /// built again.
     fold_queue: Vec<Base>,
+    fold_built: bool,
     folded: usize,
     /// Bytes of the chains folded since the latest freeze: they are still counted in `chain_bytes` until the
     /// checkpoint that writes their leaves is done.
@@ -344,6 +346,7 @@ impl<D: Device> Core<D> {
             dir_dirty: false,
             dirty: 0,
             fold_queue: Vec::new(),
+            fold_built: false,
             folded: 0,
             fold_freed: 0,
             fold_skipped: 0,
@@ -1853,6 +1856,7 @@ impl<D: Device> Core<D> {
         self.folded = 0;
         self.fold_freed = 0;
         self.fold_queue.clear();
+        self.fold_built = false;
         let (plan, dir_due) = self.plan_delta_pages(entries);
         // the dirty pages that are left, every child before its parent, the root last
         let (mut order, mut also) = (Vec::new(), Vec::new());
@@ -2105,7 +2109,10 @@ impl<D: Device> Core<D> {
             self.fold_queue.clear();
             return Ok(());
         }
-        if self.fold_queue.is_empty() {
+        if !self.fold_built {
+            // Built once: a chain that was skipped must not come back before the freeze, or a checkpoint whose last
+            // chain does not load would never end.
+            self.fold_built = true;
             // The next one to fold is at the end. The queue is built for every freeze that folds, and with a small
             // cache there are a hundred freezes a second: the order by length looks at each chain and at nothing
             // else. (It also asked for the age of each chain, a look-up that this order does not use; that was a

@@ -2224,6 +2224,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_chain_whose_leaf_does_not_load_is_tried_once_in_a_checkpoint() {
+        let cfg = Config {
+            delta_cap: 64 << 10,
+            ..CFG
+        };
+        let (mut t, model) = filled(3000, &mut Rng::new(36));
+        let mut t = t.reopen_with(cfg);
+        let (first, _) = model.iter().next().unwrap();
+        let (last, _) = model.iter().next_back().unwrap();
+        t.put(first, b"v").unwrap();
+        t.get(last);
+        {
+            // The only chain, over the mark at which chains are folded. It is of a version that is gone, as a
+            // restart brings one back: another version is at its address, and it is not in memory.
+            let mut core = t.0.core.borrow_mut();
+            let addr = core.clean_pages(0)[0].1.addr;
+            core.chain_on(ChildRef { addr, crc: 7 }, 1, vec![0; 60 << 10]);
+            core.evict_clean();
+        }
+        let mut flush = std::pin::pin!(t.0.checkpoint(&[]));
+        let ended = (0..10_000).find_map(|_| poll_once(flush.as_mut()));
+        assert_eq!(ended, Some(Ok(())), "the checkpoint ends");
+        assert_eq!(t.0.fold_skipped(), 1);
+    }
+
+    #[test]
     fn a_page_that_cannot_be_read_does_not_keep_dead_pages_in_memory() {
         let (mut t, model) = loaded();
         let (left, at, from, to) = {
