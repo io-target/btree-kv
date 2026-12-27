@@ -162,6 +162,7 @@ This file describes what is built. It grows with each commit.
 - [51. Verus: a page as a map, kept by `rebuild` and `clear`](#51-verus-a-page-as-a-map-kept-by-rebuild-and-clear)
 - [52. Verus: one entry more, by `insert_leaf` and `insert_child`](#52-verus-one-entry-more-by-insert_leaf-and-insert_child)
 - [53. Verus: `remove` and `set_value` keep a page valid](#53-verus-remove-and-set_value-keep-a-page-valid)
+- [54. Verus: one page becomes two, by `split`](#54-verus-one-page-becomes-two-by-split)
 
 ## 1. `io`: the device and the clock
 
@@ -3840,9 +3841,11 @@ A page in memory comes from `validate`, or from `init` and the functions
 of `page.rs` that change it; the device gives it back unchanged after a
 write. That those functions keep it valid is proved only for `rebuild`,
 for `clear` of a leaf (section 51), for the two inserts (section 52), for
-`set_value`, and for `remove` unless it takes the only entry of an interior
-page (section 53); for the others, the model tests call `validate` after
-the changes. It is not proved that each caller passes `i < nslots(p)`.
+`set_value`, for `remove` unless it takes the only entry of an interior
+page (section 53), and for `split` unless it leaves an interior page
+without an entry (section 54); for the others, the model tests call
+`validate` after the changes. It is not proved that each caller passes
+`i < nslots(p)`.
 
 Test: a wrong body is refused. If `validate` does not look at the result
 of `take`, or lets equal keys pass, Verus says `invariant not satisfied at
@@ -3912,10 +3915,11 @@ kind of the page:
 
 That a page stays valid when it changes is proved only for `rebuild`, for
 `clear` of a leaf (section 51), for the two inserts (section 52), for
-`set_value`, and for `remove` unless it takes the only entry of an interior
-page (section 53). It is not proved that each caller passes an `i` in range
-and a page of the right kind. `lsn` and `split_point` read a page too and
-have no contract yet.
+`set_value`, for `remove` unless it takes the only entry of an interior
+page (section 53), and for `split` unless it leaves an interior page
+without an entry (section 54). It is not proved that each caller passes an
+`i` in range and a page of the right kind. `lsn` and `split_point` read a
+page too and have no contract yet.
 `ChildRef::write` is marked `external`: Verus does not look at it, and
 nothing proved here calls it.
 
@@ -3932,7 +3936,7 @@ Sections 49 and 50 are about a page that is only read. This one is about
 the first two functions that change one. The others call them: an insert
 and a split may go through `rebuild`, a split and the last remove through
 `clear`. Section 52 goes on with the inserts, section 53 with `remove`
-and `set_value`.
+and `set_value`, section 54 with `split`.
 
 The proof needs a word for what a page holds:
 
@@ -3954,7 +3958,7 @@ The proof needs a word for what a page holds:
 `writers_keep_their_contracts` in the proof file uses both as `open_entry`
 and `remove` do, on any valid page with an entry.
 `rebuild_takes_any_prefix` calls `rebuild` with any prefix that it allows,
-as `insert_leaf` and `split` do.
+as `insert_leaf` and `tidy`, the last step of a split, do.
 
 How the proof of `rebuild` goes:
 
@@ -3977,14 +3981,12 @@ It also trusts `to_vec` (section 42) and `vstd`'s contracts for the other
 operations used, such as `extend_from_slice`, `truncate`,
 `copy_from_slice` and slices of slices.
 
-What the callers must keep. Verus does not check them. `clear` asks for a
-right header: `remove` calls it on a valid page, and `split` on a page
-whose header no step of `split` damages. `put_u16` asks that the two bytes
-lie in the page: its callers write to the header, or to a slot of a page
-that has the room for it. `rebuild(p, q)` asks what the table says. Section
-52 proves the first two columns, for the two inserts. That `split` gives
-`open_entry` a whole page, and its own column, are still read from the
-code:
+What the callers must keep. Verus checks it at each call, because the
+callers have contracts too (sections 52 to 54); only the call of `put_u16`
+in `init` is read from the code. `clear` asks for a right header: `remove`
+calls it on a valid page, and `tidy` on a whole one. `put_u16` asks that the
+two bytes lie in the page: its callers write to the header, or to a slot of
+a page that has the room for it. `rebuild(p, q)` asks what the table says:
 
 | Asked | `open_entry`, with the prefix the page has | `insert_leaf`, with `best_prefix(p, Some(k))` | `split`, with `best_prefix(p, None)` |
 |---|---|---|---|
@@ -3994,8 +3996,8 @@ code:
 | A longer prefix: every key starts with it | It is not longer | The keys are sorted, so what the first and the last share, all share | The same. With one entry `q` is 0 |
 | The slots and the entries fit | They take what they take now | It counts them on the line before | With two entries or more the prefix gets no shorter, so no entry grows. One entry grows by the bytes that the prefix loses |
 
-Not proved: that `split` keeps this, and anything about `init` and `split`.
-`remove` and `set_value` have section 53.
+Not proved: anything about `init`. `remove` and `set_value` have section 53,
+`split` has section 54.
 
 `rebuild` has a line that gives the solver four times its usual budget.
 With Verus 0.2026.12.20 the proof takes two thirds of the usual one, and
@@ -4068,7 +4070,7 @@ read from the code:
 
 | `insert_leaf` asks | `put_in` | `delta::apply` | `merge` |
 |---|---|---|---|
-| A valid leaf | A leaf in memory: `validate` accepted it, or `init` made it, and only `page.rs` changed it. `remove`, which may run before, keeps it valid (section 53); `split`, which may too, has no proof yet | The same: its first pass calls only `set_value` and `remove` | The same; each turn of its loop is an insert |
+| A valid leaf | A leaf in memory: `validate` accepted it, or `init` made it, and only `page.rs` changed it. `remove` and `split`, which may run before, keep a leaf valid (sections 53 and 54) | The same: its first pass calls only `set_value` and `remove` | The same; each turn of its loop is an insert |
 | A key of at most `max_key` bytes | `check_entry` refuses a longer one before the batch changes anything | It returns an error for a longer one | It is a key of a valid page of the same size |
 | A value of at most 65535 bytes | `check_entry`: key and value take less than a quarter of a page | Its length was read from two bytes | It lies in a page |
 | `i` is the place of the key, and the key is not there | `Err(i)` of `search`; or `Ok(i)`, and `remove` took that entry away; or `expect_err` of `search` after a split | `Err(i)` of `search` | `i` is the end of the left leaf, and the keys of the right one rise. That they are above those of the left one is the order of the tree. **A damaged interior page can break it** (issue #112): the left leaf is then not sorted |
@@ -4083,9 +4085,8 @@ read from the code:
 One test breaks the third row on purpose: it builds a damaged tree
 (`the_check_finds_a_child_that_holds_keys_of_the_next_one`).
 
-`split` calls two of the helpers. `open_entry` asks for a whole page, an
-index up to the number of entries, and a length that can be added to;
-`best_prefix` asks for a whole page. Section 51 says why `split` has them.
+`split` calls two of the helpers, `open_entry` and `best_prefix`. Section 54
+proves that it gives them what they ask for.
 
 Not proved: that the callers keep this, the order of the tree among them;
 `init`; that `best_prefix` finds the longest prefix, and so that
@@ -4165,8 +4166,8 @@ memory is valid between two changes: it comes from `validate`, or from
 | `merge` | It takes only neighbours below `nslots` of the parent |
 | `unlink` | `index` is the entry through which the path went down, and the page did not change since. If that empties the page, `unlink` drops it |
 
-Not proved: that the callers keep this, and anything about `init`, `split`
-and `delta::apply`.
+Not proved: that the callers keep this, and anything about `init` and
+`delta::apply`.
 
 Test: a wrong body or contract is refused.
 
@@ -4178,3 +4179,85 @@ Test: a wrong body or contract is refused.
 | `set_value` changes a byte and then gives `false` | `postcondition not satisfied` |
 | The contract of `remove` calls an interior page without an entry valid, or leaves out the entries, the map, the free space or the other header fields | The same |
 | The contract of `set_value` leaves out the map, the entries, or that `false` leaves the page as it was | `assertion failed` |
+
+## 54. Verus: one page becomes two, by `split`
+
+`split(left, right, at)` moves the entries of `left` from index `at` on to
+the empty page `right`. No entry is lost.
+
+| Function | Proved |
+|---|---|
+| `split`: the pages | Both are whole. Both are valid, but for an interior page that got no entry: the left one if `at` is 0, the right one if `at` is the number of entries. The size, the kind, the level and the other header fields of each stay |
+| `split`: the entries | The left page keeps the entries below `at`. The right one has the others, in their order. Each has its key and what follows it |
+| `split`: the maps | Every key of the left is below every key of the right. The two maps together are the map before |
+| `tidy(p)` | The page stays whole and has no holes. Every entry keeps its index, its key and what follows it, so the map stays |
+| `best_prefix(p, None)`, new | With two entries or more, the prefix is no shorter than the one the page has |
+
+How the proof goes:
+
+```
+ left:  whole --------------- count and holes --> whole --tidy--> no holes
+          | entries at..n, one each turn
+          v
+ right: empty --the prefix--> whole, one entry more each turn --tidy--> no holes
+```
+
+1. The loop keeps (`moving`): the left page is as it was, and the right one
+   is whole and holds the entries `at..i` under the same prefix. So the
+   bytes of an entry can be copied as they are.
+2. Each turn is an insert at the end: `open_entry` makes the room, and
+   `written_in` of section 52 says that the page is whole with the entry in
+   it. The room is there, because the left page held all these entries.
+3. The left page then has fewer slots, and the bytes that moved away are
+   counted as holes. It is whole again (`halves`).
+4. `tidy` calls `rebuild`, which asks that the result fits. With two entries
+   or more no entry grows, because the prefix gets no shorter. One entry
+   grows by what the prefix loses.
+
+`tidy` was the body of a loop over both pages. Verus takes a loop over an
+array of `&mut`, but cannot prove anything through it.
+
+Two functions in the proof file use the contract as the tree does.
+`a_full_leaf_is_split` searches both halves for a key and inserts it, as
+`put_in` does with one of them. `a_full_parent_is_split` splits an interior
+page: both halves are valid if `at` lies between two entries.
+
+| Part | Where |
+|---|---|
+| `split` and `tidy`, as they ship, with one attribute line each, one on the loop, and four hint lines | `src/tree/page.rs` |
+| The spec functions, the contracts, the lemmas | `src/tree/page/proof.rs` |
+| Trusted | Nothing new |
+
+What the caller must keep. Verus does not check it; the reasons are read
+from the code. The one caller is `split_page`, for `put_in` and
+`add_entry`:
+
+| `split` asks | Why it holds |
+|---|---|
+| `left` is a whole page | A page in memory: `validate` accepted it or `init` made it, and only `page.rs` changed it. The insert just before gave `false` and changed nothing (section 52). `remove`, which may run before that, leaves a whole page (section 53) |
+| `at` is at most the number of entries | It comes from `split_point` on the same page, which gives 0, the number of entries, or a place between them |
+| `right` has a right header, no entry, no prefix and no holes, and its heap starts at the end of the page | `new_page` just made it with `init` |
+| `right` has the size and the kind of `left`, and a level that fits | `split_page` passes the kind and the level of `left` to `new_page`, and all pages of a tree have one size |
+
+Not proved: that the caller keeps this; `init` and `split_point`; that
+`add_entry` never gets an empty half, whose first key it would read; that an
+entry fits after one split.
+
+Test: a wrong body and a weaker contract are refused.
+
+| Mistake | Verus says |
+|---|---|
+| The loop of `split` starts at `at + 1` | `invariant not satisfied before loop` |
+| `split` copies an entry from one byte too low | `invariant not satisfied at end of loop body` |
+| `split` does not copy the prefix, does not set the new count of the left page, or does not count the holes | `precondition not satisfied`, at a hint |
+| `split` does not tidy the right page; `tidy` does not clear a page without an entry | `postcondition not satisfied` |
+| `tidy` writes the page without a prefix | `precondition not satisfied`: it may not fit |
+| The contract of `split` turns the order of the keys, or calls the left page always valid | `assertion failed`, in `halves` |
+| The contract of `split` leaves out the map, or the other header fields | `assertion failed`, in `a_full_leaf_is_split` |
+| `split` does not ask for the limit of `at`, or where the heap of the right page starts | `postcondition not satisfied`, in `split_begins` |
+| The contract of `best_prefix` leaves out its new line | `requires not satisfied`, in `tidy_fits` |
+
+Before the proofs of section 53 were in the file, a contract that calls the
+left page always valid also made the proof of `view_with_one_more` fail, a
+lemma of the inserts that does not use it. Now it does not. That proof may
+lie near the limit of the solver, so an edit elsewhere may break it.
