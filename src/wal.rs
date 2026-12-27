@@ -188,11 +188,12 @@ impl Shape {
             }
             rest = &rest[4 + u32_at(rest, 0) as usize..];
         }
-        rest.is_empty().then(|| Unit {
-            at,
-            blocks,
-            last: at.lsn + records - 1,
-        })
+        if !rest.is_empty() {
+            return None;
+        }
+        // an LSN that does not fit is not one of this log
+        let last = at.lsn.checked_add(records)?.checked_sub(1)?;
+        Some(Unit { at, blocks, last })
     }
 }
 

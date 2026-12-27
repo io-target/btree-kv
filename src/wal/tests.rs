@@ -646,3 +646,17 @@ fn a_device_that_transfers_no_blocks_is_refused() {
         Err(Error::BadDevice(_))
     ));
 }
+
+#[test]
+fn a_unit_whose_lsns_do_not_fit_ends_the_replay() {
+    let d = dev(256, 1);
+    let at = Position {
+        block: 0,
+        lsn: u64::MAX,
+        prev_crc: 0,
+    };
+    let mut b = d.alloc(512);
+    encode(ID, &mut b, &Unit { at, blocks: 1, last: 0 }, 0, &[rec(1, 8), rec(2, 8)]);
+    block_on(d.write_at(0, b)).0.unwrap();
+    assert_eq!(replay(&d, at).1, vec![]);
+}
