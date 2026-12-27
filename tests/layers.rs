@@ -17,6 +17,8 @@
 //!
 //! A `use` over several lines is read as one. Comments count: a doc link up to a higher layer could not resolve when
 //! the layers were crates, and it should not now.
+//!
+//! The TLA+ models of a layer (`src/<layer>/model/`) follow the same table, and there every word counts.
 
 #![forbid(unsafe_code)]
 
@@ -62,6 +64,33 @@ fn no_layer_names_one_above_it() {
         }
     }
     assert!(bad.is_empty(), "a lower layer names a higher one:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn no_model_names_a_layer_above_it() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !root.join("scripts/tla.sh").exists() {
+        return; // the package on crates.io has this test, but neither the models nor their script
+    }
+    let src = root.join("src");
+    let mut bad = Vec::new();
+    for (layer, may) in MAY_NAME {
+        let files = files_under(&src.join(layer).join("model"));
+        assert!(
+            !files.is_empty() || !["wal", "kv"].contains(layer),
+            "no model of `{layer}`: the check would pass for nothing"
+        );
+        for file in files {
+            for (n, line) in fs::read_to_string(&file).unwrap().lines().enumerate() {
+                for word in line.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+                    if LAYERS.contains(&word) && !may.contains(&word) {
+                        bad.push(format!("{}:{}: `{layer}` names {word}: {line}", file.display(), n + 1));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "a model names a higher layer:\n{}", bad.join("\n"));
 }
 
 /// The check must see every way Rust code can reach another module, and must not trip on plain words.
@@ -130,19 +159,25 @@ fn the_check_sees_every_path_form() {
 /// The files of one layer: `src/<layer>.rs` and everything under `src/<layer>/`.
 fn rust_files(src: &Path, layer: &str) -> Vec<PathBuf> {
     let mut out = vec![src.join(format!("{layer}.rs"))];
-    let mut dirs = vec![src.join(layer)];
+    out.extend(files_under(&src.join(layer)));
+    out.retain(|p| p.is_file() && p.extension().is_some_and(|e| e == "rs"));
+    out
+}
+
+/// Every file under `dir`; none if there is no such folder.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let (mut out, mut dirs) = (Vec::new(), vec![dir.to_path_buf()]);
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for entry in entries {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
+            } else {
                 out.push(path);
             }
         }
     }
-    out.retain(|p| p.is_file());
     out
 }
 

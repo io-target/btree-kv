@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks the TLA+ models with TLC, and that TLC reports the mistakes in their .mistakes files.
-# Then it runs the crash tests of `kv`, and TLC must accept what they recorded as runs of the model.
+# Then it runs the crash tests of each layer with a model, and TLC must accept what they recorded as runs of the model.
 # First it checks that this machine has a Java, the tla2tools.jar that tla.env names, and cargo.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -24,9 +24,10 @@ found=$(sha256sum <"$jar" | cut -d' ' -f1)
 # UsePerfData is off because Java would leave a folder in /tmp for it.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# Runs TLC on $1.tla with $1.cfg.
+# Runs TLC on $1.tla with $1.cfg. The stack is large because a real log has many units, and the model of `wal` walks them
+# with a recursive operator.
 tlc() {
-    java -XX:+UseParallelGC -XX:-UsePerfData -Djava.io.tmpdir="$tmp" -cp "$jar" tlc2.TLC -metadir "$(mktemp -d -p "$tmp")" -config "$1.cfg" "$1.tla"
+    java -Xss64m -XX:+UseParallelGC -XX:-UsePerfData -Djava.io.tmpdir="$tmp" -cp "$jar" tlc2.TLC -metadir "$(mktemp -d -p "$tmp")" -config "$1.cfg" "$1.tla"
 }
 for cfg in src/*/model/*.cfg; do
     model=${cfg%.cfg}
@@ -51,18 +52,17 @@ done
 
 # ---------------------------------------------------------------- the traces of the crash tests
 
-trace=src/kv/model/trace/KvTrace
 # Gives the tape on stdin to TLC, in the folder $1. Leaves its output in $out; fails if TLC did not get to its end, or
 # if a rule of the model is broken.
 replay() {
     mkdir -p "$1"
-    cat >"$1/KvTape.tla"
-    cp src/kv/model/Kv.tla "$trace.tla" "$trace.cfg" "$1"
-    out=$(tlc "$1/KvTrace") && grep -q 'No error has been found' <<<"$out" || die "TLC failed, or a rule of the model is broken in a trace" "$out"
+    cat >"$1/${model}Tape.tla"
+    cp "src/$layer/model/$model.tla" "$trace.tla" "$trace.cfg" "$1"
+    out=$(tlc "$1/${model}Trace") && grep -q 'No error has been found' <<<"$out" || die "TLC failed, or a rule of the model is broken in a trace" "$out"
 }
 # The trace number $2 of the tape $1, as a tape of its own.
 cut_trace() {
-    printf -- '---- MODULE KvTape ----\nTraces == <<\n'
+    sed '/^Traces == <<$/q' "$1"
     awk -v want="$2" '$0 == "<<" { n++ } n == want { if (/^>>,?$/) { print ">>"; exit } print }' "$1"
     printf '>>\n====\n'
 }
@@ -74,38 +74,54 @@ refused_at() {
     grep '^<<"' "$1" | sed -n "${depth}{s/,\$//;p}"
 }
 
-KV_TRACES=$tmp/traces cargo test --lib kv::tests::a_crash_ | tee "$tmp/tests"
-# from the names of the tests that ran, so that one which is ignored or records nothing fails here
-tests=$(sed -nE 's/^test kv::tests::(a_crash_\w+) \.\.\. .*/\1/p' "$tmp/tests")
-[[ -n $tests ]] || die "no crash test ran"
-for test in $tests; do
-    tape=$tmp/traces/$test/KvTape.tla
-    [[ -f $tape ]] || die "$test recorded no traces"
-    count=$(grep -c '^<<$' "$tape") || die "$test recorded no traces"
-    replay "$tmp/replay" <"$tape"
-    accepted=$out
-    for ((n = 1; n <= count; n++)); do
-        grep -qxF "<<\"accepted\", $n>>" <<<"$accepted" && continue
-        cut_trace "$tape" "$n" >"$tmp/one"
-        replay "$tmp/replay" <"$tmp/one"
-        die "the model refuses trace $n of $test" "at this event: $(refused_at "$tmp/one")"
+for cfg in src/*/model/*.cfg; do # not the trace folders: a model without one must fail
+    layer=${cfg#src/}
+    layer=${layer%%/*}
+    model=${cfg##*/}
+    model=${model%.cfg}
+    trace=src/$layer/model/trace/${model}Trace
+    [[ -f $trace.cfg ]] || die "no $trace.cfg"
+    env "${layer^^}_TRACES=$tmp/traces" cargo test --lib "$layer::tests::a_crash_" | tee "$tmp/tests"
+    # from the names of the tests that ran, so that one which is ignored or records nothing fails here
+    tests=$(sed -nE "s/^test $layer::tests::(a_crash_\w+) \.\.\. .*/\1/p" "$tmp/tests")
+    [[ -n $tests ]] || die "no crash test of $layer ran"
+    for test in $tests; do
+        tape=$tmp/traces/$test/${model}Tape.tla
+        [[ -f $tape ]] || die "$test recorded no traces"
+        count=$(grep -c '^<<$' "$tape") || die "$test recorded no traces"
+        ! grep -qx '' "$tape" || die "$test recorded a trace with no events"
+        replay "$tmp/replay" <"$tape"
+        accepted=$out
+        for ((n = 1; n <= count; n++)); do
+            grep -qxF "<<\"accepted\", $n>>" <<<"$accepted" && continue
+            cut_trace "$tape" "$n" >"$tmp/one"
+            replay "$tmp/replay" <"$tmp/one"
+            die "the model refuses trace $n of $test" "at this event: $(refused_at "$tmp/one")"
+        done
+        printf 'accepted by the model: %s traces of %s\n' "$count" "$test"
     done
-    printf 'accepted by the model: %s traces of %s\n' "$count" "$test"
-done
 
-# each change goes into the last trace of this test, which has everything in it: commits, checkpoints, a crash, an open
-tape=$tmp/traces/a_crash_at_any_write_keeps_every_acknowledged_commit/KvTape.tla
-cut_trace "$tape" "$(grep -c '^<<$' "$tape")" >"$tmp/good"
-while IFS=$'\t' read -r event edit || [[ -n $event ]]; do
-    if [[ $event == '#'* ]]; then
-        what=${event#\# }
-        continue
-    fi
-    sed "$edit" "$tmp/good" >"$tmp/bad"
-    ! cmp -s "$tmp/good" "$tmp/bad" || die "$trace.mistakes: this changes nothing in the trace: $edit"
-    replay "$tmp/replay" <"$tmp/bad"
-    ! grep -q '^<<"accepted"' <<<"$out" || die "the model accepts this changed trace: $what"
-    at=$(refused_at "$tmp/bad")
-    [[ $at == "<<\"$event\""* ]] || die "this changed trace is not refused at $event but at $at: $what"
-    printf 'changed trace refused at %s: %s\n' "$at" "$what"
-done <"$trace.mistakes"
+    good=
+    while IFS=$'\t' read -r event edit || [[ -n $event ]]; do
+        if [[ $event == '#'* ]]; then
+            what=${event#\# }
+            continue
+        fi
+        if [[ $event == in ]]; then
+            # the changes below go into the last trace of this test
+            tape=$tmp/traces/$edit/${model}Tape.tla
+            [[ -f $tape ]] || die "$trace.mistakes: no such crash test: $edit"
+            good=$tmp/good
+            cut_trace "$tape" "$(grep -c '^<<$' "$tape")" >"$good"
+            continue
+        fi
+        [[ -n $good ]] || die "$trace.mistakes: no line says which test this change is for: $edit"
+        sed "$edit" "$good" >"$tmp/bad"
+        ! cmp -s "$good" "$tmp/bad" || die "$trace.mistakes: this changes nothing in the trace: $edit"
+        replay "$tmp/replay" <"$tmp/bad"
+        ! grep -q '^<<"accepted"' <<<"$out" || die "the model accepts this changed trace: $what"
+        at=$(refused_at "$tmp/bad")
+        [[ $at == "<<\"$event\""* ]] || die "this changed trace is not refused at $event but at $at: $what"
+        printf 'changed trace refused at %s: %s\n' "$at" "$what"
+    done <"$trace.mistakes"
+done

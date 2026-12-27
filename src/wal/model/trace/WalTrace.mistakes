@@ -1,0 +1,32 @@
+# Traces changed by hand, to show that a run which breaks a rule is refused. scripts/tla.sh puts each change into a
+# real trace, and TLC must refuse it at the event that the line names. A line is the event, a tab, and the
+# sed command that changes the trace; the comment above it says what the changed run did. A line with `in`, a tab and
+# the name of a crash test says that the changes below it go into the last trace of that test.
+# this one has the pad unit and the release
+in	a_crash_does_not_bring_back_a_record_that_the_crash_before_lost
+# a unit was written before its pad unit was synced
+unit	/^<<"pad"/,/^<<"sync">>/{/^<<"sync">>/d}
+# `durable` returned before its unit was synced
+durable	0,/^<<"sync">>/{//d}
+# a unit does not hold the record of its group
+unit	0,/^<<"unit", 0, 1, 1,/s//<<"unit", 0, 1, 0,/
+# the position after a record is not where the next unit starts
+take	0,/^<<"take", 1, 60,/s//<<"take", 1, 61,/
+# the ring was released up to a position that the log never gave
+release	0,/^<<"release", 60,/s//<<"release", 61,/
+# the release gave back the unit at its position too
+release	0,/^<<"release", 0, 1, 60>>/s//<<"release", 0, 1, 0>>/
+# the crash kept nothing of the last unit, and open found it
+open	s/^<<"open", {0, [^}]*}/<<"open", {}/
+# the open that ends the trace found one record more
+open	s/^<<"open", \(.*\), 120, 7, 256>>$/<<"open", \1, 120, 8, 256>>/
+# this one has the torn unit
+in	a_crash_does_not_make_a_torn_unit_whole_with_the_next_unit_at_its_place
+# the unit after a torn one was written without the clear
+unit	/^<<"clear"/d;/^<<"csync"/d
+# the clear of a torn unit was not synced
+unit	/^<<"csync"/d
+# another block than that of the torn unit was cleared
+clear	s/^<<"clear", 0>>/<<"clear", 1>>/
+# the open that ends the trace found a torn unit whole
+open	s/^<<"open", {1, 2}, 0, 1, 0, 1, 1024>>/<<"open", {1, 2}, 0, 1, 3, 2, 1024>>/

@@ -107,6 +107,9 @@ struct Unit {
     last: Lsn,
 }
 
+/// The block and the bytes of a pad unit still to write.
+type Pad<B> = (u64, B);
+
 /// Records that will go out as one unit.
 #[derive(Debug, Default)]
 struct Group {
@@ -614,37 +617,27 @@ impl<D: Device> Wal<D> {
     }
 
     /// Take the oldest waiting group and build its unit: where it goes, an optional pad unit before it, its bytes.
-    fn next_unit(&self, st: &mut State) -> (Option<D::Buf>, Unit, D::Buf) {
+    fn next_unit(&self, st: &mut State) -> (Option<Pad<D::Buf>>, Unit, D::Buf) {
         let (group, blocks, wraps) = st.next_group(&self.shape);
         let mut pad = None;
         if wraps {
             let mut buf = self.dev.alloc(self.shape.bs);
+            let at = st.head.block;
             st.put_pad(&self.shape, self.id, buf.as_mut());
-            pad = Some(buf);
+            pad = Some((at, buf));
         }
         let mut buf = self.dev.alloc(blocks as usize * self.shape.bs);
         let unit = st.put_unit(&self.shape, self.id, buf.as_mut(), &group, blocks);
         (pad, unit, buf)
     }
 
-    async fn write_unit(&self, pad: Option<D::Buf>, unit: Unit, buf: D::Buf) -> crate::io::Result<()> {
+    async fn write_unit(&self, pad: Option<Pad<D::Buf>>, unit: Unit, buf: D::Buf) -> crate::io::Result<()> {
         if let Some(block) = self.torn.take() {
             // durable before the new unit: if a crash tears that one too, the blocks it keeps can be the ones that the
             // old unit lost, with the same bytes, and the old unit would be whole again
             self.clear(block).await?;
         }
-        if let Some(pad) = pad {
-            // the pad starts where the ring ended for this unit: one block before the wrap is enough to find it
-            let at = self
-                .st
-                .borrow()
-                .units
-                .iter()
-                .rev()
-                .nth(1)
-                .expect("the pad unit")
-                .at
-                .block;
+        if let Some((at, pad)) = pad {
             self.dev.write_at(at, pad).await.0?;
             // durable before its unit: a later run can write the same pad again, and an old unit that a crash kept
             // without its pad would chain to that one

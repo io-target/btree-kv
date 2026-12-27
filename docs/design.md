@@ -164,6 +164,7 @@ This file describes what is built. It grows with each commit.
 - [53. Verus: `remove` and `set_value` keep a page valid](#53-verus-remove-and-set_value-keep-a-page-valid)
 - [54. Verus: one page becomes two, by `split`](#54-verus-one-page-becomes-two-by-split)
 - [55. Verus: a list of changes applied to a leaf, by `delta::apply`](#55-verus-a-list-of-changes-applied-to-a-leaf-by-deltaapply)
+- [56. TLA+: a model of the log ring](#56-tla-a-model-of-the-log-ring)
 
 ## 1. `io`: the device and the clock
 
@@ -3680,7 +3681,7 @@ that the model can reach and checks the rules in each.
 | What the crash tests did, replayed against the model | `src/kv/model/trace/KvTrace.tla` and `KvTrace.cfg`; `src/kv/tests/tape.rs` records it |
 | Changed traces that TLC must refuse | `src/kv/model/trace/KvTrace.mistakes` |
 | The release of TLC, and the checksum of its `tla2tools.jar` | `scripts/tla.env` |
-| The command | `scripts/tla.sh`: one TLC run for each `src/*/model/*.cfg`, one for each mistake, one for the traces of each crash test, and one for each changed trace |
+| The command | `scripts/tla.sh`: one TLC run for each `src/*/model/*.cfg`, one for each mistake, one for the traces of each crash test, and one for each changed trace. The same for the model of section 56 |
 
 To run it:
 
@@ -3778,7 +3779,8 @@ show the blocks of a unit, the clear of a torn one, a pad unit, a ring that
 wraps, the sync in `open`, what is in a page or a record, the checksum where
 replay starts, changes without a log record, what happens between the freeze
 and the first write of a checkpoint, or when the code calls `Wal::release`.
-The header of `KvTrace.tla` lists this.
+The header of `KvTrace.tla` lists this. Section 56 has the traces of the log
+alone, with the blocks, the clear and the pad.
 
 ### What the result does not say
 
@@ -3788,7 +3790,7 @@ The header of `KvTrace.tla` lists this.
 | A larger store | TLC looks at 3 batches, a ring of 2 units, 2 checkpoints and 2 crashes |
 | That a batch is applied and appended in one step | The model takes it from `Store::commit_with`, where no `.await` is between the two |
 | Page contents, leaf deltas, the bitmap | The pages of a checkpoint are one place on the device, and the tree is a list of batches |
-| Units of more than one block | Each unit takes one block, so none needs a pad, and no later unit can make a torn one whole |
+| Units of more than one block | Each unit takes one block, so none needs a pad, and no later unit can make a torn one whole. The model of section 56 has these |
 | Errors, bad reads, changes without a log record (`Store::apply_unlogged`, the checkpoint hook) | Not in this model. Its header lists all that is left out, and why |
 
 ## 47. Verus: a proof of the delta page decoders
@@ -4454,3 +4456,130 @@ Test: a wrong body and a wrong contract are refused.
 lie near the limit of the solver: edits that have nothing to do with them
 made them fail. Verus now checks each in a solver of its own
 (`spinoff_prover`).
+
+## 56. TLA+: a model of the log ring
+
+The model of section 46 says what the log and the tree do together, and
+takes a unit of the log as one block. This one looks inside the log, in
+`wal` alone: units of several blocks, the pad unit before a wrap, a torn
+unit and its clear, the chain of checksums, and release.
+
+| Part | Where |
+|---|---|
+| The model, and what TLC checks | `src/wal/model/Wal.tla` and `Wal.cfg` |
+| Deliberate mistakes that TLC must report | `src/wal/model/Wal.mistakes` |
+| What the crash tests of `wal` did, replayed against the model | `src/wal/model/trace/WalTrace.tla` and `WalTrace.cfg`; `src/wal/tests/tape.rs` records it |
+| Changed traces that TLC must refuse | `src/wal/model/trace/WalTrace.mistakes` |
+| The command | `scripts/tla.sh`, which runs both models |
+| The model names no layer above `wal` | `tests/layers.rs` |
+
+```sh
+scripts/tla.sh
+#   821362 states generated, 129118 distinct states found, 0 states left on queue.
+#   mistake reported by Torn: the first unit after a torn one is written without the clear
+#   ... each mistake with the steps that lead to it
+#   accepted by the model: 64 traces of a_crash_does_not_bring_back_a_record_that_the_crash_before_lost
+#   ... the traces of each crash test
+#   changed trace refused at <<"durable", 1>>: `durable` returned before its unit was synced
+#   ... each changed trace
+```
+
+TLC needs about 10 seconds for the model, and half a minute more for its
+mistakes.
+
+### A block, and a torn unit
+
+A power loss keeps or loses each block that no sync covered, each alone.
+
+| On the device | In the model |
+|---|---|
+| The first block of a unit | Its LSN, the checksum of the unit before, its records, and what each later block must hold. This is what the checksum covers |
+| A later block | A fill. With the one fill of `Wal.cfg`, the later blocks of all units are the same |
+| A pad unit | One block, though it covers the rest of the ring |
+| The checksum | A value that two units share only if all their bytes are the same |
+
+A unit is whole if its later blocks hold what the first one says. So a torn
+unit can become whole: a later unit at its place has the same fill in the
+block that was lost.
+
+```text
+block             0          1        2
+unit A, torn      header A   fill     (lost)      the crash kept blocks 0 and 1
+unit B            header B   fill     fill        written at the same place
+after a crash     header A   fill     fill        only block 2 of B was kept: A is whole
+```
+
+The code clears the header of A, and syncs that, before it writes B.
+
+### The steps
+
+| Step | In the code |
+|---|---|
+| `AppendRecord` | `Wal::append`: the record starts a group or joins the last one, if `State::needed` finds room |
+| `StartUnit` | `Wal::durable` takes the oldest group, and a pad unit if the unit does not fit before the end of the ring |
+| `Clear`, `SyncClear` | `Wal::clear` of a torn unit, before the first write after an open |
+| `WriteUnit`, `Sync` | The write of the pad unit and its sync, then those of the unit |
+| `Take` | `Wal::position_after`, for an LSN that is durable. The caller holds the position from then on |
+| `Release` | `Wal::release` up to a position that the caller holds. It gives up those before it |
+| `Crash` | The power is lost, then `Wal::open` from any position that the caller holds |
+| `Create` | `Wal::create` over an old log with the same id. Without this step a replay by LSN alone would pass, and the chain would be there for nothing |
+
+### The rules
+
+| Rule | What TLC checks |
+|---|---|
+| `Replay` | Whatever blocks a crash keeps, and from whatever held position the log is opened: the records from there on come back in order, with no gap and none that the log did not have, and every durable one is there |
+| `Position` | `Wal::position_after` a durable LSN skips no record, also while a unit is written |
+| `Torn` | A unit that an open found torn is not whole in any later state |
+
+The position in a root slot is one that the caller holds. So by `Position`
+and `Replay`, a replay from any slot's position gives what the slot needs.
+The model does not say who the caller is.
+
+### The mistakes
+
+| Rule | The mistake |
+|---|---|
+| `Torn` | The unit after a torn one is written without the clear, or before the clear is synced |
+| `Replay` | A unit is written before its pad unit is synced |
+| `Replay` | A unit counts as durable before its sync |
+| `Replay` | Replay does not compare the checksum of the unit before |
+| `Replay` | The room for a record leaves out the pad unit |
+| `Position` | Release gives back every unit, also the one that is being written |
+| `Replay` | A new log does not clear the first block |
+| `Position` | A position taken while a unit is written skips that unit |
+
+### The traces
+
+The three crash tests of `wal` record their runs, as those of `kv` do. The
+numbers are the real ones: rings of 256 and 1024 blocks, units of up to 60.
+
+| Event | Recorded | Step of the model |
+|---|---|---|
+| `append` | By the test: the LSN, the records of the last group, the blocks of its unit | `AppendRecord` |
+| `start` | At the first write for a unit | `StartUnit` |
+| `clear`, `csync` | A block of zeroes is written, and synced | `Clear` of that block, `SyncClear` |
+| `pad`, `unit` | A unit is written: its block, its LSN, its records, and a CRC-32C of 31 bits for each later block | `WriteUnit` |
+| `sync` | The sync after it came back | `Sync` |
+| `durable` | By the test: `Wal::durable` returned | None: the LSN is durable in the model |
+| `take`, `release` | By the test: the position, and how many blocks are in use after the release | `Take`, `Release` |
+| `open` | By the test: the blocks that the crash kept, where the replay started and ended, and the torn block | `Crash` |
+
+The recorder finds the blocks that a crash kept: of those written since the
+last sync, the ones whose bytes are on the device. TLC has nothing to
+choose, so a trace is one path, also with 1024 blocks.
+
+The model led to one mistake in the code. A release can come while a torn
+unit is cleared. `Wal::durable` then looked for the pad unit in the ring,
+where it was no longer, and panicked. Now it keeps the block of the pad unit.
+
+### What the result does not say
+
+| Not covered | Note |
+|---|---|
+| The code | The traces tie the model to it for the runs of the crash tests only. In them one caller does one thing at a time, and no log is created over another |
+| A larger ring | TLC looks at 6 blocks, units of up to 3, 4 records, 2 crashes and 2 logs |
+| Bytes | The size of a unit, the numbers in a header and the records in a unit are not in the model. Sections 44 and 45 have proofs of the first two |
+| What the caller must do | It opens only from a position that it holds, and syncs the device before it opens a log that a dead process left |
+| Two logs that start with the same unit | No two records are the same in the model. A log created over an old one with the same id and the same first unit would get the rest of the old one: `Config::id` asks for a new number each time |
+| Bad reads, errors, a crash during `Wal::create`, another log id | Not in this model. Its header lists all that is left out, and why |
