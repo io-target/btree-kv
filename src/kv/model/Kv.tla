@@ -18,6 +18,7 @@
 \*   ring small. So there is no pad unit at the end of the ring. The code syncs a pad before it writes the next unit.
 \*   A torn unit is no unit here. The code clears its header, and syncs that, before it writes at its place.
 \* - The checksum chain of the units: replay compares the LSN only. It takes more units than the code does.
+\*   src/wal/model/Wal.tla is a model of these, and of units of several blocks, the pad and the torn unit.
 \* - Bad reads and a device that breaks its word on `sync`: trusted.
 \* - Errors, the poisoned store, a batch that never fits, the limit of dirty pages: they stop or delay a call, and
 \*   change no order.
