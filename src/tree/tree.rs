@@ -385,16 +385,15 @@ impl<D: Device + Clone> Tree<D> {
         Ok(())
     }
 
-    /// Apply the operations of `batch` in order, all or nothing.
-    ///
-    /// Other calls see either none or all of the batch: it is applied in one step that does not wait. The call
-    /// returns in that same step.
+    /// Apply the operations of `batch`; see [`Tree::apply_if`].
+    #[cfg(test)]
     pub async fn apply(&self, batch: &Batch) -> Result<()> {
-        self.apply_if(batch.ops(), || true).await.map(|_| ())
+        self.apply_if(batch.ops()?, || true).await.map(|_| ())
     }
 
-    /// Like [`Tree::apply`], for operations from any buffer, and only if `gate` agrees. Returns whether the
-    /// operations were applied.
+    /// Apply `ops` in order, all or nothing, if `gate` agrees. Returns whether they were applied.
+    ///
+    /// Other calls see either none or all of them: they are applied in one step that does not wait.
     ///
     /// `gate` runs in the step that applies, right before the change. If it returns `false`, nothing is applied. The
     /// call returns in the step that applied, so what the caller does next (give the batch to a log, say) happens
@@ -574,7 +573,7 @@ impl<D: Device + Clone> Tree<D> {
         hook(batch, asked);
         let mut core = self.core.borrow_mut();
         if !batch.is_empty() {
-            match core.apply(batch.ops(), damaged) {
+            match core.apply(batch.ops()?, damaged) {
                 Ok(()) => {}
                 Err(Stop::Err(e)) => return Err(e),
                 Err(Stop::Want(want)) => return Ok(Freeze::Hook(want)),
@@ -2104,7 +2103,7 @@ pub(crate) mod tests {
             // a change right after the freeze: the checkpoint writes a copy of the page with the two entries
             let mut b = Batch::new();
             b.put(&other, b"later");
-            let change = || assert!(t.0.core.borrow_mut().apply(b.ops(), &[]).is_ok());
+            let change = || assert!(t.0.core.borrow_mut().apply(b.ops().unwrap(), &[]).is_ok());
             block_on(t.0.checkpoint_begin(change)).unwrap();
             block_on(t.0.checkpoint_end(b"")).unwrap();
             assert_eq!(t.get(&k).as_deref(), Some(&b"v"[..]));
@@ -3618,7 +3617,7 @@ pub(crate) mod tests {
             let state_after = |n: usize| {
                 let mut m = model.clone();
                 for b in &applied.borrow()[..n] {
-                    for op in b.ops() {
+                    for op in b.ops().unwrap() {
                         match op {
                             crate::tree::Op::Put { key, val } => m.insert(key.to_vec(), val.to_vec()),
                             crate::tree::Op::Del { key } => m.remove(key),

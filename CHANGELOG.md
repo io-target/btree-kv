@@ -13,6 +13,9 @@ The first release on crates.io.
 - `Store`: create and open on any `io::Device`; atomic batches of puts,
   deletes and range deletes; `commit` returns when the batch is durable.
   `create` writes the whole log ring once.
+- A batch of 4 GiB or more is refused with `BatchTooLarge` before it is
+  read, by `commit` and by `apply_unlogged`. Nothing changed then, and the
+  store works on.
 - Reads: `get`, `get_with` and `get_le_with` without a copy, and `scan`
   with a `ScanCursor` that can stop and go on.
 - Checkpoints beside commits, and recovery from the last checkpoint plus

@@ -241,7 +241,7 @@ fn commits_in_flight_are_recovered_in_lsn_order() {
         );
         let mut model = Model::new();
         for (_, b) in &log {
-            for op in b.ops() {
+            for op in b.ops().unwrap() {
                 match op {
                     crate::tree::Op::Put { key, val } => model.insert(key.to_vec(), val.to_vec()),
                     crate::tree::Op::Del { key } => model.remove(key),
@@ -287,6 +287,38 @@ fn a_batch_larger_than_the_log_is_refused() {
     let mut b = s.batch(&[]);
     b.put(b"k", b"v");
     assert_eq!(block_on(s.commit(b)), Ok(1), "the store works on");
+}
+
+/// A batch over its size limit, with a good put and a key that no page takes. It fits in the log, so without the limit
+/// the error is `KeyTooLong`.
+fn over_the_limit(s: &Store<Dev>) -> Batch {
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v").put(&[0; 5000], b"");
+    b.limit(b.as_bytes().len() - 1);
+    b
+}
+
+#[test]
+fn a_commit_refuses_a_batch_that_reaches_the_size_limit() {
+    let s = create(&dev(1));
+    assert_eq!(block_on(s.commit(over_the_limit(&s))), Err(Error::BatchTooLarge));
+    assert_eq!((s.last_lsn(), block_on(s.get(b"k"))), (0, Ok(None)));
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    assert_eq!(block_on(s.commit(b)), Ok(1), "the store works on");
+}
+
+#[test]
+fn an_unlogged_apply_refuses_a_batch_that_reaches_the_size_limit() {
+    let s = create(&dev(1));
+    assert_eq!(
+        block_on(s.apply_unlogged(&over_the_limit(&s))),
+        Err(Error::BatchTooLarge)
+    );
+    assert_eq!(block_on(s.get(b"k")), Ok(None));
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    assert_eq!(block_on(s.apply_unlogged(&b)), Ok(()), "the store works on");
 }
 
 #[test]

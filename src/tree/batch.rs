@@ -12,6 +12,9 @@
 //!
 //! The payload is opaque bytes of the caller. The tree is changed from this buffer and a log stores this buffer, so a
 //! key or value is copied into it exactly once.
+//!
+//! A length has four bytes, so a longer slice is cut. Such a slice makes the whole batch 4 GiB or larger, and
+//! [`Batch::ops`] refuses that.
 
 use crate::tree::{Error, Result};
 #[cfg(feature = "verify")]
@@ -26,6 +29,10 @@ const PUT: u8 = 1;
 const DEL: u8 = 2;
 #[cfg_attr(feature = "verify", verus_verify)]
 const DEL_RANGE: u8 = 3;
+
+/// Most bytes of a batch. In one that is not longer, every length fits its four bytes.
+#[cfg_attr(feature = "verify", verus_verify)]
+const MAX_BATCH: usize = u32::MAX as usize;
 
 /// One change of a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,11 +52,16 @@ pub enum Op<'a> {
 }
 
 /// A list of changes under construction.
+///
+/// The whole batch, payload included, must be smaller than 4 GiB. The store refuses a larger one with
+/// `BatchTooLarge` before it reads any of it.
 #[cfg_attr(feature = "verify", verus_verify(external_derive))]
 #[derive(Clone, Debug)]
 pub struct Batch {
     buf: Vec<u8>,
     ops_at: usize,
+    /// Most bytes: [`MAX_BATCH`], and less only in a test.
+    max: usize,
 }
 
 impl Default for Batch {
@@ -70,7 +82,11 @@ impl Batch {
         let mut buf = Vec::with_capacity(4 + payload.len() + 64);
         buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         buf.extend_from_slice(payload);
-        Batch { ops_at: buf.len(), buf }
+        Batch {
+            ops_at: buf.len(),
+            buf,
+            max: MAX_BATCH,
+        }
     }
 
     /// Set `key` to `val`.
@@ -126,10 +142,19 @@ impl Batch {
         self.buf
     }
 
-    /// The operations, in the order they were added.
+    /// The operations, in the order they were added. `Err`: the batch is too large for its lengths to be right.
     #[cfg_attr(feature = "verify", verus_verify(external))]
-    pub(crate) fn ops(&self) -> Ops<'_> {
-        Ops(&self.buf[self.ops_at..])
+    pub(crate) fn ops(&self) -> Result<Ops<'_>> {
+        if self.buf.len() > self.max {
+            return Err(Error::BatchTooLarge);
+        }
+        Ok(Ops(&self.buf[self.ops_at..]))
+    }
+
+    /// Take `max` for the most bytes, so that a test needs no batch of 4 GiB.
+    #[cfg(test)]
+    pub(crate) fn limit(&mut self, max: usize) {
+        self.max = max;
     }
 }
 
@@ -226,7 +251,7 @@ mod tests {
             Op::Del { key: b"k2" },
             Op::Put { key: b"", val: b"" },
         ];
-        assert_eq!(b.ops().collect::<Vec<_>>(), want);
+        assert_eq!(b.ops().unwrap().collect::<Vec<_>>(), want);
         assert!(!b.is_empty());
     }
 
@@ -236,7 +261,19 @@ mod tests {
         b.put(b"a", b"1").del(b"b");
         let (payload, ops) = decode(b.as_bytes()).unwrap();
         assert_eq!(payload, b"caller bytes");
-        assert_eq!(ops.collect::<Vec<_>>(), b.ops().collect::<Vec<_>>());
+        assert_eq!(ops.collect::<Vec<_>>(), b.ops().unwrap().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_batch_over_its_limit_gives_no_operations() {
+        let mut b = Batch::with_payload(b"p");
+        assert_eq!(b.max, u32::MAX as usize);
+        b.put(b"a", b"1");
+        let len = b.as_bytes().len();
+        b.limit(len);
+        assert_eq!(b.ops().unwrap().count(), 1);
+        b.limit(len - 1);
+        assert_eq!(b.ops().err(), Some(Error::BatchTooLarge));
     }
 
     #[test]

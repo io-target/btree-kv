@@ -55,8 +55,8 @@ pub enum Error {
     KeyTooLong { len: usize, max: usize },
     /// Key plus value is longer than a page of this size takes. The caller splits such a value.
     EntryTooLarge { len: usize, max: usize },
-    /// The batch touches more pages than the cache can hold at once, or its log record is larger than one unit of
-    /// the log takes. Nothing changed: make it smaller.
+    /// The batch touches more pages than the cache can hold at once, its log record is larger than one unit of the
+    /// log takes, or it has 4 GiB or more. Nothing changed: make it smaller.
     BatchTooLarge,
     /// The batch breaks a rule of batches: a put inside an earlier range delete of the same batch, or two range
     /// deletes of it that overlap. Nothing changed.
@@ -89,7 +89,9 @@ impl fmt::Display for Error {
             Error::EntryTooLarge { len, max } => {
                 write!(f, "key plus value of {len} bytes, at most {max}")
             }
-            Error::BatchTooLarge => f.write_str("the batch is too large for the cache or for one log unit"),
+            Error::BatchTooLarge => {
+                f.write_str("the batch is too large for the cache or for one log unit, or has 4 GiB or more")
+            }
             Error::BadBatch(m) => write!(f, "bad batch: {m}"),
             Error::NoSpace => f.write_str("no space left on the device"),
             Error::LogFull => f.write_str("the batch does not fit in the log"),
@@ -644,16 +646,13 @@ impl<D: Device + Clone> Store<D> {
         let len = batch.as_bytes().len();
         loop {
             self.usable()?;
+            let ops = batch.ops()?;
             if self.tree.dirty_pages() >= self.cfg.cache_pages / DIRTY_LIMIT {
                 self.checkpoint().await?;
                 continue;
             }
             // the log must have room in the very step that applies: afterwards it is too late to refuse
-            if self
-                .tree
-                .apply_if(batch.ops(), || self.wal.check_room(len).is_ok())
-                .await?
-            {
+            if self.tree.apply_if(ops, || self.wal.check_room(len).is_ok()).await? {
                 break;
             }
             match self.wal.check_room(len) {
@@ -678,9 +677,13 @@ impl<D: Device + Clone> Store<D> {
     /// Only for state that the caller can build again from the log: after a crash these changes are gone unless a
     /// checkpoint wrote them. A caller with much state to bring up to date can put most of it this way, in parts,
     /// before a checkpoint, and leave little for its hook.
+    ///
+    /// A batch of 4 GiB or more is refused with [`Error::BatchTooLarge`]: nothing changed, and the store works on.
     pub async fn apply_unlogged(&self, batch: &Batch) -> Result<()> {
         self.usable()?;
-        self.or_poison(self.tree.apply(batch).await.map_err(Error::from))
+        // outside `or_poison`: nothing was read or changed
+        let ops = batch.ops()?;
+        self.or_poison(self.tree.apply_if(ops, || true).await.map(drop).map_err(Error::from))
     }
 
     /// Set the hook that every checkpoint calls for the caller's own state.
