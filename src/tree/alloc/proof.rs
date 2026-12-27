@@ -7,7 +7,15 @@
 //! [`Changes`] has the same model, through its base: `pages_of`, with `changes_inv`. Its `set` and `clear` do to that
 //! set what those of the map do to `in_use`, and `apply` makes it the `in_use` of the base.
 //!
-//! Not proven yet: what `runs` gives, and every function without a contract.
+//! Three functions here state what a checkpoint and a reopen rely on:
+//!
+//! | Function | It shows |
+//! |---|---|
+//! | `changed_words_are_the_map` | What `take_changed` gives is, on the bitmap of the checkpoint before, the map |
+//! | `bytes_give_the_map_back` | `from_bytes` reads what `to_bytes` wrote |
+//! | `runs_turn_the_base_into_the_bitmap` | Toggling the `runs` of a change list in the base gives the changed bitmap |
+//!
+//! Not proven: that the callers keep what the contracts ask, and that `changed` has each word once.
 
 use vstd::prelude::*;
 
@@ -925,6 +933,25 @@ pub(super) proof fn flipping_a_bit(m: Bitmap, addr: u64)
     }
 }
 
+/// As many words with the same bits are the same words.
+proof fn same_bits(a: Seq<u64>, b: Seq<u64>)
+    requires
+        a.len() == b.len(),
+        forall|p: int| 0 <= p < a.len() * 64 ==> #[trigger] bit(a, p) == bit(b, p),
+    ensures
+        a == b,
+{
+    assert forall|i: int| 0 <= i < a.len() implies a[i] == b[i] by {
+        let (x, y) = (a[i], b[i]);
+        assert forall|c: u64| c < 64 implies (#[trigger] (x >> c) & 1 == 1) == (y >> c & 1 == 1) by {
+            assert(bit(a, i * 64 + c) == bit(b, i * 64 + c));
+        }
+        assert((forall|c: u64| c < 64 ==> (#[trigger] (x >> c) & 1 == 1) == (y >> c & 1 == 1)) ==> x == y)
+            by (bit_vector);
+    }
+    assert(a =~= b);
+}
+
 /// Two maps of the same pages with the same pages in use have the same words.
 pub(super) proof fn same_words(a: Bitmap, b: Bitmap)
     requires
@@ -936,17 +963,11 @@ pub(super) proof fn same_words(a: Bitmap, b: Bitmap)
         a.words@ == b.words@,
         a.used == b.used,
 {
-    assert forall|i: int| 0 <= i < a.words.len() implies a.words[i] == b.words[i] by {
-        let (x, y) = (a.words[i], b.words[i]);
-        assert forall|c: u64| c < 64 implies (#[trigger] (x >> c) & 1 == 1) == (y >> c & 1 == 1) by {
-            let p = i * 64 + c;
-            assert(bit(a.words@, p) == in_use(a).contains(p));
-            assert(bit(b.words@, p) == in_use(b).contains(p));
-        }
-        assert((forall|c: u64| c < 64 ==> (#[trigger] (x >> c) & 1 == 1) == (y >> c & 1 == 1)) ==> x == y)
-            by (bit_vector);
+    assert forall|p: int| 0 <= p < a.words.len() * 64 implies #[trigger] bit(a.words@, p) == bit(b.words@, p) by {
+        assert(bit(a.words@, p) == in_use(a).contains(p));
+        assert(bit(b.words@, p) == in_use(b).contains(p));
     }
-    assert(a.words@ =~= b.words@);
+    same_bits(a.words@, b.words@);
 }
 
 /// A run turned over twice gives the map back: the same pages, in use or free as before, and so the same words and
@@ -1284,6 +1305,413 @@ pub(super) proof fn writing_a_word(c: Changes, base: Bitmap, bytes: Vec<u8>, seq
                 }
             }
         }
+    }
+}
+
+/// Page `a` is in the run that `run` packs.
+pub open(super) spec fn in_run(run: u64, a: int) -> bool {
+    unpacked(run).0 <= a < unpacked(run).0 + unpacked(run).1
+}
+
+/// Toggling `runs` one after the other turns page `a` over: it is in an odd number of them.
+pub open(super) spec fn turned(runs: Seq<u64>, a: int) -> bool
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        false
+    } else {
+        turned(runs.drop_last(), a) != in_run(runs.last(), a)
+    }
+}
+
+/// The bit of page `a` is set in `words`, pairs of a word's index and its bits.
+pub open(super) spec fn pair_bit(words: Seq<(u64, u64)>, a: int) -> bool {
+    exists|k: int| 0 <= k < words.len() && (#[trigger] words[k]).0 == a / 64 && words[k].1 >> ((a % 64) as u64) & 1 == 1
+}
+
+/// No index comes twice, and the pages of each word have addresses that a run holds.
+pub open(super) spec fn pairs_ok(words: Seq<(u64, u64)>) -> bool {
+    &&& forall|k: int| 0 <= k < words.len() ==> (#[trigger] words[k]).0 * 64 + 63 <= super::RUN_ADDR
+    &&& forall|j: int, k: int| 0 <= j < k < words.len() ==> (#[trigger] words[j]).0 != (#[trigger] words[k]).0
+}
+
+pub open(super) spec fn runs_of_pre(words: &[(u64, u64)]) -> bool {
+    pairs_ok(words@)
+}
+
+/// Toggling the runs turns over exactly the pages whose bit is set, and each page of each run is one of them.
+pub open(super) spec fn runs_are(words: Seq<(u64, u64)>, r: Seq<u64>) -> bool {
+    &&& forall|a: int| 0 <= a ==> #[trigger] turned(r, a) == pair_bit(words, a)
+    &&& forall|j: int, a: int| 0 <= j < r.len() && #[trigger] in_run(r[j], a) ==> pair_bit(words, a)
+}
+
+pub open(super) spec fn runs_of_post(words: &[(u64, u64)], r: Vec<u64>) -> bool {
+    runs_are(words@, r@)
+}
+
+/// Page `a` is in the open run.
+pub open(super) spec fn open_run(start: u64, len: u64, a: int) -> bool {
+    start <= a < start + len
+}
+
+/// `runs_of` has looked at page `a`: it is in one of the first `n` words, and if it is in the last of them, its bit
+/// is not in `x`, the bits that are left of that word.
+pub open(super) spec fn seen(words: Seq<(u64, u64)>, n: int, x: u64, a: int) -> bool {
+    exists|k: int| 0 <= k < n && (#[trigger] words[k]).0 == a / 64 && (k == n - 1 ==> x >> ((a % 64) as u64) & 1 != 1)
+}
+
+/// What `runs_of` keeps for page `a`: the runs and the open run turn it over if it was looked at and its bit is set.
+/// No page is in both, and the open run has only pages whose bit is set.
+pub open(super) spec fn page_ok(words: Seq<(u64, u64)>, runs: Seq<u64>, start: u64, len: u64, n: int, x: u64, a: int) -> bool {
+    &&& (turned(runs, a) != open_run(start, len, a)) == (pair_bit(words, a) && seen(words, n, x, a))
+    &&& !(turned(runs, a) && open_run(start, len, a))
+    &&& open_run(start, len, a) ==> pair_bit(words, a)
+}
+
+/// What `runs_of` keeps, after `n` words, less the bits `x` of the last of them.
+pub open(super) spec fn so_far(words: Seq<(u64, u64)>, runs: Seq<u64>, start: u64, len: u64, n: int, x: u64) -> bool {
+    &&& pairs_ok(words)
+    &&& 0 <= n <= words.len()
+    &&& len <= super::MAX_RUN
+    &&& len > 0 ==> start + len <= super::RUN_ADDR + 1
+    &&& forall|a: int| 0 <= a ==> #[trigger] page_ok(words, runs, start, len, n, x, a)
+    &&& forall|j: int, a: int| 0 <= j < runs.len() && #[trigger] in_run(runs[j], a) ==> pair_bit(words, a)
+}
+
+/// In the inner loop of `runs_of`, in word `n`: `x` has bits of this word only.
+pub open(super) spec fn in_a_word(words: Seq<(u64, u64)>, runs: Seq<u64>, start: u64, len: u64, n: int, i: u64, x: u64) -> bool {
+    &&& 0 <= n < words.len()
+    &&& i == words[n].0
+    &&& x & words[n].1 == x
+    &&& so_far(words, runs, start, len, n + 1, x)
+}
+
+/// With one more run, a page is turned over if it was turned over before or is in the run, and not both.
+proof fn one_more_run(runs: Seq<u64>, packed: u64, a: int)
+    ensures
+        turned(runs.push(packed), a) == (turned(runs, a) != in_run(packed, a)),
+{
+    assert(runs.push(packed).drop_last() =~= runs);
+}
+
+/// A word begins: of its pages, those whose bit is not set need no look.
+pub(super) proof fn a_word_begins(words: Seq<(u64, u64)>, runs: Seq<u64>, start: u64, len: u64, n: int)
+    requires
+        so_far(words, runs, start, len, n, 0),
+        n < words.len(),
+    ensures
+        in_a_word(words, runs, start, len, n, words[n].0, words[n].1),
+{
+    let w = words[n].1;
+    assert(w & w == w) by (bit_vector);
+    assert forall|a: int| 0 <= a implies #[trigger] page_ok(words, runs, start, len, n + 1, w, a) by {
+        let b = (a % 64) as u64;
+        assert(page_ok(words, runs, start, len, n, 0, a));
+        assert(0u64 >> b & 1 != 1) by (bit_vector);
+        if seen(words, n, 0, a) {
+            let k = choose|k: int| 0 <= k < n && (#[trigger] words[k]).0 == a / 64;
+            assert(words[k].0 == a / 64 && k != n);
+            assert(seen(words, n + 1, w, a));
+        } else if seen(words, n + 1, w, a) {
+            let k = choose|k: int| 0 <= k < n + 1 && (#[trigger] words[k]).0 == a / 64 && (k == n ==> w >> b & 1 != 1);
+            if k < n {
+                assert(words[k].0 == a / 64 && (k == n - 1 ==> 0u64 >> b & 1 != 1));
+            }
+            // a page of this word whose bit is not set
+            assert(!pair_bit(words, a)) by {
+                if pair_bit(words, a) {
+                    let j = choose|j: int| 0 <= j < words.len() && (#[trigger] words[j]).0 == a / 64 && words[j].1 >> b & 1 == 1;
+                    assert(j == n);
+                }
+            }
+        }
+    }
+}
+
+/// One turn of the inner loop of `runs_of`: the lowest bit that is left is a page whose bit is set and that was not
+/// looked at. It makes the open run longer, or it begins a run, after the open one is packed.
+pub(super) proof fn a_bit_is_next(words: Seq<(u64, u64)>, runs: Seq<u64>, start: u64, len: u64, n: int, x: u64)
+    requires
+        in_a_word(words, runs, start, len, n, words[n].0, x),
+        x != 0,
+    ensures
+        ({
+            let zeros = vstd::std_specs::bits::u64_trailing_zeros(x);
+            let addr = (words[n].0 * 64 + zeros) as u64;
+            let rest = x & sub(x, 1);
+            &&& zeros < 64 && words[n].0 * 64 + zeros <= super::RUN_ADDR
+            &&& rest < x
+            &&& len > 0 ==> start + len <= u64::MAX && run_pre(start, len)
+            &&& if len > 0 && addr == start + len && len < super::MAX_RUN {
+                in_a_word(words, runs, start, (len + 1) as u64, n, words[n].0, rest)
+            } else if len > 0 {
+                forall|packed: u64|
+                    unpacked(packed) == (start, len) ==> #[trigger] in_a_word(words, runs.push(packed), addr, 1, n, words[n].0, rest)
+            } else {
+                in_a_word(words, runs, addr, 1, n, words[n].0, rest)
+            }
+        }),
+{
+    let (i, w) = (words[n].0, words[n].1);
+    let zeros = vstd::std_specs::bits::u64_trailing_zeros(x);
+    let t = zeros as u64;
+    let addr = (i * 64 + zeros) as u64;
+    let rest = x & sub(x, 1);
+    vstd::std_specs::bits::axiom_u64_trailing_zeros(x);
+    run_limits();
+    assert(x != 0 ==> x & sub(x, 1) < x) by (bit_vector);
+    assert(x & w == x ==> (x & sub(x, 1)) & w == x & sub(x, 1)) by (bit_vector);
+    assert(x << sub(64, t) == 0 && t < 64 && x >> t & 1 == 1 ==> forall|b: u64|
+        b < 64 ==> (#[trigger] ((x & sub(x, 1)) >> b) & 1 == 1) == (b != t && x >> b & 1 == 1)) by (bit_vector);
+    assert(x & w == x && t < 64 && x >> t & 1 == 1 ==> w >> t & 1 == 1) by (bit_vector);
+    assert(addr / 64 == i && addr % 64 == t);
+    assert(pair_bit(words, addr as int));
+    assert(page_ok(words, runs, start, len, n + 1, x, addr as int));
+    assert(!seen(words, n + 1, x, addr as int)) by {
+        if seen(words, n + 1, x, addr as int) {
+            let k = choose|k: int| 0 <= k < n + 1 && (#[trigger] words[k]).0 == addr / 64 && (k == n ==> x >> t & 1 != 1);
+            assert(k < n && words[k].0 != words[n].0);
+        }
+    }
+    // what was looked at: one page more
+    assert forall|a: int| 0 <= a implies #[trigger] seen(words, n + 1, rest, a) == (a == addr || seen(words, n + 1, x, a)) by {
+        let b = (a % 64) as u64;
+        assert((((x & sub(x, 1)) >> b) & 1 == 1) == (b != t && x >> b & 1 == 1));
+        if seen(words, n + 1, rest, a) {
+            let k = choose|k: int| 0 <= k < n + 1 && (#[trigger] words[k]).0 == a / 64 && (k == n ==> rest >> b & 1 != 1);
+            if a != addr {
+                assert(words[k].0 == a / 64 && (k == n ==> x >> b & 1 != 1));
+            }
+        }
+        if seen(words, n + 1, x, a) {
+            let k = choose|k: int| 0 <= k < n + 1 && (#[trigger] words[k]).0 == a / 64 && (k == n ==> x >> b & 1 != 1);
+            assert(words[k].0 == a / 64 && (k == n ==> rest >> b & 1 != 1));
+        }
+        if a == addr {
+            assert(words[n].0 == a / 64 && rest >> b & 1 != 1);
+        }
+    }
+    if len > 0 && addr == start + len && len < super::MAX_RUN {
+        let more = (len + 1) as u64;
+        assert forall|a: int| 0 <= a implies #[trigger] page_ok(words, runs, start, more, n + 1, rest, a) by {
+            assert(page_ok(words, runs, start, len, n + 1, x, a));
+            assert(seen(words, n + 1, rest, a) == (a == addr || seen(words, n + 1, x, a)));
+        }
+    } else if len > 0 {
+        assert forall|packed: u64| unpacked(packed) == (start, len) implies #[trigger] in_a_word(
+            words,
+            runs.push(packed),
+            addr,
+            1,
+            n,
+            i,
+            rest,
+        ) by {
+            let runs2 = runs.push(packed);
+            assert forall|a: int| 0 <= a implies #[trigger] page_ok(words, runs2, addr, 1, n + 1, rest, a) by {
+                assert(page_ok(words, runs, start, len, n + 1, x, a));
+                assert(seen(words, n + 1, rest, a) == (a == addr || seen(words, n + 1, x, a)));
+                one_more_run(runs, packed, a);
+            }
+            assert forall|j: int, a: int| 0 <= j < runs2.len() && #[trigger] in_run(runs2[j], a) implies pair_bit(words, a) by {
+                if j < runs.len() {
+                    assert(runs2[j] == runs[j]);
+                } else {
+                    assert(open_run(start, len, a));
+                    assert(page_ok(words, runs, start, len, n + 1, x, a));
+                }
+            }
+        }
+    } else {
+        assert forall|a: int| 0 <= a implies #[trigger] page_ok(words, runs, addr, 1, n + 1, rest, a) by {
+            assert(page_ok(words, runs, start, len, n + 1, x, a));
+            assert(seen(words, n + 1, rest, a) == (a == addr || seen(words, n + 1, x, a)));
+        }
+    }
+}
+
+/// After the last word: with the open run packed, the runs are those of the bits set.
+pub(super) proof fn the_last_run(words: Seq<(u64, u64)>, runs: Seq<u64>, start: u64, len: u64)
+    requires
+        so_far(words, runs, start, len, words.len() as int, 0),
+    ensures
+        len > 0 ==> run_pre(start, len),
+        if len > 0 {
+            forall|packed: u64| unpacked(packed) == (start, len) ==> #[trigger] runs_are(words, runs.push(packed))
+        } else {
+            runs_are(words, runs)
+        },
+{
+    run_limits();
+    let n = words.len() as int;
+    assert forall|a: int| 0 <= a && pair_bit(words, a) implies #[trigger] seen(words, n, 0, a) by {
+        let b = (a % 64) as u64;
+        let k = choose|k: int| 0 <= k < words.len() && (#[trigger] words[k]).0 == a / 64 && words[k].1 >> b & 1 == 1;
+        assert(0u64 >> b & 1 != 1) by (bit_vector);
+        assert(words[k].0 == a / 64 && (k == n - 1 ==> 0u64 >> b & 1 != 1));
+    }
+    if len > 0 {
+        assert forall|packed: u64| unpacked(packed) == (start, len) implies #[trigger] runs_are(words, runs.push(packed)) by {
+            let runs2 = runs.push(packed);
+            assert forall|a: int| 0 <= a implies #[trigger] turned(runs2, a) == pair_bit(words, a) by {
+                assert(page_ok(words, runs, start, len, n, 0, a));
+                one_more_run(runs, packed, a);
+            }
+            assert forall|j: int, a: int| 0 <= j < runs2.len() && #[trigger] in_run(runs2[j], a) implies pair_bit(words, a) by {
+                if j < runs.len() {
+                    assert(runs2[j] == runs[j]);
+                } else {
+                    assert(open_run(start, len, a));
+                    assert(page_ok(words, runs, start, len, n, 0, a));
+                }
+            }
+        }
+    } else {
+        assert forall|a: int| 0 <= a implies #[trigger] turned(runs, a) == pair_bit(words, a) by {
+            assert(page_ok(words, runs, start, len, n, 0, a));
+        }
+    }
+}
+
+/// The pages of the base have addresses that a run holds: at most 2^48 pages.
+pub open(super) spec fn runs_pre(c: Changes, base: Bitmap) -> bool {
+    changes_inv(c, base) && base.pages <= super::RUN_ADDR + 1
+}
+
+/// Page `a` is in use in one of the bitmap that `c` is on `base` and the base, and free in the other.
+pub open(super) spec fn differs(c: Changes, base: Bitmap, a: int) -> bool {
+    0 <= a < base.pages && pages_of(c, base).contains(a) != in_use(base).contains(a)
+}
+
+/// Toggling the runs turns over exactly the pages in which the bitmap differs from its base, and each run has only
+/// such pages: `toggle` takes it.
+pub open(super) spec fn runs_post(c: Changes, base: Bitmap, r: Vec<u64>) -> bool {
+    &&& forall|a: int| 0 <= a ==> #[trigger] turned(r@, a) == differs(c, base, a)
+    &&& forall|j: int, a: int| 0 <= j < r.len() && #[trigger] in_run(r[j], a) ==> differs(c, base, a)
+}
+
+/// In the loop of `Changes::runs`, after `n` words: each has its pair, the index and the bits that differ.
+pub open(super) spec fn runs_inv(c: Changes, base: Bitmap, words: Seq<(u64, u64)>, seq: Seq<(&usize, &u64)>, n: int) -> bool {
+    &&& runs_pre(c, base)
+    &&& in_order(c, seq)
+    &&& seq.no_duplicates()
+    &&& 0 <= n <= seq.len()
+    &&& words.len() == n
+    &&& forall|k: int| 0 <= k < n ==> #[trigger] words[k] == (*seq[k].0 as u64, *seq[k].1 ^ base.words[*seq[k].0 as int])
+}
+
+/// One turn of the loop of `Changes::runs`: the word is one of the base.
+pub(super) proof fn a_changed_word(c: Changes, base: Bitmap, words: Seq<(u64, u64)>, seq: Seq<(&usize, &u64)>, n: int)
+    requires
+        runs_inv(c, base, words, seq, n),
+        n < seq.len(),
+    ensures
+        *seq[n].0 < base.words.len(),
+{
+    assert(c.words@.contains_key(*seq[n].0));
+}
+
+/// After the loop of `Changes::runs`: `runs_of` takes the pairs, and what it gives is what `runs` promises.
+pub(super) proof fn changed_bits(c: Changes, base: Bitmap, words: Seq<(u64, u64)>)
+    requires
+        exists|seq: Seq<(&usize, &u64)>| #[trigger] runs_inv(c, base, words, seq, words.len() as int) && seq.len() == words.len(),
+    ensures
+        pairs_ok(words),
+        forall|r: Vec<u64>| #[trigger] runs_are(words, r@) ==> runs_post(c, base, r),
+{
+    let seq = choose|seq: Seq<(&usize, &u64)>| #[trigger] runs_inv(c, base, words, seq, words.len() as int) && seq.len() == words.len();
+    run_limits();
+    assert forall|k: int| 0 <= k < words.len() implies (#[trigger] words[k]).0 * 64 + 63 <= super::RUN_ADDR by {
+        assert(c.words@.contains_key(*seq[k].0));
+    }
+    assert forall|j: int, k: int| 0 <= j < k < words.len() implies (#[trigger] words[j]).0 != (#[trigger] words[k]).0 by {
+        if *seq[j].0 == *seq[k].0 {
+            assert(c.words@[*seq[j].0] == *seq[j].1 && c.words@[*seq[k].0] == *seq[k].1);
+            assert(seq[j] == seq[k]);
+        }
+    }
+    assert forall|a: int| 0 <= a implies #[trigger] pair_bit(words, a) == differs(c, base, a) by {
+        let (i, b) = (a / 64, (a % 64) as u64);
+        if pair_bit(words, a) {
+            let k = choose|k: int| 0 <= k < words.len() && (#[trigger] words[k]).0 == a / 64 && words[k].1 >> b & 1 == 1;
+            let (x, y) = (*seq[k].1, base.words[i]);
+            assert(c.words@.contains_key(*seq[k].0) && words_of(c, base)[i] == x);
+            assert(b < 64 ==> ((x ^ y) >> b & 1 == 1) == ((x >> b & 1 == 1) != (y >> b & 1 == 1))) by (bit_vector);
+            assert(bit(words_of(c, base), a) != bit(base.words@, a));
+            assert(a < base.pages);
+        }
+        if differs(c, base, a) {
+            assert(bit(words_of(c, base), a) != bit(base.words@, a));
+            assert(c.words@.contains_key(i as usize));
+            let k = choose|k: int| 0 <= k < seq.len() && *(#[trigger] seq[k]).0 == i as usize;
+            let (x, y) = (*seq[k].1, base.words[i]);
+            assert(b < 64 ==> ((x ^ y) >> b & 1 == 1) == ((x >> b & 1 == 1) != (y >> b & 1 == 1))) by (bit_vector);
+            assert(words[k].0 == a / 64 && words[k].1 >> b & 1 == 1);
+        }
+    }
+}
+
+// What a reopen does with one change list. `m` is the bitmap of the checkpoint before, as it was read, and `c` on
+// `base` is the bitmap of this checkpoint. Toggling the runs that the checkpoint wrote in `m` gives that bitmap, and
+// `toggle` takes each run. A reopen toggles several lists, the newest first: that this gives the same is not proven.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn runs_turn_the_base_into_the_bitmap(c: &Changes, base: &Bitmap, m: &mut Bitmap)
+    requires
+        runs_pre(*c, *base),
+        inv(*old(m)),
+        old(m).pages == base.pages,
+        in_use(*old(m)) == in_use(*base),
+    ensures
+        inv(*final(m)),
+        final(m).pages == base.pages,
+        in_use(*final(m)) == pages_of(*c, *base),
+        final(m).words@ == words_of(*c, *base),
+{
+    let runs = c.runs(base);
+    let mut n = 0;
+    while n < runs.len()
+        invariant
+            n <= runs.len(),
+            runs_post(*c, *base, runs),
+            inv(*m),
+            m.pages == base.pages,
+            forall|a: int| 0 <= a ==> in_use(*m).contains(a) == (in_use(*base).contains(a) != #[trigger] turned(runs@.take(n as int), a)),
+        decreases runs.len() - n,
+    {
+        let (addr, len) = unpack_run(runs[n]);
+        proof {
+            unpacking(runs[n as int]);
+            assert(in_run(runs[n as int], addr + len - 1));
+        }
+        let ghost before = *m;
+        let ok = m.toggle(addr, len);
+        assert(ok);
+        proof {
+            assert(runs@.take(n + 1) =~= runs@.take(n as int).push(runs[n as int]));
+            assert forall|a: int| 0 <= a implies in_use(*m).contains(a) == (in_use(*base).contains(a) != #[trigger] turned(
+                runs@.take(n + 1),
+                a,
+            )) by {
+                one_more_run(runs@.take(n as int), runs[n as int], a);
+                assert(in_use(*m).contains(a) == (in_use(before).contains(a) != (addr <= a < addr + len)));
+            }
+        }
+        n += 1;
+    }
+    proof {
+        assert(runs@.take(runs.len() as int) =~= runs@);
+        assert forall|a: int| in_use(*m).contains(a) == pages_of(*c, *base).contains(a) by {
+            if 0 <= a {
+                assert(turned(runs@.take(n as int), a) == differs(*c, *base, a));
+            }
+        }
+        assert(in_use(*m) =~= pages_of(*c, *base));
+        assert(words_of(*c, *base).len() == m.words.len());
+        assert forall|p: int| 0 <= p < m.words.len() * 64 implies #[trigger] bit(m.words@, p) == bit(words_of(*c, *base), p) by {
+            assert(bit(m.words@, p) == in_use(*m).contains(p));
+            assert(bit(words_of(*c, *base), p) == pages_of(*c, *base).contains(p));
+        }
+        same_bits(m.words@, words_of(*c, *base));
     }
 }
 

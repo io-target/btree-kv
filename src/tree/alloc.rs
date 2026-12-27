@@ -277,12 +277,19 @@ impl Bitmap {
 }
 
 /// The runs of the bits set in `words`: pairs of a word's index and its bits, in the order of the index.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::runs_of_pre(words) ensures proof::runs_of_post(words, r)))]
 fn runs_of(words: &[(u64, u64)]) -> Vec<u64> {
     let mut runs = Vec::new();
     // the run that is open: its first page and its length
     let (mut start, mut len) = (0, 0);
+    #[cfg_attr(verus_only, verus_spec(it => invariant proof::so_far(words@, runs@, start, len, it.index(), 0)))]
     for &(i, mut x) in words {
+        #[cfg(feature = "verify")]
+        proof!(proof::a_word_begins(words@, runs@, start, len, it.index()));
+        #[cfg_attr(verus_only, verus_spec(invariant proof::in_a_word(words@, runs@, start, len, it.index(), i, x) decreases x))]
         while x != 0 {
+            #[cfg(feature = "verify")]
+            proof!(proof::a_bit_is_next(words@, runs@, start, len, it.index(), x));
             let addr = i * 64 + u64::from(x.trailing_zeros());
             x &= x - 1;
             if len > 0 && addr == start + len && len < MAX_RUN {
@@ -295,6 +302,8 @@ fn runs_of(words: &[(u64, u64)]) -> Vec<u64> {
             }
         }
     }
+    #[cfg(feature = "verify")]
+    proof!(proof::the_last_run(words@, runs@, start, len));
     if len > 0 {
         runs.push(run(start, len));
     }
@@ -340,11 +349,17 @@ impl Changes {
     }
 
     /// Where this bitmap differs from its base: runs of pages, each as [`run`] packs it.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::runs_pre(*self, *base) ensures proof::runs_post(*self, *base, r)))]
     pub fn runs(&self, base: &Bitmap) -> Vec<u64> {
         let mut words = Vec::with_capacity(self.words.len());
+        #[cfg_attr(verus_only, verus_spec(it => invariant proof::runs_inv(*self, *base, words@, it.seq(), it.index())))]
         for (&i, &w) in self.words.iter() {
+            #[cfg(feature = "verify")]
+            proof!(proof::a_changed_word(*self, *base, words@, it.seq(), it.index()));
             words.push((i as u64, w ^ base.words[i]));
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::changed_bits(*self, *base, words@));
         runs_of(&words)
     }
 
