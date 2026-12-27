@@ -18,7 +18,7 @@ use std::fs;
 use std::path::Path;
 
 /// The files that are proved whole. A module in a file of its own needs its own entry.
-const WHOLE: &[&str] = &["src/tree/meta.rs"];
+const WHOLE: &[&str] = &["src/tree/alloc.rs", "src/tree/meta.rs"];
 
 #[test]
 fn every_function_of_a_whole_module_has_a_contract_line() {
