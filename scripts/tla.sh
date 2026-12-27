@@ -1,7 +1,6 @@
 #!/bin/bash
 # Checks the TLA+ models with TLC, and that TLC reports the mistakes in their .mistakes files.
-# Then it runs the crash tests of each layer whose model has a trace folder, and TLC must accept what they recorded as
-# runs of the model.
+# Then it runs the crash tests of each layer with a model, and TLC must accept what they recorded as runs of the model.
 # First it checks that this machine has a Java, the tla2tools.jar that tla.env names, and cargo.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,9 +24,10 @@ found=$(sha256sum <"$jar" | cut -d' ' -f1)
 # UsePerfData is off because Java would leave a folder in /tmp for it.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# Runs TLC on $1.tla with $1.cfg.
+# Runs TLC on $1.tla with $1.cfg. The stack is large because a real log has many units, and the model of `wal` walks them
+# with a recursive operator.
 tlc() {
-    java -XX:+UseParallelGC -XX:-UsePerfData -Djava.io.tmpdir="$tmp" -cp "$jar" tlc2.TLC -metadir "$(mktemp -d -p "$tmp")" -config "$1.cfg" "$1.tla"
+    java -Xss64m -XX:+UseParallelGC -XX:-UsePerfData -Djava.io.tmpdir="$tmp" -cp "$jar" tlc2.TLC -metadir "$(mktemp -d -p "$tmp")" -config "$1.cfg" "$1.tla"
 }
 for cfg in src/*/model/*.cfg; do
     model=${cfg%.cfg}
@@ -74,12 +74,13 @@ refused_at() {
     grep '^<<"' "$1" | sed -n "${depth}{s/,\$//;p}"
 }
 
-for cfg in src/*/model/trace/*.cfg; do
-    trace=${cfg%.cfg}
+for cfg in src/*/model/*.cfg; do # not the trace folders: a model without one must fail
     layer=${cfg#src/}
     layer=${layer%%/*}
-    model=${trace##*/}
-    model=${model%Trace}
+    model=${cfg##*/}
+    model=${model%.cfg}
+    trace=src/$layer/model/trace/${model}Trace
+    [[ -f $trace.cfg ]] || die "no $trace.cfg"
     env "${layer^^}_TRACES=$tmp/traces" cargo test --lib "$layer::tests::a_crash_" | tee "$tmp/tests"
     # from the names of the tests that ran, so that one which is ignored or records nothing fails here
     tests=$(sed -nE "s/^test $layer::tests::(a_crash_\w+) \.\.\. .*/\1/p" "$tmp/tests")
@@ -88,6 +89,7 @@ for cfg in src/*/model/trace/*.cfg; do
         tape=$tmp/traces/$test/${model}Tape.tla
         [[ -f $tape ]] || die "$test recorded no traces"
         count=$(grep -c '^<<$' "$tape") || die "$test recorded no traces"
+        ! grep -qx '' "$tape" || die "$test recorded a trace with no events"
         replay "$tmp/replay" <"$tape"
         accepted=$out
         for ((n = 1; n <= count; n++)); do
