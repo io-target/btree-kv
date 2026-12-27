@@ -1322,6 +1322,13 @@ writes only the change, as a delta entry.
  otherwise: the checkpoint writes the page, as before
 ```
 
+Going back corrects only the entry the walk came through. In a damaged
+tree another entry can name the same dirty page. So a page goes back only
+through the entry that its own first key leads to. A damaged entry before
+that one is passed over: it is left with an address that is free, and a
+read through it gives `Corrupt`. The way down for each page that settles
+makes the freeze 10% to 35% longer in `examples/bench`.
+
 "Fit" means all of these (`Core::delta_room`):
 
 | What | Limit |
