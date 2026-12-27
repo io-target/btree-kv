@@ -741,11 +741,15 @@ pub fn split(left: &mut [u8], right: &mut [u8], at: usize) {
     }
     put_u16(left, field::NSLOTS, at);
     put_u16(left, field::HOLES, holes(left) + moved);
-    for p in [left, right] {
-        match nslots(p) {
-            0 => clear(p),
-            _ => rebuild(p, best_prefix(p, None)),
-        }
+    tidy(left);
+    tidy(right);
+}
+
+/// Give the page the longest prefix its keys share, and put all its free space into the gap.
+fn tidy(p: &mut [u8]) {
+    match nslots(p) {
+        0 => clear(p),
+        _ => rebuild(p, best_prefix(p, None)),
     }
 }
 
