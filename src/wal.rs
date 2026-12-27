@@ -157,6 +157,40 @@ impl Shape {
         let blocks = self.unit_blocks(bytes);
         if blocks <= to_end { Some(blocks) } else { None }
     }
+
+    /// Where the unit after `unit` starts.
+    fn after(&self, unit: &Unit, crc: u32) -> Position {
+        Position {
+            block: (unit.at.block + unit.blocks) % self.blocks,
+            lsn: unit.last + 1,
+            prev_crc: crc,
+        }
+    }
+
+    /// The unit of log `id` in `b`, if that is a whole unit of `blocks` blocks expected at `at`.
+    fn check_unit(&self, id: u64, b: &[u8], at: Position, blocks: u64) -> Option<Unit> {
+        // a device can give another header than in the first read: `bytes` must still fit the buffer
+        if self.check_header(id, b, at) != Some(blocks) {
+            return None;
+        }
+        let (records, bytes) = (u64::from(u32_at(b, 24)), u32_at(b, 28) as usize);
+        if u32_at(b, 0) != crc32c(0, &b[4..HDR + bytes]) {
+            return None;
+        }
+        // the records must fill the unit exactly
+        let mut rest = &b[HDR..HDR + bytes];
+        for _ in 0..records {
+            if rest.len() < 4 || rest.len() - 4 < u32_at(rest, 0) as usize {
+                return None;
+            }
+            rest = &rest[4 + u32_at(rest, 0) as usize..];
+        }
+        rest.is_empty().then(|| Unit {
+            at,
+            blocks,
+            last: at.lsn + records - 1,
+        })
+    }
 }
 
 impl State {
@@ -198,6 +232,77 @@ impl State {
             Err(Error::Full)
         } else {
             Ok(())
+        }
+    }
+
+    /// Add a record that [`State::check_room`] took and return its LSN.
+    fn append(&mut self, shape: &Shape, record: Vec<u8>) -> Lsn {
+        let len = 4 + record.len();
+        let lsn = self.next_lsn;
+        if self.groups.back().is_none_or(|g| g.bytes + len > shape.max_unit) {
+            self.groups.push_back(Group {
+                first: lsn,
+                ..Group::default()
+            });
+        }
+        let group = self.groups.back_mut().unwrap();
+        group.bytes += len;
+        group.records.push(record);
+        self.next_lsn += 1;
+        lsn
+    }
+
+    /// Take the oldest waiting group to write it. Returns it, the blocks of its unit, and whether that unit does not
+    /// fit before the end of the ring: then a pad unit goes first.
+    fn next_group(&mut self, shape: &Shape) -> (Group, u64, bool) {
+        let group = self
+            .groups
+            .pop_front()
+            .expect("a record above the durable LSN is waiting");
+        self.writing = true;
+        let blocks = shape.unit_blocks(group.bytes);
+        (group, blocks, self.head.block + blocks > shape.blocks)
+    }
+
+    /// Put a pad unit at the head: it takes the rest of the ring. `b` is its first block, the only one written.
+    fn put_pad(&mut self, shape: &Shape, id: u64, b: &mut [u8]) {
+        let unit = Unit {
+            at: self.head,
+            blocks: shape.blocks - self.head.block,
+            last: self.head.lsn - 1,
+        };
+        let crc = encode(id, b, &unit, PAD, &[]);
+        self.head = shape.after(&unit, crc);
+        self.written += 1;
+        self.push(unit);
+    }
+
+    /// Put the unit of `group` at the head. `b` is its `blocks` blocks.
+    fn put_unit(&mut self, shape: &Shape, id: u64, b: &mut [u8], group: &Group, blocks: u64) -> Unit {
+        let unit = Unit {
+            at: self.head,
+            blocks,
+            last: group.first + group.records.len() as u64 - 1,
+        };
+        debug_assert_eq!(unit.at.lsn, group.first);
+        let crc = encode(id, b, &unit, 0, &group.records);
+        self.head = shape.after(&unit, crc);
+        self.written += blocks;
+        // in the ring from now on, so that a position taken during the write does not skip it
+        self.push(unit);
+        unit
+    }
+
+    /// Where the unit that holds record `lsn + 1` starts, or the head if that record is not in the ring yet.
+    fn position_after(&self, lsn: Lsn) -> Position {
+        self.units.iter().find(|u| u.last > lsn).map_or(self.head, |u| u.at)
+    }
+
+    /// Give the units before `pos` back to the ring.
+    fn release(&mut self, pos: Position) {
+        while self.units.front().is_some_and(|u| u.at != pos) {
+            let unit = self.units.pop_front().expect("it was looked at");
+            self.used -= unit.blocks;
         }
     }
 }
@@ -365,7 +470,7 @@ impl<D: Device> Wal<D> {
                 f(lsn, &rest[4..4 + len]);
                 rest = &rest[4 + len..];
             }
-            at = wal.after(&unit, u32_at(b, 0));
+            at = wal.shape.after(&unit, u32_at(b, 0));
             wal.st.borrow_mut().push(unit);
         }
         {
@@ -375,15 +480,6 @@ impl<D: Device> Wal<D> {
             st.durable = at.lsn - 1;
         }
         Ok(wal)
-    }
-
-    /// Where the unit after `unit` starts.
-    fn after(&self, unit: &Unit, crc: u32) -> Position {
-        Position {
-            block: (unit.at.block + unit.blocks) % self.shape.blocks,
-            lsn: unit.last + 1,
-            prev_crc: crc,
-        }
     }
 
     /// Read the unit that should start at `at`. `None`: what is there is not that unit, so the log ends here.
@@ -406,7 +502,7 @@ impl<D: Device> Wal<D> {
             same = whole.as_ref()[..HDR] == buf.as_ref()[..HDR];
             buf = whole;
         }
-        if let Some(unit) = self.check_unit(buf.as_ref(), at, blocks) {
+        if let Some(unit) = self.shape.check_unit(self.id, buf.as_ref(), at, blocks) {
             return Ok(Some((unit, buf)));
         }
         if same {
@@ -414,7 +510,7 @@ impl<D: Device> Wal<D> {
             // other bytes each time
             let again = self.read(at.block, buf.as_ref().len()).await?;
             let same = again.as_ref()[..HDR] == buf.as_ref()[..HDR];
-            if same && self.check_unit(again.as_ref(), at, blocks).is_none() {
+            if same && self.shape.check_unit(self.id, again.as_ref(), at, blocks).is_none() {
                 self.torn.set(Some(at.block));
                 return Ok(None);
             }
@@ -427,31 +523,6 @@ impl<D: Device> Wal<D> {
         let (r, buf) = self.dev.read_at(block, self.dev.alloc(len)).await;
         r.map_err(Error::Io)?;
         Ok(buf)
-    }
-
-    /// The unit in `b`, if that is a whole unit of `blocks` blocks expected at `at`.
-    fn check_unit(&self, b: &[u8], at: Position, blocks: u64) -> Option<Unit> {
-        // a device can give another header than in the first read: `bytes` must still fit the buffer
-        if self.shape.check_header(self.id, b, at) != Some(blocks) {
-            return None;
-        }
-        let (records, bytes) = (u64::from(u32_at(b, 24)), u32_at(b, 28) as usize);
-        if u32_at(b, 0) != crc32c(0, &b[4..HDR + bytes]) {
-            return None;
-        }
-        // the records must fill the unit exactly
-        let mut rest = &b[HDR..HDR + bytes];
-        for _ in 0..records {
-            if rest.len() < 4 || rest.len() - 4 < u32_at(rest, 0) as usize {
-                return None;
-            }
-            rest = &rest[4 + u32_at(rest, 0) as usize..];
-        }
-        rest.is_empty().then(|| Unit {
-            at,
-            blocks,
-            last: at.lsn + records - 1,
-        })
     }
 
     // ------------------------------------------------------------ append
@@ -483,20 +554,7 @@ impl<D: Device> Wal<D> {
     /// The log takes the buffer as it is and copies it once, into the device buffer of its unit.
     pub fn append(&self, record: Vec<u8>) -> Result<Lsn> {
         self.check_room(record.len())?;
-        let mut st = self.st.borrow_mut();
-        let len = 4 + record.len();
-        let lsn = st.next_lsn;
-        if st.groups.back().is_none_or(|g| g.bytes + len > self.shape.max_unit) {
-            st.groups.push_back(Group {
-                first: lsn,
-                ..Group::default()
-            });
-        }
-        let group = st.groups.back_mut().unwrap();
-        group.bytes += len;
-        group.records.push(record);
-        st.next_lsn += 1;
-        Ok(lsn)
+        Ok(self.st.borrow_mut().append(&self.shape, record))
     }
 
     /// Bytes written to the device so far.
@@ -557,38 +615,15 @@ impl<D: Device> Wal<D> {
 
     /// Take the oldest waiting group and build its unit: where it goes, an optional pad unit before it, its bytes.
     fn next_unit(&self, st: &mut State) -> (Option<D::Buf>, Unit, D::Buf) {
-        let group = st
-            .groups
-            .pop_front()
-            .expect("a record above the durable LSN is waiting");
-        st.writing = true;
-        let blocks = self.shape.unit_blocks(group.bytes);
+        let (group, blocks, wraps) = st.next_group(&self.shape);
         let mut pad = None;
-        if st.head.block + blocks > self.shape.blocks {
-            // the unit does not fit before the end of the ring: a pad unit takes the rest
-            let unit = Unit {
-                at: st.head,
-                blocks: self.shape.blocks - st.head.block,
-                last: st.head.lsn - 1,
-            };
+        if wraps {
             let mut buf = self.dev.alloc(self.shape.bs);
-            let crc = encode(self.id, buf.as_mut(), &unit, PAD, &[]);
-            st.head = self.after(&unit, crc);
-            st.push(unit);
+            st.put_pad(&self.shape, self.id, buf.as_mut());
             pad = Some(buf);
         }
-        let unit = Unit {
-            at: st.head,
-            blocks,
-            last: group.first + group.records.len() as u64 - 1,
-        };
-        debug_assert_eq!(unit.at.lsn, group.first);
         let mut buf = self.dev.alloc(blocks as usize * self.shape.bs);
-        let crc = encode(self.id, buf.as_mut(), &unit, 0, &group.records);
-        st.head = self.after(&unit, crc);
-        st.written += blocks + u64::from(pad.is_some());
-        // in the ring from now on, so that a position taken during the write does not skip it
-        st.push(unit);
+        let unit = st.put_unit(&self.shape, self.id, buf.as_mut(), &group, blocks);
         (pad, unit, buf)
     }
 
@@ -624,17 +659,12 @@ impl<D: Device> Wal<D> {
     /// Where replay must start so that it delivers every record after `lsn`: the unit that holds record `lsn + 1`,
     /// or the place of the next unit if that record is not in the ring yet.
     pub fn position_after(&self, lsn: Lsn) -> Position {
-        let st = self.st.borrow();
-        st.units.iter().find(|u| u.last > lsn).map_or(st.head, |u| u.at)
+        self.st.borrow().position_after(lsn)
     }
 
     /// Give the units before `pos` back to the ring. `pos` comes from [`Wal::position_after`].
     pub fn release(&self, pos: Position) {
-        let mut st = self.st.borrow_mut();
-        while st.units.front().is_some_and(|u| u.at != pos) {
-            let unit = st.units.pop_front().expect("it was looked at");
-            st.used -= unit.blocks;
-        }
+        self.st.borrow_mut().release(pos);
     }
 }
 
