@@ -165,6 +165,7 @@ This file describes what is built. It grows with each commit.
 - [54. Verus: one page becomes two, by `split`](#54-verus-one-page-becomes-two-by-split)
 - [55. Verus: a list of changes applied to a leaf, by `delta::apply`](#55-verus-a-list-of-changes-applied-to-a-leaf-by-deltaapply)
 - [56. TLA+: a model of the log ring](#56-tla-a-model-of-the-log-ring)
+- [57. Verus: the bitmap, proved whole](#57-verus-the-bitmap-proved-whole)
 
 ## 1. `io`: the device and the clock
 
@@ -4583,3 +4584,102 @@ where it was no longer, and panicked. Now it keeps the block of the pad unit.
 | What the caller must do | It opens only from a position that it holds, and syncs the device before it opens a log that a dead process left |
 | Two logs that start with the same unit | No two records are the same in the model. A log created over an old one with the same id and the same first unit would get the rest of the old one: `Config::id` asks for a new number each time |
 | Bad reads, errors, a crash during `Wal::create`, another log id | Not in this model. Its header lists all that is left out, and why |
+
+## 57. Verus: the bitmap, proved whole
+
+`src/tree/alloc.rs` says which pages are in use. A wrong bit there gives out
+a page that still holds data. Every function written in the file that ships
+has a contract, and `tests/proved.rs` keeps it so.
+
+The model of a map is the set of its pages in use. The model of `Changes`
+is the same set, seen through its base.
+
+| Function | Proved |
+|---|---|
+| `new` | No page is in use |
+| `set`, `clear`, `toggle` | Exactly the named pages change. `toggle` gives `false` for a run that ends outside the map, and changes nothing |
+| `alloc` | A free page of the map, which is in use then. `None` only if every page is in use |
+| `first_free` | A free page of the map. `None` only if every page in the words it was given is in use |
+| `is_set`, `free`, `pages`, `eq` | What the model says. Two maps are equal if they have the same size and the same words |
+| `to_bytes`, `byte_len`, `from_bytes` | `from_bytes` takes exactly the bytes of a map of that many pages, and gives the map with these words |
+| `mark`, `take_changed` | Each word that `set`, `clear`, `toggle` or `alloc` changed since the last call is in the list. `apply` notes nothing. `take_changed` gives these words as they are, and empties the list |
+| `run`, `unpack_run`, `runs_of` | A run reads back as it was packed. The runs cover exactly the bits that are set |
+| `Changes`: `word`, `set`, `clear`, `apply` | They do to the changed bitmap what the calls of the map do, and `apply` makes the base that bitmap |
+| `Changes::to_bytes`, `Changes::runs` | The bytes of the changed bitmap, and the runs of pages in which it differs from its base |
+
+Functions in the proof file use the contracts as the tree does. Three of
+them state what a checkpoint and a reopen rely on:
+
+```
+ checkpoint:  map --take_changed--> changes, on the saved bitmap = the map --apply--> saved = the map
+ whole:       map --to_bytes--> bytes --from_bytes--> the same map
+ change list: changes --runs--> runs, each one toggled in the base = the changed bitmap
+```
+
+| Function in the proof file | States |
+|---|---|
+| `changed_words_are_the_map` | The first line, with an `alloc` and a `clear` before it |
+| `bytes_give_the_map_back` | The second line, for every valid map |
+| `runs_turn_the_base_into_the_bitmap` | The third line, for one change list. `toggle` takes every run |
+
+How the proof goes:
+
+1. **The notes.** The invariant `inv` says that a word in the list is a word
+   of the map, and that a word with a mark is in the list. `notes_grow` says
+   that a change notes its word and drops no other. So `noted(map, saved)`,
+   every word that differs is in the list, stays true while the map changes.
+   Then the words of the list, put on `saved`, are the map.
+2. **The bytes.** `words_in` reads bytes as words, 8 bytes each. The last
+   word may have no bit past the last page: that is the one thing
+   `from_bytes` checks beside the length.
+3. **The runs.** `turned(runs, a)` says that page `a` is in an odd number of
+   the runs, which is what toggling them does. `runs_of` keeps for each page
+   that it has looked at: the packed runs and the open one turn the page over
+   exactly if its bit is set.
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each, one on each loop, and hint lines where a bit operation or a loop needs a lemma | `src/tree/alloc.rs` |
+| The model, the contracts, the lemmas | `src/tree/alloc/proof.rs` |
+| Trusted | Nothing new. As before: `u64::div_ceil` and `u64::to_le_bytes`, and what `vstd` says of `std` |
+
+What the caller must keep. Verus does not check it; the reasons are read
+from the code of `core.rs`:
+
+| Asked | Why it holds |
+|---|---|
+| `set` gets a free page of the map, `clear` a page in use | An `assert!` in each stops the program otherwise |
+| Every word in which the map differs from `saved` is noted when `take_changed` is called | A new tree starts with both empty and nothing noted. A load clears the notes and copies the map to `saved`. A checkpoint applies its changes to `saved` when it is done; what changed in the map since its freeze was noted then |
+| The changes are used with one base, from `take_changed` to `apply` | `saved` changes only in `ckpt_done`, and one checkpoint runs at a time |
+| `runs`: at most 2^48 pages | Nothing checks it but a `debug_assert!` in `run`. With pages of 4 KiB that is a device of 2^60 bytes |
+| `to_bytes`, `byte_len`: the bytes fit a `usize` | Always, with 64 bits |
+
+Not proved:
+
+- that the callers keep this;
+- that a reopen may toggle several change lists in any order. It reads the
+  newest first; toggling is an XOR, so the order does not count;
+- anything about the derived `Changes::default`, which only a checkpoint with
+  nothing to write uses;
+- that the list has each word once, and that the runs are in order and as
+  long as they can be.
+
+`diff` is test code.
+
+Test: a wrong body and a weaker contract are refused.
+
+| Mistake | Verus says |
+|---|---|
+| `mark` sets no mark, or does not list the word; `take_changed` does not empty the list | `postcondition not satisfied` |
+| `take_changed` leaves a mark, or takes another word | `invariant not satisfied at end of loop body` |
+| `eq` does not compare the number of pages | `postcondition not satisfied` |
+| `to_bytes` or `Changes::to_bytes` writes another word | `invariant not satisfied at end of loop body` |
+| `from_bytes` does not check the last word | `precondition not satisfied`, at a hint |
+| `from_bytes` refuses a last word with any bit set | `postcondition not satisfied` |
+| `runs_of` makes a run longer than an entry holds, or joins two runs over a gap | `invariant not satisfied at end of loop body` |
+| `runs_of` leaves out the last run | `postcondition not satisfied` |
+| `Changes::runs` takes the word itself, not what differs | `invariant not satisfied at end of loop body` |
+| The contract of `set` leaves out the notes | `postcondition not satisfied`, in `alloc` |
+| The contract of `from_bytes` says nothing about `None` | `assertion failed`, in `bytes_give_the_map_back` |
+| The contract of `runs` does not say that each run has only pages that differ | `assertion failed`, in `runs_turn_the_base_into_the_bitmap` |
+| `runs` does not ask for the limit of 2^48 pages | `assertion failed`, in `changed_bits` |
