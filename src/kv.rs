@@ -29,7 +29,7 @@
 
 use crate::io::{Clock, Device, Event, Geometry, Slice, crc32c};
 use crate::tree::{Batch, Cursor, Tree};
-use crate::wal::{Lsn, Position, Wal};
+use crate::wal::{Lsn, MAX_UNIT_BLOCKS, Position, Wal};
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::ControlFlow;
@@ -457,12 +457,26 @@ impl<D: Device + Clone> Store<D> {
         let tree_dev = Slice::new(dev.clone(), lay.tree.0, lay.tree.1).map_err(Error::Io)?;
         // before the first write: a `create` that is refused must leave an older store with its log
         Tree::check_create(tree_dev.clone(), tcfg)?;
-        // the log first: until its first block is cleared, an older log of the same id could be replayed
-        let wal = Wal::create(
-            Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?,
-            cfg.id,
-        )
-        .await?;
+        let log_dev = Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?;
+        Wal::check_create(log_dev.clone())?;
+        // an older superblock and its copy first: until they are gone, the older store must stay whole
+        let geo = log_dev.geometry();
+        for block in 0..SB_BLOCKS {
+            let zeroes = dev.alloc(geo.block_size as usize);
+            dev.write_at(block, zeroes).await.0.map_err(Error::Io)?;
+        }
+        dev.sync().await.map_err(Error::Io)?;
+        // until its first block is cleared, an older log of the same id could be replayed
+        let wal = Wal::create(log_dev.clone(), cfg.id).await?;
+        // the rest of the ring: no unit in it is older than this store. The first sync of the tree covers this.
+        // All writes as long as the largest unit, the last one over a part of the one before: a device that keeps used
+        // buffers by length then keeps only one, which such a unit can use again
+        let step = geo.max_transfer.min(MAX_UNIT_BLOCKS) as usize;
+        for block in (1..geo.blocks).step_by(step) {
+            let zeroes = log_dev.alloc(step * geo.block_size as usize);
+            let at = block.min(geo.blocks - step as u64);
+            log_dev.write_at(at, zeroes).await.0.map_err(Error::Io)?;
+        }
         let tree = Tree::create(tree_dev, tcfg).await?;
         // the first checkpoint says: nothing to replay
         tree.checkpoint(&encode_meta(0, Position::START)).await?;
@@ -490,6 +504,9 @@ impl<D: Device + Clone> Store<D> {
     /// Open the store on `dev` and recover it: the tree of the latest checkpoint, plus every log record after it.
     ///
     /// `replay` is called for each record that is applied again, in LSN order, with the payload its batch carried.
+    ///
+    /// If the root slot of the newest checkpoint is damaged, the checkpoint before it is used, as long as the log still
+    /// has every record after it. If not, this is [`Error::Corrupt`].
     ///
     /// The device is synced before the first read, so a power loss cannot take away what `open` found. An error of
     /// that sync is returned as [`Error::Io`]. The only write is the last step, and rare: it clears a unit of the log
@@ -546,6 +563,16 @@ impl<D: Device + Clone> Store<D> {
             }
         };
         let wal = Wal::open(log_dev, cfg.id, start, keep).await?;
+        // The newest checkpoint may be the one that is damaged. It released the log that the older one needs, and new
+        // units may lie there. A crash that tore a slot released nothing.
+        if tree.lone_slot()
+            && let Some(lsn) = wal.later_unit().await?
+        {
+            return Err(Error::Corrupt(format!(
+                "a root slot is damaged, and the replay from the other one ends at batch {}, but the log has a unit at {lsn}",
+                wal.last_lsn()
+            )));
+        }
         // new batches would get LSNs the checkpoint claims to hold, and the next open would skip them
         if ckpt > wal.last_lsn() {
             return Err(Error::Corrupt(format!(

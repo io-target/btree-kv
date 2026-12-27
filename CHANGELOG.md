@@ -12,11 +12,14 @@ The first release on crates.io.
 
 - `Store`: create and open on any `io::Device`; atomic batches of puts,
   deletes and range deletes; `commit` returns when the batch is durable.
+  `create` writes the whole log ring once.
 - Reads: `get`, `get_with` and `get_le_with` without a copy, and `scan`
   with a `ScanCursor` that can stop and go on.
 - Checkpoints beside commits, and recovery from the last checkpoint plus
-  the log. `open` syncs the device before it reads. Back-pressure instead
-  of a `Busy` error.
+  the log. `open` syncs the device before it reads. If the newest
+  checkpoint is damaged and the log no longer reaches back to the one
+  before it, `open` returns `Corrupt`. Back-pressure instead of a `Busy`
+  error.
 - Hooks: an opaque payload per batch, a replay hook at open, a
   checkpoint hook.
 - Devices: `io::file::FileDevice`, `sim::SimDevice` with faults and crashes

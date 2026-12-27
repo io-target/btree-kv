@@ -604,7 +604,8 @@ A checkpoint makes the tree as it is now the durable one.
 
 - **Root slot.** Checkpoint number `n` is written to slot `n & 1`. On open,
   the valid slot with the greater number wins. A torn or damaged slot
-  fails its checksum, and the other slot is used.
+  fails its checksum, and the other slot is used. `Tree::lone_slot` says
+  so to the store, which then looks at the log (section 10.4).
 - **Bitmap.** One bit per page: in use or free. It lives in memory. On
   the device it is a chain of pages with the whole bitmap, plus chains
   of **change lists**: what each checkpoint since then changed. The slot
@@ -691,6 +692,7 @@ record means.
 | `position_after(lsn)` | No | Where replay must start to deliver every record after `lsn` |
 | `release(position)` | No | Give the units before that position back to the ring |
 | `open(dev, id, start, f).await` | Yes | Replay from `start`: `f(lsn, bytes)` for each record, in order |
+| `later_unit().await` | Yes | Right after `open`: is there a unit of this log that is later than the end of the replay? Then a part of the log is gone (section 10.4) |
 | `create(dev, id).await` | Yes | An empty log on a device region. Its first block is written with zeroes and made durable (section 40) |
 | `check_room(len)` | No | Would a record of `len` bytes fit? `Full` or `TooLarge` if not. A commit asks this before it changes the tree |
 
@@ -770,6 +772,9 @@ log, and calls them.
 - A position taken while a unit is being written does not skip that unit.
 - Any flipped byte in the ring ends the replay early, with no panic and no
   wrong record.
+- After each crash of these tests, no unit is later than the end of the
+  replay. One is found if the place where the replay starts was written
+  over.
 - A byte that is wrong in one read only never ends the log: the open
   delivers every record or fails.
 
@@ -905,10 +910,45 @@ gets it back for every batch that is applied again, in LSN order. A
 caller keeps its own state (an allocator, say) in step with the tree this
 way.
 
+**A root slot that is not valid.** The tree is then that of the other
+slot. If the damaged slot was the newer one, its checkpoint released the
+log from the older start on, and new units may lie there:
+
+```
+ older checkpoint:   replay starts at S
+ newer checkpoint:   releases S and what follows; the ring wraps, new units go over S
+ its slot damaged:   replay from S ends too early
+```
+
+So `open` reads the part of the ring that the replay did not reach. A whole
+unit of this log there with a later LSN means that commits are missing:
+`Corrupt`.
+
+| State | Units after the end of the replay | `open` |
+|---|---|---|
+| A crash tore the slot | None: nothing was released, and one unit is written at a time | Opens |
+| The older slot is damaged | None | Opens |
+| The newer slot is damaged, the log from `S` is whole | None | Opens, with every commit. If a later checkpoint began and did not end, pages of the older tree can be written over: their checksums then give `Corrupt`, at `open` or at a read |
+| The newer slot is damaged, the log was written over | The newest ones | `Corrupt` |
+
+The replay can deliver some units and still end too early: a pad unit takes
+the rest of the ring but writes only its first block. So the whole rest is
+read, and not only the place where the replay ended.
+
+If the replay ended at a unit that the ring had no room for, it went once
+round the ring. A later unit would have written over one that was just read,
+so nothing is missing, and the ring is not searched.
+
+The search cannot follow the chain. It skips the inside of a whole older
+unit, but a value that holds the bytes of a whole unit with this log id, in
+a unit that was partly written over or that a crash tore, is taken for a
+unit. Then a store with a slot that is not valid is refused, although
+nothing is lost.
+
 The **store id** in the configuration must be new for every format. It
 is the log id, so the log of an earlier store on the same device is never
-replayed. `create` also clears the first block of the log, which guards
-against an earlier store with the same id (section 40).
+replayed. `create` also clears the ring, which guards against an earlier
+store with the same id (section 40).
 
 ### 10.5 Tests
 
@@ -919,6 +959,9 @@ against an earlier store with the same id (section 40).
 - Five tasks commit while another makes checkpoints, for several seeds:
   the store, and the store after a restart, equal a model that applied
   the batches in LSN order.
+- A damaged newest slot: every commit is there while the log is whole, and
+  `open` fails once the log was written over, also if the replay finds a
+  unit. A damaged older slot does no harm.
 - A commit that finds the log full waits for a checkpoint and does not
   fail (section 15.2). Only a batch larger than the log can ever hold is
   refused, and it changes nothing.
@@ -3355,16 +3398,20 @@ likely.
 
 | Step of `Store::create` | Now |
 |---|---|
-| 0. The checks | `Tree::check_create` refuses a bad `Config` or device before the first write, so an older store keeps its log |
-| 1. The log | `Wal::create` writes block 0 of the ring with zeroes and syncs |
+| 0. The checks | `Tree::check_create` and `Wal::check_create` refuse a bad `Config` or device before the first write, so an older store stays whole |
+| 1. An older superblock | Block 0 and its copy are written with zeroes, then a sync. A crash before that leaves the older store as it was. After it there is no store until step 3 |
+| 1a. The log | `Wal::create` writes block 0 of the ring with zeroes and syncs |
+| 1b. The rest of the ring | Written with zeroes; the first sync of the tree covers that |
 | 2. The tree | Its first checkpoint, then the store's: "nothing to replay" |
 | 3. The superblock | Its copy, then block 0, each with a sync |
 
-Block 0 is the only one to clear. Every later unit must carry the
-checksum of the unit before it, and a unit of the old log does not
+For replay, block 0 is the only one to clear. Every later unit must carry
+the checksum of the unit before it, and a unit of the old log does not
 carry the checksum of a unit of the new one. The `id` stays: it is a
 second guard, and the one that tells logs apart in the middle of the
-ring.
+ring. The rest of the ring is cleared for the search after a damaged root
+slot (section 10.4), which does not follow the chain: an old unit would
+look like a lost one.
 
 ### 40.2 A log that a smaller cache cannot replay
 

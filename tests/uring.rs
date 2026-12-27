@@ -3,6 +3,7 @@
 #![cfg(all(feature = "uring", target_os = "linux"))]
 #![forbid(unsafe_code)]
 
+use btree_kv::io::Device;
 use btree_kv::sim::Rng;
 use btree_kv::uring::{Durability, Options, UringDevice};
 use btree_kv::{Config, ScanCursor, Store};
@@ -107,4 +108,22 @@ fn the_store_runs(name: &str, opts: Options) {
     block_on(&dev, s.scan(&mut ScanCursor::new(b"", None), all)).unwrap();
     assert_eq!(got, model);
     assert_eq!(block_on(&dev, s.check()), Ok(model.len()));
+}
+
+#[test]
+fn a_new_store_has_taken_one_log_unit_of_the_arena() {
+    let tmp = Temp::new("create-arena");
+    let opts = Options {
+        arena: 1152 << 10,
+        ..Options::default()
+    };
+    let dev = Rc::new(UringDevice::create_with(&tmp.0, 4096, 1 << 14, opts).unwrap());
+    drop(block_on(&dev, Store::create(dev.clone(), Config::default())).unwrap());
+    let before = dev.fixed_requests();
+    // the largest unit, 64 blocks, uses that piece again, and most of the 288 blocks of the arena are still free
+    for blocks in [64, 200] {
+        block_on(&dev, dev.read_at(0, dev.alloc(blocks * 4096))).0.unwrap();
+    }
+    let fixed = if dev.arena_registered() { 2 } else { 0 };
+    assert_eq!(dev.fixed_requests() - before, fixed);
 }

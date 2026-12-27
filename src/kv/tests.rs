@@ -317,6 +317,61 @@ fn a_store_created_again_with_the_same_id_has_nothing_of_the_old_one() {
     assert_eq!((s.last_lsn(), block_on(s.get(b"old"))), (0, Ok(None)));
 }
 
+fn assert_ring_is_clear(d: &Dev) {
+    let (at, blocks) = Layout::of(d.geometry(), CFG).unwrap().log;
+    for block in at..at + blocks {
+        let (r, b) = block_on(d.read_at(block, d.alloc(512)));
+        r.unwrap();
+        assert!(b.iter().all(|&x| x == 0), "block {block}");
+    }
+}
+
+#[test]
+fn a_store_created_again_has_no_unit_of_the_old_log_in_its_ring() {
+    let d = dev(1);
+    let s = create(&d);
+    for n in 1..=20 {
+        let mut b = s.batch(&[]);
+        b.put(b"old", &[1; 600]);
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+    }
+    drop(s);
+    drop(create(&d));
+    assert_ring_is_clear(&d);
+}
+
+#[test]
+fn a_create_that_a_crash_ends_leaves_the_old_store_a_new_one_or_none() {
+    let mut none = 0;
+    // the log of the old store starts at the first block of the ring, or after a checkpoint
+    for (nth, checkpoint) in (1..200).flat_map(|nth| [(nth, 0), (nth, 20)]) {
+        let d = dev(nth);
+        let s = create(&d);
+        for n in 1..=40 {
+            let mut b = s.batch(&[]);
+            b.put(&key(n), &[1; 600]);
+            assert_eq!(block_on(s.commit(b)), Ok(n));
+            if n == checkpoint {
+                block_on(s.checkpoint()).unwrap();
+            }
+        }
+        drop(s);
+        d.crash_at_write(nth);
+        if block_on(Store::create(d.clone(), CFG)).is_ok() {
+            break;
+        }
+        let d = Rc::new(d.restart());
+        match block_on(Store::open(d.clone(), CFG, |_, _| {})) {
+            // only the superblock in block 0 was missing: the copy is there, so all the rest is
+            Ok(s) if s.last_lsn() == 0 => assert_ring_is_clear(&d),
+            Ok(s) => assert_eq!((s.last_lsn(), block_on(s.check())), (40, Ok(40)), "write {nth}"),
+            Err(Error::NotAStore(_)) => none += 1,
+            Err(e) => panic!("write {nth}: {e}"),
+        }
+    }
+    assert!(none > 10, "{none}");
+}
+
 #[test]
 fn a_log_that_a_smaller_cache_cannot_replay_is_a_bad_configuration() {
     let d = dev(1);
@@ -506,7 +561,7 @@ fn create_refuses_a_device_that_transfers_no_blocks() {
 }
 
 #[test]
-fn a_create_that_the_tree_refuses_keeps_the_log_of_the_old_store() {
+fn a_create_that_is_refused_keeps_the_old_store() {
     let mut d = dev(1);
     let s = create(&d);
     let mut b = s.batch(&[]);
@@ -524,7 +579,15 @@ fn a_create_that_the_tree_refuses_keeps_the_log_of_the_old_store() {
         log_blocks: (1 << 17) - SB_BLOCKS - 7 * 8,
         ..CFG
     };
-    for (cfg, max_transfer) in [(small_cache, 256), (large_page, 256), (large_log, 256), (CFG, 4)] {
+    let small_log = Config { log_blocks: 100, ..CFG };
+    let refused = [
+        (small_cache, 256),
+        (large_page, 256),
+        (large_log, 256),
+        (small_log, 256),
+        (CFG, 4),
+    ];
+    for (cfg, max_transfer) in refused {
         Rc::get_mut(&mut d).unwrap().sim.geo.max_transfer = max_transfer;
         let r = block_on(Store::create(d.clone(), cfg));
         assert!(matches!(r, Err(Error::BadConfig(_) | Error::NoSpace)), "{:?}", r.err());
@@ -1226,4 +1289,106 @@ fn open_fails_if_its_sync_fails() {
     d.syncs_left.set(0);
     let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
     assert!(matches!(r, Err(Error::Io(crate::io::Error::Dead))));
+}
+
+// ---------------------------------------------------------------- a damaged root slot
+
+/// Commit the keys `1..=total`, one a commit, with a checkpoint after each LSN in `checkpoints`. From commit `large` on,
+/// a commit has four values and not one.
+fn numbered(d: &Dev, cfg: Config, checkpoints: &[u64], total: u64, large: u64) {
+    let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+    for n in 1..=total {
+        let mut b = s.batch(&[]);
+        for i in 0..if n < large { 1 } else { 4 } {
+            b.put(&key(1000 * i + n), &[n as u8; 600]);
+        }
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+        if checkpoints.contains(&n) {
+            block_on(s.checkpoint()).unwrap();
+        }
+    }
+    assert_eq!(s.checkpointed_lsn(), *checkpoints.last().unwrap());
+}
+
+/// Damage the root slot of the newest checkpoint, or the one of the checkpoint before it.
+fn damage_slot(d: &Dev, cfg: Config, newest: bool) {
+    let tree = Layout::of(d.geometry(), cfg).unwrap().tree.0;
+    let slots = [tree, tree + cfg.page_size as u64 / 512];
+    let seq = slots.map(|at| {
+        let (r, b) = block_on(d.read_at(at, d.alloc(512)));
+        r.unwrap();
+        u64_at(&b, 16)
+    });
+    d.flip_byte(slots[usize::from((seq[1] > seq[0]) == newest)], 50);
+}
+
+const SMALL_LOG: Config = Config { log_blocks: 256, ..CFG };
+
+#[test]
+fn a_damaged_newest_slot_after_the_log_wrapped_is_an_error() {
+    let d = dev(29);
+    numbered(&d, SMALL_LOG, &[60, 100], 200, u64::MAX);
+    damage_slot(&d, SMALL_LOG, true);
+    let r = block_on(Store::open(d, SMALL_LOG, |_, _| {}));
+    assert!(matches!(r, Err(Error::Corrupt(_))), "{:?}", r.map(|s| s.last_lsn()));
+}
+
+/// The new units need a pad unit, which writes only its first block. So the unit where replay starts is still there,
+/// and what is lost comes after it.
+#[test]
+fn a_damaged_newest_slot_is_an_error_also_if_the_replay_finds_a_unit() {
+    let d = dev(29);
+    numbered(&d, SMALL_LOG, &[50, 127, 147], 191, 148);
+    damage_slot(&d, SMALL_LOG, true);
+    let r = block_on(Store::open(d, SMALL_LOG, |_, _| {}));
+    assert!(matches!(r, Err(Error::Corrupt(_))), "{:?}", r.map(|s| s.last_lsn()));
+}
+
+#[test]
+fn a_damaged_newest_slot_loses_nothing_while_the_log_is_whole() {
+    let d = dev(29);
+    numbered(&d, CFG, &[60, 100], 200, u64::MAX);
+    damage_slot(&d, CFG, true);
+    let s = open(&d);
+    assert_eq!((s.checkpointed_lsn(), s.last_lsn()), (60, 200));
+    assert_eq!(block_on(s.check()), Ok(200));
+}
+
+#[test]
+fn a_damaged_older_slot_does_no_harm() {
+    let d = dev(29);
+    numbered(&d, SMALL_LOG, &[60, 100], 200, u64::MAX);
+    damage_slot(&d, SMALL_LOG, false);
+    let s = block_on(Store::open(d, SMALL_LOG, |_, _| {})).unwrap();
+    assert_eq!((s.checkpointed_lsn(), s.last_lsn()), (100, 200));
+    assert_eq!(block_on(s.check()), Ok(200));
+}
+
+/// A crash that tears the slot of a checkpoint is like this too: the slot that is left has its whole log.
+#[test]
+fn a_damaged_older_slot_after_a_crash_keeps_every_acknowledged_commit() {
+    for nth in 1.. {
+        let Some((after, states, acked)) = crash_run(nth) else {
+            break;
+        };
+        let d = Rc::new(Taped::new(after.sim.restart()));
+        damage_slot(&d, CFG, false);
+        let s = block_on(Store::open(d, CFG, |_, _| {})).unwrap();
+        let m = s.last_lsn() as usize;
+        assert!(
+            m >= acked && m <= acked + 1,
+            "write {nth}: {acked} acknowledged, {m} recovered"
+        );
+        assert_same(&s, &states[m]);
+    }
+}
+
+#[test]
+fn units_of_an_older_store_with_the_same_id_do_not_make_a_damaged_slot_an_error() {
+    let d = dev(29);
+    numbered(&d, SMALL_LOG, &[60, 100], 200, u64::MAX);
+    numbered(&d, SMALL_LOG, &[2, 4], 6, u64::MAX);
+    damage_slot(&d, SMALL_LOG, true);
+    let s = block_on(Store::open(d, SMALL_LOG, |_, _| {})).unwrap();
+    assert_eq!((s.checkpointed_lsn(), s.last_lsn()), (2, 6));
 }
