@@ -1617,6 +1617,11 @@ impl<D: Device> Core<D> {
     }
 
     /// A root with one child is not needed: the child becomes the root.
+    ///
+    /// Only a page in memory that is what the root names does. A damaged entry can name a page that is given up, or one
+    /// of the bitmap, which the next checkpoint may give up: with that as the root, the tree could not be opened again.
+    /// For a good child that is not in memory, or whose buffer is out for a write, the root stays until the next unlink
+    /// or merge.
     fn collapse_root(&mut self) {
         while self.height > 1 {
             let Ok(root) = self.resident(self.root, self.height - 1) else {
@@ -1625,7 +1630,11 @@ impl<D: Device> Core<D> {
             if page::nslots(self.buf(root)) != 1 {
                 break;
             }
-            self.root = page::child(self.buf(root), 0);
+            let child = page::child(self.buf(root), 0);
+            if self.resident(child, self.height - 2).is_err() {
+                break;
+            }
+            self.root = child;
             self.drop_page(root);
             self.height -= 1;
         }

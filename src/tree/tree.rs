@@ -2300,6 +2300,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_damaged_entry_left_alone_in_the_root_does_not_become_the_root() {
+        // the damaged entry names the leaf of the last entry, which the batch below gives up, or a page of the bitmap,
+        // which the checkpoint after it gives up
+        for (names_leaf, checkpoints) in [(true, 0), (false, 2)] {
+            let mut t = tree();
+            for n in 0..100 {
+                t.put(&key(n, 8), &[0; 300]).unwrap();
+            }
+            let mut t = t.reopen();
+            // with two more, the change lists are so long that the one after the batch writes the bitmap whole
+            for v in 0..checkpoints {
+                t.put(&key(50, 8), &[v; 300]).unwrap();
+                t.0.core.borrow_mut().write_whole();
+                t.flush();
+            }
+            assert_eq!(t.check(), Ok(100));
+            // the leaf of the last entry is dirty, so the damaged entry can name it without its checksum
+            t.del(&key(99, 8));
+            let bitmap = t.0.core.borrow().bitmap_pages().0[0];
+            let second = {
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                let last = page::child(root, page::nslots(root) - 1);
+                page::set_child(
+                    root,
+                    0,
+                    if names_leaf {
+                        last
+                    } else {
+                        ChildRef { addr: bitmap, crc: 0 }
+                    },
+                );
+                String::from_utf8_lossy(&page::key(root, 1)).parse::<u64>().unwrap()
+            };
+            let mut b = Batch::new();
+            for n in second..99 {
+                b.del(&key(n, 8));
+            }
+            t.apply(&b).unwrap();
+            let mut t = t.reopen();
+            assert_eq!(t.height(), 2);
+            let whole = t.0.core.borrow().bitmap_pages().0 != [bitmap];
+            assert!(names_leaf || whole, "the checkpoint gave up the page of the bitmap");
+            let bad = block_on(t.0.get(&key(0, 8)));
+            assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+            let bad = t.put(&key(0, 8), b"v");
+            assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_root_whose_last_child_is_not_in_memory_goes_with_the_next_merge_or_unlink() {
+        let mut t = tree();
+        for n in 0..100 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        let second = {
+            t.get(&key(0, 8));
+            let mut core = t.0.core.borrow_mut();
+            String::from_utf8_lossy(&page::key(core.root_page_mut(), 1))
+                .parse::<u64>()
+                .unwrap()
+        };
+        t.0.evict_clean();
+        let mut b = Batch::new();
+        for n in second..100 {
+            b.del(&key(n, 8));
+        }
+        t.apply(&b).unwrap();
+        assert_eq!(t.height(), 2, "the first leaf was not read");
+        assert_eq!(t.check(), Ok(second as usize));
+        // the tree grows and shrinks again
+        for n in second..100 {
+            t.put(&key(n, 8), &[1; 300]).unwrap();
+        }
+        assert_eq!(t.check(), Ok(100));
+        t.apply(&b).unwrap();
+        assert_eq!(t.height(), 1);
+        assert_eq!(t.check(), Ok(second as usize));
+    }
+
+    #[test]
     fn a_chain_that_names_an_interior_page_is_an_error_not_a_panic() {
         let (mut t, model) = filled(3000, &mut Rng::new(35));
         let mut t = t.reopen();

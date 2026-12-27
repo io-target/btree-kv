@@ -314,12 +314,18 @@ uses the CRC instructions of the CPU (section 31.1).
 | `get_with(key, f)` | Descend to the leaf, binary search, call `f` with the value in place. `get` returns a copy |
 | `put` | Descend and remember the path. Replace or insert in the leaf. If it does not fit: split the leaf, insert, and add the new page to the parent, which may split too. A split root gets a new root above it |
 | `del` | Remove the entry. If the leaf is now empty it is unlinked afterwards, in `finish` |
-| `finish` | Unlink empty leaves from their parents, and parents that become empty. A root with one child is dropped. A tree with no keys is one empty leaf. It also tries to merge thin leaves (section 14) |
+| `finish` | Unlink empty leaves from their parents, and parents that become empty. A root with one child in memory is dropped. A tree with no keys is one empty leaf. It also tries to merge thin leaves (section 14) |
 
 Why unlinking waits for `finish`: removing a page changes where keys are
 routed. Doing it after the change, not inside it, means the way to a key
 does not move while a change is applied. This matters once a batch
 applies several operations in one step.
+
+A root with one child is dropped only if the child is in memory and is
+the page that the root names. A damaged entry can name a page that is
+given up, or one of the bitmap, which a checkpoint may give up: with
+that as the root, the tree could not be opened again. A good child that is not in memory
+is not read for this: the root stays until the next unlink or merge.
 
 `Tree::check` walks the whole tree: levels count down to the leaves, keys
 are in order across the tree and inside the range their parent gives
@@ -1118,7 +1124,7 @@ neighbour.
 The left page takes the entries; the right page and its entry in the
 parent go. Keys of the right page are then routed to the left one, since
 its separator is the nearest one below them. A root left with one child
-is dropped.
+is dropped, by the rule of `finish` (section 3).
 
 The range matters if an interior page is wrong: it can name a good leaf
 in the wrong place. If the two were joined, the keys would be out of
