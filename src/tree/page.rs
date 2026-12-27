@@ -725,14 +725,20 @@ pub fn split_point(p: &[u8], k: &[u8]) -> usize {
 
 /// Move the entries of `left` from index `at` on into the empty page `right`. Then each page gets the longest prefix
 /// its keys share.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::split_pre(old(left)@, old(right)@, at) ensures proof::split_post(old(left)@, old(right)@, final(left)@, final(right)@, at)))]
 pub fn split(left: &mut [u8], right: &mut [u8], at: usize) {
     let (n, q) = (nslots(left), prefix_len(left));
     debug_assert!(nslots(right) == 0 && prefix_len(right) == 0 && kind(left) == kind(right));
     // with the same prefix the entries move as they are
     right[field::PREFIX_LEN] = q as u8;
     right[HDR..HDR + q].copy_from_slice(&left[HDR..HDR + q]);
+    #[cfg(feature = "verify")]
+    proof!(proof::split_begins(left@, old(right)@, right@, at));
     let mut moved = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant proof::moving(vstd::prelude::old(left)@, left@, vstd::prelude::old(right)@, right@, at, n, moved, i)))]
     for i in at..n {
+        #[cfg(feature = "verify")]
+        proof!(proof::moves_one(left@, vstd::prelude::old(right)@, right@, at, n, moved, i));
         let off = slot(left, i);
         let len = entry_len(left, off);
         let to = open_entry(right, i - at, len).expect("an empty page takes what a page held");
@@ -741,6 +747,8 @@ pub fn split(left: &mut [u8], right: &mut [u8], at: usize) {
     }
     put_u16(left, field::NSLOTS, at);
     put_u16(left, field::HOLES, holes(left) + moved);
+    #[cfg(feature = "verify")]
+    proof!(proof::halves(old(left)@, old(right)@, left@, right@, at, n, moved));
     tidy(left);
     tidy(right);
 }
