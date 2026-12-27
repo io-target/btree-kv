@@ -279,8 +279,8 @@ pub(crate) struct Core<D: Device> {
     plan_leaf: Vec<u32>,
     /// Scratch for [`Core::entry_changes`], so that an entry is allocated once, at its size.
     scratch: Vec<u8>,
-    /// Keys whose delete left an empty leaf; [`Core::finish`] removes those leaves.
-    emptied: Vec<Vec<u8>>,
+    /// Keys whose delete left an empty leaf, each with the frame of that leaf; [`Core::finish`] removes those leaves.
+    emptied: Vec<(Vec<u8>, u32)>,
     /// Keys whose delete left a leaf under a third full; [`Core::finish`] tries to merge those leaves.
     thinned: Vec<Vec<u8>>,
 }
@@ -1231,7 +1231,7 @@ impl<D: Device> Core<D> {
             }
             if to > from && page::nslots(self.buf(f)) == 0 && self.height > 1 {
                 // `finish` finds this leaf again on the way to `a` or to `b`
-                self.emptied.push(if low { a.to_vec() } else { b.to_vec() });
+                self.emptied.push((if low { a.to_vec() } else { b.to_vec() }, f));
             } else if to > from && self.height > 1 {
                 self.thinned.push(if low { a.to_vec() } else { b.to_vec() });
             }
@@ -1458,7 +1458,7 @@ impl<D: Device> Core<D> {
             return;
         }
         if left == 0 {
-            self.emptied.push(key.to_vec());
+            self.emptied.push((key.to_vec(), leaf));
         } else if used < Self::thin(self.psz) {
             self.thinned.push(key.to_vec());
         }
@@ -1482,11 +1482,16 @@ impl<D: Device> Core<D> {
     ///
     /// It runs after the change and not inside it, so that the way to a key does not move while a change is applied.
     fn finish(&mut self) {
-        while let Some(key) = self.emptied.pop() {
+        while let Some((key, of)) = self.emptied.pop() {
             // Another key of the same leaf may have unlinked it already. This key then leads to another leaf, which the
             // prepare phase did not ask for: if the way there ends at a page not in memory, or a bad one, there is
             // nothing to do.
             let Ok(leaf) = self.locate(&key) else { continue };
+            // Nor if it leads to another leaf, even an empty one: a wrong parent can name that one here, and only its
+            // own key leads to its true entry. No frame is used again before the last leaf is unlinked.
+            if leaf != of {
+                continue;
+            }
             // a put may have filled the leaf again
             if page::nslots(self.buf(leaf)) == 0 && self.height > 1 {
                 self.unlink(leaf);
