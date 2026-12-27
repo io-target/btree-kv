@@ -1801,7 +1801,7 @@ pub(crate) mod tests {
         // the last entry but one of the first page of `level` is damaged: it names the page of entry 1 of the second
         // one; the range goes from the last entry of the first page to the end of the second one, or to the third one
         for (level, to_next) in [(1, false), (1, true), (2, false), (2, true)] {
-            for state in ["clean", "dirty", "emptied"] {
+            for state in ["clean", "dirty", "emptied", "behind"] {
                 let at = format!("{level} {to_next} {state}");
                 let mut t = tree();
                 for n in 0..700 {
@@ -1820,13 +1820,19 @@ pub(crate) mod tests {
                     let last = (0..700).map(|n| key(n, 500)).rfind(|k| *k < to).unwrap();
                     to = [last, vec![0]].concat();
                 }
-                if ["dirty", "emptied"].contains(&state) {
+                if state != "clean" {
                     t.put(&good, &[0; 300]).unwrap();
                 }
                 {
                     let mut core = t.0.core.borrow_mut();
                     let named = page::child(core.page_mut(second), 1);
                     page::set_child(core.page_mut(first), n - 2, named);
+                    if state == "behind" {
+                        // the page before it is not in memory, so that one waits for a read
+                        let before = page::child(core.page_mut(second), 0);
+                        let f = core.clean_pages(level - 1).iter().find(|p| p.1 == before).unwrap().0;
+                        core.evict(f);
+                    }
                 }
                 let mut b = Batch::new();
                 if state == "emptied" {
