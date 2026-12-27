@@ -1097,12 +1097,17 @@ neighbour.
 | A leaf is thin when its entries use less than | a third of a page |
 | It is joined with | the neighbour before or after it under the same parent |
 | Only if that neighbour is | in memory, and both fit in 65 % of a page |
+| Only if both leaves are | in the range that their parent gives them |
 | Otherwise | nothing happens: no page is read for a merge |
 
 The left page takes the entries; the right page and its entry in the
 parent go. Keys of the right page are then routed to the left one, since
 its separator is the nearest one below them. A root left with one child
 is dropped.
+
+The range matters if an interior page is wrong: it can name a good leaf
+in the wrong place. If the two were joined, the keys would be out of
+order, or where no read finds them.
 
 It is best effort by design: a thin leaf whose neighbours are not in
 memory stays thin. In a test, deleting four of every five keys, spread

@@ -2029,6 +2029,109 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_neighbour_in_the_wrong_place_is_not_merged() {
+        // the entry after the thin leaf, or before it, names the first leaf of the tree, or the last one
+        for (entry, of_last) in [(3, false), (3, true), (1, false), (1, true)] {
+            let mut t = tree();
+            for n in 0..2000 {
+                t.put(&key(n, 8), &[0; 10]).unwrap();
+            }
+            let mut t = t.reopen();
+            assert_eq!(t.check(), Ok(2000));
+            let bounds: Vec<u64> = {
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                let sep = |i| String::from_utf8_lossy(&page::key(root, i)).parse().unwrap();
+                (1..page::nslots(root)).map(sep).collect()
+            };
+            // the first leaf, the one of entry 3 and the last one keep four keys, with larger values
+            let (second, last) = (bounds[0], *bounds.last().unwrap());
+            for (from, to) in [(0, second), (bounds[2], bounds[3]), (last, 2000)] {
+                for n in (from..to).rev() {
+                    if n < from + 4 {
+                        t.put(&key(n, 8), &[1; 300]).unwrap();
+                    } else {
+                        t.del(&key(n, 8));
+                    }
+                }
+            }
+            let mut t = t.reopen();
+            t.check().unwrap();
+            {
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                assert!(bounds.len() > 4);
+                assert_eq!((page::level(root), page::nslots(root)), (1, bounds.len() + 1));
+                let wrong = page::child(root, if of_last { bounds.len() } else { 0 });
+                page::set_child(root, entry, wrong);
+            }
+            // the leaf of entry 2 gets thin
+            let (from, to) = (bounds[1], bounds[2]);
+            let mut model = Model::new();
+            for n in from..to {
+                if n < from + 40 {
+                    model.insert(key(n, 8), vec![0; 10]);
+                } else {
+                    t.del(&key(n, 8));
+                }
+            }
+            // a wrong neighbour before the leaf does not keep it from a merge with the good one after it
+            let entries = page::nslots(t.0.core.borrow_mut().root_page_mut());
+            assert_eq!(entries, bounds.len() + 1 - usize::from(entry == 1), "{entry} {of_last}");
+            let mut rng = Rng::new(112);
+            for _ in 0..2000 {
+                let (k, v) = (key(from + rng.below(to - from), 8), rng.bytes_below(60));
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            for (k, v) in &model {
+                assert_eq!(t.get(k).as_ref(), Some(v), "{entry} {of_last}");
+            }
+            let wrong = if of_last { last } else { 0 };
+            for n in wrong..wrong + 4 {
+                assert_eq!(t.get(&key(n, 8)), Some(vec![1; 300]), "{entry} {of_last}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_leaf_in_the_wrong_place_is_not_merged() {
+        let mut t = tree();
+        for n in 0..100 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        t.check().unwrap();
+        let key_of = |t: &T, i| {
+            let mut core = t.0.core.borrow_mut();
+            String::from_utf8_lossy(&page::key(core.root_page_mut(), i))
+                .parse::<u64>()
+                .unwrap()
+        };
+        let [second, third, fourth, sixth, seventh] = [1, 2, 3, 5, 6].map(|i| key_of(&t, i));
+        // the first leaf has room for a merge, and the sixth is thin and dirty
+        for n in (2..second).chain(sixth + 2..seventh) {
+            t.del(&key(n, 8));
+        }
+        {
+            // the second entry names an address that was free, and that the sixth leaf got since
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            page::set_child(root, 1, page::child(root, 5));
+        }
+        // the third leaf gets thin and then empty: its keys now lead to the second entry
+        let mut b = Batch::new();
+        for n in third..fourth {
+            b.del(&key(n, 8));
+        }
+        t.apply(&b).unwrap();
+        for n in [0, 1, sixth, sixth + 1] {
+            let got = block_on(t.0.get(&key(n, 8)));
+            assert_eq!(got, Ok(Some(vec![0; 300])), "{n}");
+        }
+    }
+
+    #[test]
     fn a_chain_that_names_an_interior_page_is_an_error_not_a_panic() {
         let (mut t, model) = filled(3000, &mut Rng::new(35));
         let mut t = t.reopen();
