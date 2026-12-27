@@ -453,8 +453,9 @@ one that belongs to another entry. Two checks look for this:
 | The page lies in the range its parent gives it | Before a batch changes anything, and in every scan step. A `get` or `get_le` checks only when the key is below or above all keys of the leaf: a key in the leaf, or between two of its keys, belongs to it. If `get_le` goes on to the leaf before, that one is checked too |
 
 A page that fails is `Corrupt` too. The ranges are those of the parent as it
-is now: when a range delete removes the entries beside a damaged one, its
-range grows, and the wrong page can then lie in it.
+is now: when a delete removes the entries beside a damaged one, its range
+grows, and the wrong page can then lie in it. A range delete looks for the
+most likely case and gives up that page (section 13.2).
 
 ### 6.3 Shadow addresses
 
@@ -1052,6 +1053,9 @@ So a range delete reads at most two paths, however many keys it removes.
 In a test, removing 8000 of 9000 keys from a cold tree reads no more than
 `2 * height` pages.
 
+Only in a damaged tree it can read more: a page that both an entry inside
+the range and one that stays in the same parent name (section 13.2).
+
 ### 13.2 Giving the pages back: the dead list
 
 An unlinked subtree still holds device pages. `reap` goes through the
@@ -1079,17 +1083,42 @@ If a dead interior page is damaged, or is not the page the dead entry
 names, it leaks with what lies below it. `Tree::leaked` counts such
 subtrees; the tree works on.
 
-A damaged page can name a page of the living tree, and then die. `reap`
-leaves such a page alone where it can tell without a read of that page:
+A damaged page can name a page of the living tree, and then die. Such
+a page is left alone where that can be told without a read of each dead
+leaf:
 
 | The dead entry names | What happens |
 |---|---|
 | The root of the tree, not in memory | It stays: the tree knows its address |
 | An address that is not in use, a root slot, or a page of the bitmap, the change lists or the deltas | Nothing: it is no page to give up |
-| A page that an entry which stays in the same parent names too | It does not join the dead list |
+| A page that an entry which stays in the same parent names too | If it is not in memory and both name the same version, it is read first. Its last key, followed from the root, leads to its good entry. If that is the dead entry, the page is given up at once. If it is another one, in this parent or in another, the page does not join the dead list |
 | A page in memory of another level, or one that the tree, followed to the first key of the page, still names | It stays. Pages missing on that way are read first; if one cannot be read, the page is given up: nothing can reach it while that page is unreadable |
 
-One case is left. A leaf entry can name a page that is not in memory and
+The last row but one also keeps damage from being hidden. If the page
+stayed because the damaged entry names it, the range of that entry could
+grow over it when the leaves beside the range get empty. A read would then
+miss the keys that are lost, and find deleted ones. Now the damaged entry
+is left with an address not in use, which is `Corrupt`.
+
+The batch is not refused for such a page: that would depend on the
+addresses that pages have, and a replay of the log gives out other ones.
+Nor is it if the page is damaged on the device, because it passes with the
+page in memory. The page then stays, at most as a leak, and a read through
+the damaged entry fails too. Only an I/O error of the read is one for the
+batch. If the page is not in memory and the two name different versions, it
+stays unread: a read through the damaged entry finds the wrong checksum.
+The pages read count as misses of the batch, so with a cold cache very many
+of them can make it `BatchTooLarge`.
+
+Three such cases can still be missed:
+
+- The two entries are in different parents.
+- The good entry is damaged too, for example because two have changed
+  places.
+- The page is an interior page with one entry. Its only separator may lie
+  outside its range, so it does not tell which entry is the good one.
+
+One more case is left. A leaf entry can name a page that is not in memory and
 that another parent names. Only a read of every dead leaf would show it,
 so the page is given up. A read through the living tree is then `Corrupt`,
 until the address is used again: a parent does not hold the checksum of a
