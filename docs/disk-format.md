@@ -92,7 +92,7 @@ log units and lies outside the tree area.
 |---|---|---|---|---|---|---|---|
 | 2.2 | `ChildRef` | A reference: the address of a page and the checksum it must have | Inside pages and the root slot | 12 bytes | none | `tree/page.rs` | With what holds it |
 | 3 | Superblock | Says that the device is a store, and how it was made | Blocks 0 and 1 | 128 bytes in 1 block, twice | `BTKV` | `kv.rs` | Once, at create |
-| 4 | Log unit | One write to the log ring: the batches that were committed together | Log ring | 1 to 64 blocks | `BTWU` | `wal.rs` | At each commit group |
+| 4 | Log unit | One write to the log ring: the batches that were committed together | Log ring | 1 to 64 blocks | `BTWU` | `wal/ring.rs` | At each commit group |
 | 4.2 | Position | Where replay starts in the log | In the meta of the root slot | 20 bytes | none | `wal.rs` | With the root slot |
 | 4.3 | Batch | The operations of one commit | Inside a log record | Variable | none | `tree/batch.rs` | With its unit |
 | 5.1 | Root slot | The entry point of a checkpoint. Two exist; the valid one with the greater number wins | Tree area, page 0 and 1 | 1 page | `BTRS` | `tree/meta.rs` | Last write of a checkpoint |
