@@ -1369,14 +1369,15 @@ impl<D: Device> Core<D> {
         let at = page::split_point(self.buf(leaf), key);
         let right = self.split_page(leaf, at);
         // The key lies between the two pages if the split was at its place. Then it may go to either, and it goes to
-        // the one with more room: the right one becomes its page, and the separator is the key itself.
+        // the one with more room: the right one becomes its page, and the separator is the key itself. The room is
+        // counted for this key, because a page that is small thanks to a long prefix grows if the key cuts it.
         let (l, r) = (self.buf(leaf), self.buf(right));
         let first = (page::nslots(r) > 0).then(|| page::key(r, 0).into_owned());
         let above_left = page::nslots(l) == 0 || page::key(l, page::nslots(l) - 1).as_ref() < key;
         let to_right = match &first {
             None => true,
             Some(first) if key >= first.as_slice() => true,
-            Some(_) => above_left && page::free_space(r) > page::free_space(l),
+            Some(_) => above_left && page::free_space_for(r, key) > page::free_space_for(l, key),
         };
         let sep = match first {
             Some(first) if !to_right || key >= first.as_slice() => first,

@@ -3218,6 +3218,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_key_that_cuts_the_long_prefix_of_one_half_goes_where_it_fits() {
+        // The leaf splits at the place of the last key. The left half has more free space, but only as long as its
+        // keys share 200 bytes: the new key shares two of them.
+        let mut t = tree();
+        let mut model = Model::new();
+        let long = |n: u32| [b"ab", &[1; 198][..], &n.to_be_bytes()].concat();
+        for (k, len) in (0..15)
+            .map(|n| (long(n), 0))
+            .chain([(b"b".to_vec(), 890), (b"ab\x02".to_vec(), 980)])
+        {
+            t.put(&k, &vec![7; len]).unwrap();
+            model.insert(k, vec![7; len]);
+        }
+        assert_same(&mut t, &model);
+    }
+
+    #[test]
+    fn long_shared_beginnings_and_large_entries_match_a_model() {
+        // Small trees: a leaf must hold one whole run and little else. Seven of them panicked before #119 was fixed.
+        for seed in 0..3000 {
+            let (mut rng, mut t, mut model) = (Rng::new(seed), tree(), Model::new());
+            for _ in 0..5 {
+                let mut start = vec![1; 200];
+                start[0] = rng.below(2) as u8;
+                // a run of small entries whose keys share 200 bytes, or one entry that shares a few of these bytes and
+                // sorts above the run: half of them are near the limit, the others have any size
+                let (entries, least, most) = if rng.below(2) == 0 {
+                    (12 + rng.below(8), 0, 20)
+                } else {
+                    start.truncate(2 + rng.below(20) as usize);
+                    start.push(2);
+                    let most = page::max_entry(PSZ) as u64 - 24;
+                    (1, rng.below(2) * (most - 50), most)
+                };
+                for _ in 0..entries {
+                    let k = [&start[..], &(rng.below(300) as u16).to_be_bytes()].concat();
+                    let v = vec![7; (least + rng.below(most - least)) as usize];
+                    t.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+            }
+            assert_same(&mut t, &model);
+        }
+    }
+
+    #[test]
     fn a_shared_beginning_is_stored_once_per_leaf() {
         // 2000 keys of 70 bytes that share 64 of them, with values of 30 bytes: 104 bytes each without a prefix
         let mut t = tree();

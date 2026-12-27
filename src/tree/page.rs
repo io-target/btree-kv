@@ -493,6 +493,12 @@ fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
     q.min(MAX_PREFIX)
 }
 
+/// Bytes an entry with the new key `k` may take in a leaf, its slot included: what is free once the prefix is cut to
+/// what `k` shares.
+pub fn free_space_for(p: &[u8], k: &[u8]) -> usize {
+    (p.len() - HDR).saturating_sub(used_with(p, best_prefix(p, Some(k))))
+}
+
 /// Write the page again with a prefix of `q` bytes, and with all free space in the gap. Every key must share `q`
 /// bytes, and the result must fit: see [`used_with`].
 #[cfg_attr(feature = "verify", verus_verify(rlimit(40)))]
