@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::tree::meta::u64_at;
+use crate::tree::meta::{put_u64, u64_at};
 
 #[cfg(feature = "verify")]
 use vstd::prelude::*;
@@ -325,15 +325,18 @@ impl Changes {
 
     /// Where this bitmap differs from its base: runs of pages, each as [`run`] packs it.
     pub fn runs(&self, base: &Bitmap) -> Vec<u64> {
-        let words = self.words.iter();
-        runs_of(&words.map(|(&i, &w)| (i as u64, w ^ base.words[i])).collect::<Vec<_>>())
+        let mut words = Vec::with_capacity(self.words.len());
+        for (&i, &w) in self.words.iter() {
+            words.push((i as u64, w ^ base.words[i]));
+        }
+        runs_of(&words)
     }
 
     /// The whole bitmap as bytes, for the device.
     pub fn to_bytes(&self, base: &Bitmap) -> Vec<u8> {
         let mut bytes = base.to_bytes();
-        for (&i, w) in &self.words {
-            bytes[i * 8..][..8].copy_from_slice(&w.to_le_bytes());
+        for (&i, &w) in self.words.iter() {
+            put_u64(&mut bytes, i * 8, w);
         }
         bytes
     }
