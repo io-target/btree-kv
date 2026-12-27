@@ -1378,6 +1378,7 @@ pub open(super) spec fn placing(
 
 /// The entry `e`, which lies at `s` in `new`, is entry `j` of `old`: as long as counted, with the key that lost or
 /// got bytes at its start, and with the same bytes after the key.
+#[verifier::spinoff_prover]  // near the limit of the solver: an edit elsewhere in the file made it fail
 proof fn lands(old: Seq<u8>, new: Seq<u8>, q: int, j: int, e: Seq<u8>, s: int)
     requires
         moved(old, q, j, e),
@@ -2144,6 +2145,7 @@ proof fn used_with_one_more(old: Seq<u8>, new: Seq<u8>, i: int, m: int)
 }
 
 /// The map of `new`, which has the entries of `old` and one more at `i`, is the map of `old` with that one.
+#[verifier::spinoff_prover]  // near the limit of the solver: an edit elsewhere in the file made it fail
 proof fn view_with_one_more(old: Seq<u8>, new: Seq<u8>, i: int, m: int)
     requires
         0 <= i <= m,
