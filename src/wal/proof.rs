@@ -1,7 +1,8 @@
 //! What Verus proves about the log: the check of a unit's header, [`Shape::check_header`](super::Shape::check_header),
-//! and the room rule, [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room).
-//! Only the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts:
-//! a plain build erases them.
+//! and of a whole unit, [`Shape::check_unit`](super::Shape::check_unit); and the room rule,
+//! [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room). Only the feature
+//! `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts: a plain build
+//! erases them.
 
 use super::{Error, Group, Position, Result, Shape, State, Unit};
 use vstd::prelude::*;
@@ -204,7 +205,7 @@ pub(super) open spec fn check_header_post(sh: &Shape, id: u64, b: &[u8], at: Pos
 }
 
 /// A unit that `check_header` accepts has a block, and its blocks hold the header and the bytes of records it states.
-proof fn header_is_enough(sh: &Shape, id: u64, b: &[u8], at: Position, n: u64)
+pub(super) proof fn header_is_enough(sh: &Shape, id: u64, b: &[u8], at: Position, n: u64)
     requires
         check_header_pre(sh, b, at),
         check_header_post(sh, id, b, at, Some(n)),
@@ -226,6 +227,46 @@ proof fn header_is_enough(sh: &Shape, id: u64, b: &[u8], at: Position, n: u64)
             1 <= n,
             0 < bs,
     ;
+}
+
+/// A unit that lies inside the ring and whose last LSN has one after it.
+pub(super) open spec fn after_pre(sh: &Shape, unit: &Unit) -> bool {
+    &&& unit.at.block + unit.blocks <= sh.blocks
+    &&& 0 < sh.blocks
+    &&& unit.last < u64::MAX
+}
+
+/// Where the unit after `unit` starts: right behind it, or at block 0 if that is the end of the ring.
+pub(super) open spec fn after_post(sh: &Shape, unit: &Unit, crc: u32, r: Position) -> bool {
+    &&& r.block == (unit.at.block + unit.blocks) % sh.blocks as int
+    &&& r.block < sh.blocks
+    &&& r.lsn == unit.last + 1
+    &&& r.prev_crc == crc
+}
+
+/// `b` holds the `blocks` blocks that were read.
+pub(super) open spec fn check_unit_pre(sh: &Shape, b: &[u8], at: Position, blocks: u64) -> bool {
+    &&& check_header_pre(sh, b, at)
+    &&& b.len() >= blocks * sh.bs
+}
+
+/// A unit that `check_unit` returns is the one that the header states: it lies inside the ring, and its last LSN
+/// counts its records from `at.lsn` on and has one after it.
+pub(super) open spec fn check_unit_post(
+    sh: &Shape,
+    id: u64,
+    b: &[u8],
+    at: Position,
+    blocks: u64,
+    r: Option<Unit>,
+) -> bool {
+    r matches Some(u) ==> {
+        &&& blocks_in(sh, id, b, at) == Some(blocks)
+        &&& u.at == at
+        &&& u.blocks == blocks
+        &&& u.last + 1 == at.lsn + u32_in(b, 24)
+        &&& after_pre(sh, &u)
+    }
 }
 
 // ------------------------------------------------------------ the room rule
@@ -441,6 +482,17 @@ fn check_header_keeps_its_contract(sh: &Shape, id: u64, b: &[u8], at: Position) 
         }
     }
     r
+}
+
+/// A unit that `check_unit` returns can go into the ring by `replayed`.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn check_unit_keeps_its_contract(sh: &Shape, id: u64, b: &[u8], at: Position, blocks: u64) -> (r: Option<Unit>)
+    requires
+        check_unit_pre(sh, b, at, blocks),
+    ensures
+        r matches Some(u) ==> after_pre(sh, &u) && u.at == at,
+{
+    sh.check_unit(id, b, at, blocks)
 }
 
 #[expect(dead_code, reason = "only Verus reads it")]

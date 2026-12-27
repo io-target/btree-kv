@@ -26,7 +26,7 @@ use crate::io::{Device, Event, Geometry, crc32c};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
-#[cfg(verus_only)]
+#[cfg(feature = "verify")]
 use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
@@ -182,6 +182,7 @@ impl Shape {
     }
 
     /// Where the unit after `unit` starts.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::after_pre(self, unit) ensures proof::after_post(self, unit, crc, r)))]
     fn after(&self, unit: &Unit, crc: u32) -> Position {
         Position {
             block: (unit.at.block + unit.blocks) % self.blocks,
@@ -191,11 +192,14 @@ impl Shape {
     }
 
     /// The unit of log `id` in `b`, if that is a whole unit of `blocks` blocks expected at `at`.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::check_unit_pre(self, b, at, blocks) ensures proof::check_unit_post(self, id, b, at, blocks, r)))]
     fn check_unit(&self, id: u64, b: &[u8], at: Position, blocks: u64) -> Option<Unit> {
         // a device can give another header than in the first read: `bytes` must still fit the buffer
         if self.check_header(id, b, at) != Some(blocks) {
             return None;
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::header_is_enough(self, id, b, at, blocks));
         let (records, bytes) = (u64::from(u32_at(b, 24)), u32_at(b, 28) as usize);
         if u32_at(b, 0) != crc32c(0, &b[4..HDR + bytes]) {
             return None;
