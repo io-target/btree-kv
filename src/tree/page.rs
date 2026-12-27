@@ -129,6 +129,7 @@ pub const fn max_key(psz: usize) -> usize {
 ///
 /// It is a little under a quarter page so that an insert always fits after one split: the fuller half then holds at
 /// most half a page plus one entry, which leaves room for another one.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::max_entry_pre(psz) ensures proof::max_entry_post(psz, r)))]
 pub const fn max_entry(psz: usize) -> usize {
     psz / 4 - 32
 }
@@ -749,6 +750,10 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
         if prefix_len(p) + u16_at(p, off) > max_key(p.len()) || off + len > p.len() {
             return Err("an entry is too long");
         }
+        // a put relies on this limit: with a longer entry, one split may not make enough room
+        if leaf && prefix_len(p) + len > 4 + max_entry(p.len()) {
+            return Err("an entry is too long");
+        }
         #[cfg(feature = "verify")]
         proof!(proof::taking_an_entry(p@, taken@, i));
         if !take(&mut taken, off, off + len) {
@@ -1071,6 +1076,20 @@ mod tests {
         put_u16(&mut p, HDR + 2, s0);
         seal(&mut p, 1, 0);
         assert_eq!(validate(&p, 1), Err("keys are not in order"));
+    }
+
+    #[test]
+    fn validate_refuses_a_leaf_entry_over_the_limit_and_counts_the_prefix() {
+        for (more, result) in [(0, Ok(())), (1, Err("an entry is too long"))] {
+            let mut p = leaf();
+            put(&mut p, b"prefix/a", b"");
+            put(&mut p, b"prefix/b", &vec![0; max_entry(PSZ) - 8 + more]);
+            let q = best_prefix(&p, None);
+            rebuild(&mut p, q);
+            assert_eq!(prefix_len(&p), 7);
+            seal(&mut p, 1, 0);
+            assert_eq!(validate(&p, 1), result);
+        }
     }
 
     /// Random puts and removes give the same content as a sorted map.

@@ -77,6 +77,16 @@ pub open spec fn max_key_post(psz: usize, r: usize) -> bool {
     r == max_key_of(psz as int)
 }
 
+/// What `max_entry` needs, so that its result does not go below zero.
+pub open spec fn max_entry_pre(psz: usize) -> bool {
+    psz >= super::MIN_PAGE
+}
+
+/// The contract of `max_entry`.
+pub open spec fn max_entry_post(psz: usize, r: usize) -> bool {
+    r == psz / 4 - 32
+}
+
 pub open spec fn kind_of(p: Seq<u8>) -> u8 {
     p[super::field::KIND as int]
 }
