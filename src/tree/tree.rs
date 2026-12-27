@@ -1803,6 +1803,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dead_entry_that_names_the_leaf_that_is_the_root_does_not_take_it_away() {
+        let mut t = tree();
+        for n in 0..400 {
+            t.put(&key(n, 300), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        assert_eq!(t.height(), 3);
+        assert_eq!(t.check(), Ok(400));
+        let (leaves, above) = {
+            let core = t.0.core.borrow();
+            (core.clean_pages(0), core.clean_pages(1))
+        };
+        let (leaf, from) = (leaves[0].1, &leaves[1].2);
+        // the second page above the leaves names the first leaf too, and is written like that
+        t.put(&above[1].2, b"v").unwrap();
+        {
+            let mut core = t.0.core.borrow_mut();
+            page::set_child(core.page_mut(above[1].0), 1, leaf);
+            core.write_whole();
+        }
+        let mut t = t.reopen();
+        // only the keys of the first leaf stay, so it becomes the root; the damaged page dies unread
+        t.get(&key(0, 300));
+        block_on(t.0.del_range(from, &key(400, 300))).unwrap();
+        assert_eq!((t.height(), t.0.core.borrow().root_addr()), (1, leaf.addr));
+        assert!(t.0.core.borrow().has_dead(), "the damaged page waits");
+        t.0.evict_clean();
+        t.flush();
+        assert_eq!(block_on(t.0.get(&key(0, 300))), Ok(Some(vec![0; 300])));
+        // a checkpoint later, the address would be free
+        t.flush();
+        let mut t = t.reopen();
+        // no `check` here: the leaf that entry 1 named before the damage is in use, and nothing names it
+        let left: Vec<_> = (0..400)
+            .map(|n| (key(n, 300), vec![0; 300]))
+            .filter(|(k, _)| k < from)
+            .collect();
+        assert_eq!(collect(&mut t, &mut Cursor::new(b"", None), usize::MAX), left);
+    }
+
+    #[test]
     fn a_checkpoint_does_not_follow_an_entry_to_a_dirty_page_of_another_level() {
         let (mut t, model) = loaded();
         let (first, _) = model.iter().next().unwrap();

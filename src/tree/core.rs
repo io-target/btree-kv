@@ -1339,8 +1339,9 @@ impl<D: Device> Core<D> {
                     }
                     self.drop_page(f);
                 }
-                // a damaged page named it: there is no page to give up
-                None if self.given_up(child.addr)
+                // a damaged page named it: there is nothing to give up
+                None if child.addr == self.root.addr
+                    || self.given_up(child.addr)
                     || self.dpages.contains_key(&child.addr)
                     || own.get_or_insert_with(|| self.own_pages()).contains(&child.addr) => {}
                 None if level == 0 => drop(self.retired.insert(child.addr)),
