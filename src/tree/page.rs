@@ -642,7 +642,10 @@ pub fn insert_child(p: &mut [u8], i: usize, k: &[u8], c: ChildRef) -> bool {
 /// The bytes of the lowest entry of the heap go back to the gap, where the next insert can use them at once. The
 /// bytes of any other entry become a hole. An entry that is written again and again with values of other lengths is
 /// the lowest each time but the first, so it leaves one hole and no more.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::remove_pre(old(p)@, i) ensures proof::remove_post(old(p)@, final(p)@, i)))]
 pub fn remove(p: &mut [u8], i: usize) {
+    #[cfg(feature = "verify")]
+    proof!(proof::removing(p@, i));
     let n = nslots(p);
     if n == 1 {
         return clear(p);
@@ -651,12 +654,16 @@ pub fn remove(p: &mut [u8], i: usize) {
     let len = entry_len(p, off);
     let (here, end) = (slots_at(p) + SLOT * i, slots_at(p) + SLOT * n);
     p.copy_within(here + SLOT..end, here);
+    #[cfg(feature = "verify")]
+    proof!(proof::header_stays(old(p)@, p@));
     put_u16(p, field::NSLOTS, n - 1);
     if off == heap(p) {
         put_u16(p, field::HEAP, off + len);
     } else {
         put_u16(p, field::HOLES, holes(p) + len);
     }
+    #[cfg(feature = "verify")]
+    proof!(proof::removed(old(p)@, p@, i));
 }
 
 /// Write `v` over the value of leaf entry `i`, if it is as long as the value that is there. `false`: it is not, and
@@ -664,6 +671,7 @@ pub fn remove(p: &mut [u8], i: usize) {
 ///
 /// Without this an overwrite is a removal and an insert. The removal leaves a hole, and in a full page the insert
 /// must then move every entry to join the free space.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::set_value_pre(old(p)@, i) ensures proof::set_value_post(old(p)@, final(p)@, i, v@, r)))]
 pub fn set_value(p: &mut [u8], i: usize, v: &[u8]) -> bool {
     debug_assert!(is_leaf(p));
     let off = slot(p, i);
@@ -672,6 +680,8 @@ pub fn set_value(p: &mut [u8], i: usize, v: &[u8]) -> bool {
         return false;
     }
     p[off + 4 + klen..off + 4 + klen + vlen].copy_from_slice(v);
+    #[cfg(feature = "verify")]
+    proof!(proof::value_set(old(p)@, p@, i, v@));
     true
 }
 

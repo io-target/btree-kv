@@ -1,7 +1,8 @@
 //! What Verus proves about the page: [`validate`](super::validate) returns for any bytes, and what it accepts is a
 //! page as `valid_page` says; on such a page each read accessor returns what the format says, and `search` finds the
 //! place of a key; `rebuild` keeps a page and its entries, and `clear` gives an empty page; `insert_leaf` and
-//! `insert_child` add one entry, or leave the page as it is. Only the feature `verify` compiles this file.
+//! `insert_child` add one entry, or leave the page as it is; `set_value` changes one value and `remove` takes one entry
+//! out. Only the feature `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -220,9 +221,14 @@ pub open spec fn key_post(p: &[u8], i: usize, r: Seq<u8>) -> bool {
     r =~= key_of(p@, i as int)
 }
 
+/// Where the value of entry `i` of a leaf starts.
+pub open spec fn value_at_of(p: Seq<u8>, i: int) -> int {
+    slot_of(p, i) + 4 + u16_in(p, slot_of(p, i))
+}
+
 /// The value of entry `i` of a leaf.
 pub open spec fn value_of(p: Seq<u8>, i: int) -> Seq<u8> {
-    let at = slot_of(p, i) + 4 + u16_in(p, slot_of(p, i));
+    let at = value_at_of(p, i);
     p.subrange(at, at + u16_in(p, slot_of(p, i) + 2))
 }
 
@@ -2517,6 +2523,466 @@ fn a_leaf_takes_a_key_at_its_place(p: &mut [u8], k: &[u8], v: &[u8])
             assert(!(begins(k@, prefix_of(p@)) && free_space_of(p@) >= 6 + k.len() - prefix_len_of(p@) + v.len()));
         }
     }
+}
+
+/// The two entries have different keys.
+proof fn keys_differ(p: Seq<u8>, i: int, j: int)
+    requires
+        entries_ok(p, nslots_of(p)),
+        0 <= i < nslots_of(p),
+        0 <= j < nslots_of(p),
+        i != j,
+    ensures
+        key_of(p, i) != key_of(p, j),
+{
+    let (a, b) = (suffix_of(p, i), suffix_of(p, j));
+    if i < j {
+        keys_rise(p, i, j);
+    } else {
+        keys_rise(p, j, i);
+    }
+    order_equal(a, b);
+    let n = prefix_of(p).len() as int;
+    assert(key_of(p, i).skip(n) =~= a && key_of(p, j).skip(n) =~= b);
+}
+
+/// The map of the first `n` entries does not have the key of a later one.
+proof fn view_lacks(p: Seq<u8>, n: int, i: int)
+    requires
+        entries_ok(p, nslots_of(p)),
+        0 <= n <= i < nslots_of(p),
+    ensures
+        !view_to(p, n).contains_key(key_of(p, i)),
+    decreases n,
+{
+    if n > 0 {
+        view_lacks(p, n - 1, i);
+        keys_differ(p, n - 1, i);
+    }
+}
+
+/// Entry `a` of `old` is entry `b` of `new`, if it starts at the same place and its bytes did not change.
+proof fn stays(old: Seq<u8>, new: Seq<u8>, a: int, b: int)
+    requires
+        entry_ok(old, a),
+        0 <= slot_of(old, a) == slot_of(new, b),
+        new.len() == old.len(),
+        is_leaf_of(new) == is_leaf_of(old),
+        prefix_len_of(new) == prefix_len_of(old),
+        prefix_of(new) == prefix_of(old),
+        forall|x: int| slot_of(old, a) <= x < end_of(old, a) ==> new[x] == old[x],
+    ensures
+        entry_ok(new, b) <==> heap_of(new) <= slot_of(new, b),
+        end_of(new, b) == end_of(old, a),
+        suffix_of(new, b) == suffix_of(old, a),
+        key_of(new, b) == key_of(old, a),
+        rest_of(new, b) == rest_of(old, a),
+{
+    let off = slot_of(old, a);
+    assert(new.subrange(off, off + 2) =~= old.subrange(off, off + 2));
+    if is_leaf_of(old) {
+        assert(new.subrange(off + 2, off + 4) =~= old.subrange(off + 2, off + 4));
+    }
+    assert(suffix_of(new, b) =~= suffix_of(old, a));
+    assert(rest_of(new, b) =~= rest_of(old, a));
+}
+
+/// The numbers of a header whose bytes did not change are the same. Also a hint in `remove`,
+/// after the slots moved.
+pub(super) proof fn header_stays(old: Seq<u8>, new: Seq<u8>)
+    requires
+        new.len() == old.len(),
+        old.len() >= super::HDR,
+        forall|x: int| 0 <= x < super::HDR ==> new[x] == old[x],
+    ensures
+        nslots_of(new) == nslots_of(old) && heap_of(new) == heap_of(old) && holes_of(new) == holes_of(old),
+{
+    assert forall|j: int| 0 <= j && j + 2 <= super::HDR implies #[trigger] u16_in(new, j) == u16_in(old, j) by {
+        assert(new.subrange(j, j + 2) =~= old.subrange(j, j + 2));
+    }
+}
+
+/// What `set_value` needs: a leaf, and an entry `i` in it. The last part follows from the others; with it here, the
+/// body needs no hint.
+pub open(super) spec fn set_value_pre(p: Seq<u8>, i: usize) -> bool {
+    valid_page(p) && is_leaf_of(p) && i < nslots_of(p) && entry_ok(p, i as int)
+}
+
+/// The contract of `set_value`: `true` exactly if `v` is as long as the value that is there. `false`: no byte changed.
+pub open(super) spec fn set_value_post(old: Seq<u8>, new: Seq<u8>, i: usize, v: Seq<u8>, r: bool) -> bool {
+    let at = value_at_of(old, i as int);
+    &&& r == (v.len() == value_of(old, i as int).len())
+    &&& !r ==> new == old
+    &&& r ==> {
+        &&& valid_page(new)
+        &&& new.len() == old.len()
+        &&& forall|x: int| 0 <= x < old.len() && !(at <= x < at + v.len()) ==> new[x] == old[x]
+        &&& nslots_of(new) == nslots_of(old)
+        &&& forall|j: int|
+            #![trigger key_of(new, j)]
+            #![trigger rest_of(new, j)]
+            0 <= j < nslots_of(old) ==> key_of(new, j) == key_of(old, j) && rest_of(new, j) == (if j == i {
+                v
+            } else {
+                rest_of(old, j)
+            })
+        &&& view_of(new) == view_of(old).insert(key_of(old, i as int), v)
+    }
+}
+
+/// Entry `j` of `new` is that of `old`, but for the value of entry `i`, which is `v`.
+spec fn entry_with(old: Seq<u8>, new: Seq<u8>, i: int, v: Seq<u8>, j: int) -> bool {
+    &&& slot_of(new, j) == slot_of(old, j) && end_of(new, j) == end_of(old, j)
+    &&& u16_in(new, slot_of(new, j)) == u16_in(old, slot_of(old, j))
+    &&& suffix_of(new, j) == suffix_of(old, j) && key_of(new, j) == key_of(old, j)
+    &&& rest_of(new, j) == if j == i { v } else { rest_of(old, j) }
+}
+
+/// A value of the same length leaves `used_of` as it was.
+proof fn used_with_value(old: Seq<u8>, new: Seq<u8>, i: int, v: Seq<u8>, n: int)
+    requires
+        forall|j: int| 0 <= j < n ==> #[trigger] entry_with(old, new, i, v, j),
+    ensures
+        used_of(new, n) == used_of(old, n),
+    decreases n,
+{
+    if n > 0 {
+        used_with_value(old, new, i, v, n - 1);
+        assert(entry_with(old, new, i, v, n - 1));
+    }
+}
+
+/// The map of the first `n` entries gets `v` at the key of entry `i`, once that is one of them.
+proof fn view_with(old: Seq<u8>, new: Seq<u8>, i: int, v: Seq<u8>, n: int)
+    requires
+        entries_ok(old, nslots_of(old)),
+        0 <= i < nslots_of(old),
+        0 <= n <= nslots_of(old),
+        forall|j: int| 0 <= j < n ==> #[trigger] entry_with(old, new, i, v, j),
+    ensures
+        n <= i ==> view_to(new, n) == view_to(old, n),
+        n > i ==> view_to(new, n) == view_to(old, n).insert(key_of(old, i), v),
+    decreases n,
+{
+    if n > 0 {
+        view_with(old, new, i, v, n - 1);
+        assert(entry_with(old, new, i, v, n - 1));
+        if n - 1 > i {
+            keys_differ(old, i, n - 1);
+        }
+        if n > i {
+            assert(view_to(new, n) =~= view_to(old, n).insert(key_of(old, i), v));
+        }
+    }
+}
+
+/// The hint in `set_value`.
+pub(super) proof fn value_set(old: Seq<u8>, new: Seq<u8>, i: usize, v: Seq<u8>)
+    requires
+        set_value_pre(old, i),
+        v.len() == value_of(old, i as int).len(),
+        new.len() == old.len(),
+        ({
+            let at = value_at_of(old, i as int);
+            &&& new.subrange(at, at + v.len()) == v
+            &&& forall|x: int| 0 <= x < old.len() && !(at <= x < at + v.len()) ==> new[x] == old[x]
+        }),
+    ensures
+        set_value_post(old, new, i, v, true),
+{
+    let at = value_at_of(old, i as int);
+    let n = nslots_of(old);
+    header_stays(old, new);
+    assert(prefix_of(new) =~= prefix_of(old));
+    assert forall|j: int| 0 <= j < n implies slot_of(new, j) == #[trigger] slot_of(old, j) by {
+        let s = slots_at_of(old) + super::SLOT * j;
+        assert(new.subrange(s, s + 2) =~= old.subrange(s, s + 2));
+    }
+    assert forall|j: int| 0 <= j < n implies #[trigger] entry_with(old, new, i as int, v, j) by {
+        assert(entry_ok(old, j) && slot_of(new, j) == slot_of(old, j));
+        if j == i {
+            let off = slot_of(old, j);
+            assert(new.subrange(off, off + 2) =~= old.subrange(off, off + 2));
+            assert(new.subrange(off + 2, off + 4) =~= old.subrange(off + 2, off + 4));
+            assert(suffix_of(new, j) =~= suffix_of(old, j));
+        } else {
+            assert(if j < i { apart(old, j, i as int) } else { apart(old, i as int, j) });
+            stays(old, new, j, j);
+        }
+    }
+    assert forall|j: int| 0 <= j < n implies #[trigger] entry_ok(new, j) by {
+        assert(entry_with(old, new, i as int, v, j) && entry_ok(old, j));
+    }
+    assert forall|j: int, k: int| 0 <= j < k < n implies #[trigger] apart(new, j, k) by {
+        assert(entry_with(old, new, i as int, v, j) && entry_with(old, new, i as int, v, k) && apart(old, j, k));
+    }
+    assert forall|j: int| 0 < j < n implies #[trigger] rises(new, j) by {
+        assert(entry_with(old, new, i as int, v, j - 1) && entry_with(old, new, i as int, v, j) && rises(old, j));
+    }
+    assert forall|j: int|
+        #![trigger key_of(new, j)]
+        #![trigger rest_of(new, j)]
+        0 <= j < n implies key_of(new, j) == key_of(old, j) && rest_of(new, j) == (if j == i {
+        v
+    } else {
+        rest_of(old, j)
+    }) by {
+        assert(entry_with(old, new, i as int, v, j));
+    }
+    used_with_value(old, new, i as int, v, n);
+    view_with(old, new, i as int, v, n);
+}
+
+/// What `remove` needs: a page, and an entry `i` in it.
+pub open(super) spec fn remove_pre(p: Seq<u8>, i: usize) -> bool {
+    valid_page(p) && i < nslots_of(p)
+}
+
+/// An entry takes no more bytes than all entries do.
+proof fn used_has(p: Seq<u8>, n: int, i: int)
+    requires
+        0 <= i < n,
+    ensures
+        entry_len_of(p, slot_of(p, i)) <= used_of(p, n),
+    decreases n,
+{
+    used_is_not_negative(p, n - 1);
+    if i < n - 1 {
+        used_has(p, n - 1, i);
+    }
+}
+
+/// `used_of` is never negative.
+proof fn used_is_not_negative(p: Seq<u8>, n: int)
+    ensures
+        used_of(p, n) >= 0,
+    decreases n,
+{
+    if n > 0 {
+        used_is_not_negative(p, n - 1);
+    }
+}
+
+/// The hint at the top of `remove`.
+pub(super) proof fn removing(p: Seq<u8>, i: usize)
+    requires
+        remove_pre(p, i),
+    ensures
+        entry_ok(p, i as int),
+        entry_len_of(p, slot_of(p, i as int)) <= used_of(p, nslots_of(p)),
+        nslots_of(p) == 1 ==> view_of(p).remove(key_of(p, 0)) == Map::<Seq<u8>, Seq<u8>>::empty(),
+{
+    used_has(p, nslots_of(p), i as int);
+    if nslots_of(p) == 1 {
+        reveal_with_fuel(view_to, 2);
+        assert(view_of(p).remove(key_of(p, 0)) =~= Map::<Seq<u8>, Seq<u8>>::empty());
+    }
+}
+
+/// The index in the old page of what is entry `j` after entry `i` went.
+pub open spec fn from_of(i: int, j: int) -> int {
+    if j < i { j } else { j + 1 }
+}
+
+/// `new` has the entries of `old` but entry `i`: those before it at the same index, those after it one lower.
+pub open spec fn without_entry(old: Seq<u8>, new: Seq<u8>, i: int) -> bool {
+    &&& nslots_of(new) == nslots_of(old) - 1
+    &&& forall|j: int|
+        #![trigger key_of(new, j)]
+        #![trigger rest_of(new, j)]
+        0 <= j < nslots_of(new) ==> key_of(new, j) == key_of(old, from_of(i, j)) && rest_of(new, j) == rest_of(
+            old,
+            from_of(i, j),
+        )
+}
+
+/// The contract of `remove`. An interior page that lost its last entry is not valid, as after `clear`.
+pub open(super) spec fn remove_post(old: Seq<u8>, new: Seq<u8>, i: usize) -> bool {
+    let n = nslots_of(old);
+    &&& whole_page(new)
+    &&& is_leaf_of(old) || n > 1 ==> valid_page(new)
+    &&& new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old)
+    &&& rest_of_header_stays(old, new)
+    &&& prefix_len_of(new) == (if n == 1 { 0 } else { prefix_len_of(old) })
+    &&& free_space_of(new) == (if n == 1 { new.len() - super::HDR } else {
+        free_space_of(old) + super::SLOT + entry_len_of(old, slot_of(old, i as int))
+    })
+    &&& without_entry(old, new, i as int)
+    &&& view_of(new) == view_of(old).remove(key_of(old, i as int))
+}
+
+/// What `remove` leaves of a page with more than one entry.
+pub open(super) spec fn took_out(old: Seq<u8>, new: Seq<u8>, i: usize) -> bool {
+    let (n, off) = (nslots_of(old), slot_of(old, i as int));
+    let len = entry_len_of(old, off);
+    let (here, end) = (slots_at_of(old) + super::SLOT * i, slots_at_of(old) + super::SLOT * n);
+    &&& new.len() == old.len()
+    &&& forall|x: int| super::HDR <= x < old.len() && !(here <= x < end) ==> new[x] == old[x]
+    &&& rest_of_header_stays(old, new)
+    &&& prefix_len_of(new) == prefix_len_of(old)
+    &&& nslots_of(new) == n - 1
+    &&& forall|x: int| here <= x < end - super::SLOT ==> new[x] == old[x + super::SLOT]
+    &&& if off == heap_of(old) {
+        heap_of(new) == off + len && holes_of(new) == holes_of(old)
+    } else {
+        heap_of(new) == heap_of(old) && holes_of(new) == holes_of(old) + len
+    }
+}
+
+/// Entry `j` of `new` is the entry of `old` that `from_of` names, at the same place.
+spec fn entry_kept(old: Seq<u8>, new: Seq<u8>, i: int, j: int) -> bool {
+    let from = from_of(i, j);
+    &&& slot_of(new, j) == slot_of(old, from) && end_of(new, j) == end_of(old, from)
+    &&& entry_ok(new, j)
+    &&& suffix_of(new, j) == suffix_of(old, from) && key_of(new, j) == key_of(old, from)
+    &&& rest_of(new, j) == rest_of(old, from)
+}
+
+/// Without entry `i`, `used_of` is less by the length of that entry.
+proof fn used_without(old: Seq<u8>, new: Seq<u8>, i: int, n: int)
+    requires
+        0 <= i,
+        0 <= n,
+        forall|j: int| 0 <= j < n ==> #[trigger] entry_kept(old, new, i, j),
+    ensures
+        n <= i ==> used_of(new, n) == used_of(old, n),
+        n >= i ==> used_of(new, n) == used_of(old, n + 1) - entry_len_of(old, slot_of(old, i)),
+    decreases n,
+{
+    if n > 0 {
+        used_without(old, new, i, n - 1);
+        assert(entry_kept(old, new, i, n - 1));
+        assert(used_of(new, n) == used_of(new, n - 1) + entry_len_of(new, slot_of(new, n - 1)));
+    }
+    assert(used_of(old, n + 1) == used_of(old, n) + entry_len_of(old, slot_of(old, n)));
+}
+
+/// Without entry `i`, the map is without its key.
+proof fn view_without(old: Seq<u8>, new: Seq<u8>, i: int, n: int)
+    requires
+        entries_ok(old, nslots_of(old)),
+        0 <= i < nslots_of(old),
+        0 <= n < nslots_of(old),
+        forall|j: int| 0 <= j < n ==> #[trigger] entry_kept(old, new, i, j),
+    ensures
+        n <= i ==> view_to(new, n) == view_to(old, n),
+        n >= i ==> view_to(new, n) == view_to(old, n + 1).remove(key_of(old, i)),
+    decreases n,
+{
+    if n > 0 {
+        view_without(old, new, i, n - 1);
+        assert(entry_kept(old, new, i, n - 1));
+    }
+    if n == i {
+        view_lacks(old, n, i);
+    } else if n > i {
+        keys_differ(old, i, n);
+    }
+    if n >= i {
+        assert(view_to(new, n) =~= view_to(old, n + 1).remove(key_of(old, i)));
+    }
+}
+
+/// The hint at the end of `remove`.
+pub(super) proof fn removed(old: Seq<u8>, new: Seq<u8>, i: usize)
+    requires
+        remove_pre(old, i),
+        nslots_of(old) > 1,
+        took_out(old, new, i),
+    ensures
+        remove_post(old, new, i),
+{
+    let (n, k) = (nslots_of(old), i as int);
+    assert(entry_ok(old, k));
+    assert(prefix_of(new) =~= prefix_of(old));
+    assert forall|j: int| 0 <= j < n - 1 implies #[trigger] entry_kept(old, new, k, j) by {
+        let from = from_of(k, j);
+        let (s, t) = (slots_at_of(old) + super::SLOT * j, slots_at_of(old) + super::SLOT * from);
+        assert(new.subrange(s, s + 2) =~= old.subrange(t, t + 2));
+        assert(entry_ok(old, from));
+        // it starts at or above the end of the entry that went, if that was the lowest
+        assert(if from < k { apart(old, from, k) } else { apart(old, k, from) });
+        stays(old, new, from, j);
+    }
+    assert forall|j: int| 0 <= j < n - 1 implies #[trigger] entry_ok(new, j) by {
+        assert(entry_kept(old, new, k, j));
+    }
+    assert forall|a: int, b: int| 0 <= a < b < n - 1 implies #[trigger] apart(new, a, b) by {
+        assert(entry_kept(old, new, k, a) && entry_kept(old, new, k, b));
+        assert(apart(old, from_of(k, a), from_of(k, b)));
+    }
+    assert forall|j: int| 0 < j < n - 1 implies #[trigger] rises(new, j) by {
+        assert(entry_kept(old, new, k, j - 1) && entry_kept(old, new, k, j));
+        keys_rise(old, from_of(k, j - 1), from_of(k, j));
+    }
+    assert forall|j: int|
+        #![trigger key_of(new, j)]
+        #![trigger rest_of(new, j)]
+        0 <= j < n - 1 implies key_of(new, j) == key_of(old, from_of(k, j)) && rest_of(new, j) == rest_of(
+        old,
+        from_of(k, j),
+    ) by {
+        assert(entry_kept(old, new, k, j));
+    }
+    used_has(old, n, k);
+    used_without(old, new, k, n - 1);
+    view_without(old, new, k, n - 1);
+}
+
+// `put_in` and `delta::apply` first try `set_value`, and take the entry out if it gives `false`. A valid leaf and an
+// index in it is all they have. If one of the two loses its contract, asks for more or says less, Verus refuses this
+// or `remove_takes_any_page`.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn set_value_and_remove_keep_their_contracts(p: &mut [u8], i: usize, v: &[u8])
+    requires
+        valid_page(old(p)@),
+        is_leaf_of(old(p)@),
+        i < nslots_of(old(p)@),
+{
+    let ghost k = key_of(p@, i as int);
+    let ghost at = value_at_of(p@, i as int);
+    assert(entry_ok(p@, i as int));
+    let same_length = super::value(p, i).len() == v.len();
+    if super::set_value(p, i, v) {
+        assert(same_length);
+        assert(valid_page(p@) && nslots_of(p@) == nslots_of(old(p)@));
+        assert(view_of(p@) == view_of(old(p)@).insert(k, v@));
+        assert(key_of(p@, i as int) == k && rest_of(p@, i as int) == v@);
+        assert(i > 0 ==> key_of(p@, 0) == key_of(old(p)@, 0) && rest_of(p@, 0) == rest_of(old(p)@, 0));
+        assert(p@.len() == old(p)@.len());
+        assert(forall|x: int| 0 <= x < at ==> p@[x] == old(p)@[x]);
+        assert(forall|x: int| at + v.len() <= x < p@.len() ==> p@[x] == old(p)@[x]);
+    } else {
+        assert(!same_length);
+        assert(p@ == old(p)@);
+        super::remove(p, i);
+        assert(valid_page(p@) && view_of(p@) == view_of(old(p)@).remove(k));
+    }
+}
+
+// The callers in the tree also take entries out of an interior page. `unlink` and `add_child` may take its last one.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn remove_takes_any_page(p: &mut [u8], i: usize)
+    requires
+        valid_page(old(p)@),
+        i < nslots_of(old(p)@),
+    ensures
+        whole_page(final(p)@),
+        is_leaf_of(old(p)@) || nslots_of(old(p)@) > 1 ==> valid_page(final(p)@),
+        final(p)@.len() == old(p)@.len(),
+        kind_of(final(p)@) == kind_of(old(p)@) && level_of(final(p)@) == level_of(old(p)@),
+        rest_of_header_stays(old(p)@, final(p)@),
+        nslots_of(old(p)@) > 1 ==> prefix_len_of(final(p)@) == prefix_len_of(old(p)@),
+        nslots_of(old(p)@) == 1 ==> prefix_len_of(final(p)@) == 0,
+        nslots_of(old(p)@) == 1 ==> free_space_of(final(p)@) == old(p)@.len() - super::HDR,
+        nslots_of(old(p)@) > 1 ==> free_space_of(final(p)@) == free_space_of(old(p)@) + super::SLOT + entry_len_of(
+            old(p)@,
+            slot_of(old(p)@, i as int),
+        ),
+        without_entry(old(p)@, final(p)@, i as int),
+        view_of(final(p)@) == view_of(old(p)@).remove(key_of(old(p)@, i as int)),
+{
+    super::remove(p, i);
 }
 
 /// The contract of `validate`.
