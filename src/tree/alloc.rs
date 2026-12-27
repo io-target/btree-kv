@@ -91,8 +91,10 @@ impl Bitmap {
 // `new` has an `impl` of its own: Verus needs an attribute on the block for a function without `self`
 impl Bitmap {
     /// Note that word `i` changed.
-    #[cfg_attr(feature = "verify", verus_spec(requires proof::mark_pre(*old(self), i) ensures proof::mark_post(*old(self), *final(self))))]
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::mark_pre(*old(self), i) ensures proof::mark_post(*old(self), *final(self), i)))]
     fn mark(&mut self, i: usize) {
+        #[cfg(feature = "verify")]
+        proof!(proof::marking(*self, i));
         let (mark, bit) = (&mut self.marks[i / 64], 1 << (i % 64));
         if *mark & bit == 0 {
             *mark |= bit;
@@ -102,12 +104,18 @@ impl Bitmap {
 
     /// The words that changed since the last call (or since the map was made), as they are now. A word that
     /// changed and changed back is among them.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(*old(self)) ensures proof::take_changed_post(*old(self), *final(self), r)))]
     pub fn take_changed(&mut self) -> Changes {
         let mut words = BTreeMap::new();
+        #[cfg_attr(verus_only, verus_spec(it => invariant proof::take_changed_inv(*old(self), *self, words, it.index())))]
         for &i in &self.changed {
+            #[cfg(feature = "verify")]
+            proof!(proof::unmarking(*old(self), *self, words, it.index()));
             self.marks[i / 64] &= !(1 << (i % 64));
             words.insert(i, self.words[i]);
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::took(*old(self), *self, words));
         self.changed.clear();
         Changes { words }
     }

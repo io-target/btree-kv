@@ -7,9 +7,8 @@
 //! [`Changes`] has the same model, through its base: `pages_of`, with `changes_inv`. Its `set` and `clear` do to that
 //! set what those of the map do to `in_use`, and `apply` makes it the `in_use` of the base.
 //!
-//! Not proven yet: which words count as changed, which pages `from_bytes` finds in use and that it takes the bytes of
-//! every map, and every function without a contract. `take_changed` makes the `Changes` of a checkpoint: that they hold
-//! `changes_inv` with the base is an assumption.
+//! Not proven yet: which pages `from_bytes` finds in use and that it takes the bytes of every map, and every function
+//! without a contract.
 
 use vstd::prelude::*;
 
@@ -52,6 +51,37 @@ pub open(super) spec fn inv(m: Bitmap) -> bool {
     &&& m.used <= m.pages
     // no bit is set past the last page
     &&& forall|a: int| m.pages <= a < m.words.len() * 64 ==> !#[trigger] bit(m.words@, a)
+    &&& notes_ok(m)
+}
+
+/// What always holds of the notes of what changed: a word in the list is a word of the map, and a word with a mark is
+/// in the list.
+pub open(super) spec fn notes_ok(m: Bitmap) -> bool {
+    &&& m.words.len() <= m.marks.len() * 64
+    &&& forall|k: int| 0 <= k < m.changed.len() ==> #[trigger] m.changed[k] < m.words.len()
+    &&& forall|i: int| 0 <= i < m.marks.len() * 64 && #[trigger] bit(m.marks@, i) ==> m.changed@.contains(i as usize)
+}
+
+/// The list and the marks of a map that was just made.
+pub open(super) spec fn no_note(m: Bitmap) -> bool {
+    &&& m.words.len() == groups(m.pages, 64)
+    &&& m.marks.len() == groups(m.pages, 4096)
+    &&& m.changed.len() == 0
+    &&& forall|j: int| 0 <= j < m.marks.len() ==> m.marks[j] == 0
+}
+
+/// Every word in which `m` differs from `base`, a map of the same pages, is noted as changed.
+pub open(super) spec fn noted(m: Bitmap, base: Bitmap) -> bool {
+    &&& m.pages == base.pages
+    &&& m.words.len() == base.words.len()
+    &&& forall|i: int| 0 <= i < m.words.len() && #[trigger] m.words[i] != base.words[i] ==> m.changed@.contains(i as usize)
+}
+
+/// From `old` to `new` the notes only grow, and each word that is another one now is noted.
+pub open(super) spec fn notes_grow(old: Bitmap, new: Bitmap) -> bool {
+    &&& new.words.len() == old.words.len()
+    &&& forall|i: usize| old.changed@.contains(i) ==> new.changed@.contains(i)
+    &&& forall|i: int| 0 <= i < new.words.len() && #[trigger] new.words[i] != old.words[i] ==> new.changed@.contains(i as usize)
 }
 
 pub open(super) spec fn has_free_post(word: u64, r: bool) -> bool {
@@ -92,12 +122,45 @@ pub open(super) spec fn from_bytes_inv(bytes: &[u8], words: Vec<u64>, pages: u64
 }
 
 pub open(super) spec fn mark_pre(m: Bitmap, i: usize) -> bool {
-    i < m.marks.len() * 64
+    notes_ok(m) && i < m.words.len()
 }
 
-/// Only the notes of what changed are different.
-pub open(super) spec fn mark_post(old: Bitmap, new: Bitmap) -> bool {
-    new == Bitmap { changed: new.changed, marks: new.marks, ..old } && new.marks.len() == old.marks.len()
+/// Only the notes of what changed are different: word `i` is noted, and so is every word that was.
+pub open(super) spec fn mark_post(old: Bitmap, new: Bitmap, i: usize) -> bool {
+    &&& new == Bitmap { changed: new.changed, marks: new.marks, ..old }
+    &&& new.marks.len() == old.marks.len()
+    &&& notes_ok(new)
+    &&& new.changed@.contains(i)
+    &&& forall|j: usize| old.changed@.contains(j) ==> new.changed@.contains(j)
+}
+
+/// The words that changed, as they are, and no word is noted any more.
+pub open(super) spec fn take_changed_post(old: Bitmap, new: Bitmap, r: Changes) -> bool {
+    &&& inv(new)
+    &&& new == Bitmap { changed: new.changed, marks: new.marks, ..old }
+    &&& new.changed@.len() == 0
+    &&& taken(old, r.words)
+}
+
+/// `words` has the words of `m` that are noted as changed.
+pub open(super) spec fn taken(m: Bitmap, words: std::collections::BTreeMap<usize, u64>) -> bool {
+    &&& vstd::std_specs::btree::btree_map_wf(&words)
+    &&& forall|i: usize| #![trigger words@.contains_key(i)] #![trigger m.changed@.contains(i)] words@.contains_key(i) <==> m.changed@.contains(i)
+    &&& forall|i: usize| #[trigger] words@.contains_key(i) ==> words@[i] == m.words[i as int]
+}
+
+/// In the loop of `take_changed`, after `n` words of the list: `words` has these, and only the later ones have a mark.
+pub open(super) spec fn take_changed_inv(old: Bitmap, m: Bitmap, words: std::collections::BTreeMap<usize, u64>, n: int) -> bool {
+    &&& inv(old)
+    &&& m == Bitmap { marks: m.marks, ..old }
+    &&& m.marks.len() == old.marks.len()
+    &&& 0 <= n <= old.changed.len()
+    &&& vstd::std_specs::btree::btree_map_wf(&words)
+    &&& forall|i: usize| words@.contains_key(i) <==> exists|k: int| 0 <= k < n && #[trigger] old.changed[k] == i
+    &&& forall|i: usize| #[trigger] words@.contains_key(i) ==> words@[i] == old.words[i as int]
+    &&& forall|i: int|
+        0 <= i < m.marks.len() * 64 && #[trigger] bit(m.marks@, i) ==> exists|k: int|
+            n <= k < old.changed.len() && #[trigger] old.changed[k] == i
 }
 
 pub open(super) spec fn free_post(m: Bitmap, r: u64) -> bool {
@@ -117,6 +180,11 @@ pub open(super) spec fn set_pre(m: Bitmap, addr: u64) -> bool {
 
 /// `addr` is in use, and nothing else changed but the notes of what changed.
 pub open(super) spec fn set_post(old: Bitmap, new: Bitmap, addr: u64) -> bool {
+    one_more(old, new, addr) && notes_grow(old, new)
+}
+
+/// The part of `set_post` about the pages.
+pub open(super) spec fn one_more(old: Bitmap, new: Bitmap, addr: u64) -> bool {
     inv(new) && (new.pages, new.hint) == (old.pages, old.hint) && in_use(new) == in_use(old).insert(addr as int)
 }
 
@@ -127,6 +195,11 @@ pub open(super) spec fn clear_pre(m: Bitmap, addr: u64) -> bool {
 
 /// `addr` is free, and nothing else changed but the notes of what changed.
 pub open(super) spec fn clear_post(old: Bitmap, new: Bitmap, addr: u64) -> bool {
+    one_less(old, new, addr) && notes_grow(old, new)
+}
+
+/// The part of `clear_post` about the pages.
+pub open(super) spec fn one_less(old: Bitmap, new: Bitmap, addr: u64) -> bool {
     inv(new) && (new.pages, new.hint) == (old.pages, old.hint) && in_use(new) == in_use(old).remove(addr as int)
 }
 
@@ -137,6 +210,7 @@ pub open(super) spec fn alloc_post(old: Bitmap, new: Bitmap, r: Option<u64>) -> 
         Some(a) => {
             &&& a < old.pages && !in_use(old).contains(a as int)
             &&& inv(new) && new.pages == old.pages && in_use(new) == in_use(old).insert(a as int)
+            &&& notes_grow(old, new)
         },
         None => in_use(old) =~= all_pages(old) && new == old,
     }
@@ -179,6 +253,7 @@ pub open(super) spec fn toggled(old: Bitmap, new: Bitmap, from: u64, to: int) ->
     &&& inv(new)
     &&& (new.pages, new.hint) == (old.pages, old.hint)
     &&& forall|a: int| #[trigger] in_use(new).contains(a) == (in_use(old).contains(a) != (from <= a < to))
+    &&& notes_grow(old, new)
 }
 
 /// In the loop of `toggle`, before the page `a`: the pages before it are turned over, and the rest of the run are
@@ -376,7 +451,9 @@ pub(super) proof fn zeros_are_free()
             (forall|i: int| 0 <= i < m.words.len() ==> m.words[i] == 0) && m.words.len() == groups(m.pages, 64)
                 ==> #[trigger] in_use(m) == Set::<int>::empty() && forall|a: int|
                 0 <= a < m.words.len() * 64 ==> !#[trigger] bit(m.words@, a),
+        forall|m: Bitmap| no_note(m) ==> #[trigger] notes_ok(m),
 {
+    no_notes();
     assert forall|m: Bitmap|
         (forall|i: int| 0 <= i < m.words.len() ==> m.words[i] == 0) && m.words.len() == groups(
             m.pages,
@@ -395,6 +472,7 @@ pub(super) proof fn zeros_are_free()
 pub open(super) spec fn changed_word(old: Bitmap, new: Bitmap, addr: u64, word: u64, used: int) -> bool {
     &&& new.words@ == old.words@.update(addr as int / 64, word)
     &&& new.marks.len() == old.marks.len()
+    &&& notes_ok(new)
     &&& (new.pages, new.hint, new.used as int) == (old.pages, old.hint, used)
 }
 
@@ -406,15 +484,11 @@ pub(super) proof fn setting_a_bit(m: Bitmap, addr: u64)
         m.used < m.pages,
         forall|new: Bitmap|
             changed_word(m, new, addr, m.words[addr as int / 64] | 1u64 << (addr % 64), m.used + 1)
-                ==> #[trigger] set_post(m, new, addr),
+                ==> #[trigger] one_more(m, new, addr),
 {
     counts(m);
     assert forall|new: Bitmap|
-        changed_word(m, new, addr, m.words[addr as int / 64] | 1u64 << (addr % 64), m.used + 1) implies #[trigger] set_post(
-        m,
-        new,
-        addr,
-    ) by {
+        changed_word(m, new, addr, m.words[addr as int / 64] | 1u64 << (addr % 64), m.used + 1) implies #[trigger] one_more(m, new, addr) by {
         assert forall|a: int| 0 <= a < m.words.len() * 64 implies #[trigger] bit(new.words@, a) == (a == addr || bit(m.words@, a)) by {
             let (w, b, c) = (m.words[a / 64], addr % 64, (a % 64) as u64);
             assert(b < 64 && c < 64 ==> ((w | 1u64 << b) >> c & 1 == 1 <==> c == b || w >> c & 1 == 1)) by (bit_vector);
@@ -431,11 +505,11 @@ pub(super) proof fn clearing_a_bit(m: Bitmap, addr: u64)
         m.used > 0,
         forall|new: Bitmap|
             changed_word(m, new, addr, m.words[addr as int / 64] & !(1u64 << (addr % 64)), m.used - 1)
-                ==> #[trigger] clear_post(m, new, addr),
+                ==> #[trigger] one_less(m, new, addr),
 {
     assert(in_use(m).remove(addr as int).len() == in_use(m).len() - 1);
     assert forall|new: Bitmap|
-        changed_word(m, new, addr, m.words[addr as int / 64] & !(1u64 << (addr % 64)), m.used - 1) implies #[trigger] clear_post(
+        changed_word(m, new, addr, m.words[addr as int / 64] & !(1u64 << (addr % 64)), m.used - 1) implies #[trigger] one_less(
         m,
         new,
         addr,
@@ -511,7 +585,9 @@ pub(super) proof fn ones_are_pages(pages: u64)
         ones(Seq::empty(), 0).len() == 0,
         forall|words: Seq<u64>|
             words.len() == groups(pages, 64) && none_past(words, pages) ==> #[trigger] set_bits(words, pages) == ones(words, 0),
+        forall|m: Bitmap| no_note(m) ==> #[trigger] notes_ok(m),
 {
+    no_notes();
     assert(ones(Seq::empty(), 0) =~= Set::<int>::empty());
 }
 
@@ -737,14 +813,14 @@ pub(super) proof fn flipping_a_bit(m: Bitmap, addr: u64)
         clearing_a_bit(m, addr);
         assert forall|new: Bitmap| changed_word(m, new, addr, w ^ 1u64 << c, m.used - 1) implies inv(new)
             && #[trigger] in_use(new) == in_use(m).remove(addr as int) by {
-            assert(clear_post(m, new, addr));
+            assert(one_less(m, new, addr));
         }
     } else {
         assert(c < 64 && w >> c & 1 != 1 ==> w ^ 1u64 << c == w | 1u64 << c) by (bit_vector);
         setting_a_bit(m, addr);
         assert forall|new: Bitmap| changed_word(m, new, addr, w ^ 1u64 << c, m.used + 1) implies inv(new)
             && #[trigger] in_use(new) == in_use(m).insert(addr as int) by {
-            assert(set_post(m, new, addr));
+            assert(one_more(m, new, addr));
         }
     }
 }
@@ -843,6 +919,186 @@ pub(super) proof fn lowest_zeros(m: Bitmap, range: std::ops::Range<usize>)
             assert(c < 64 && !w >> c & 1 == 0 ==> w >> c & 1 == 1) by (bit_vector);
         }
     }
+}
+
+/// A new map has no notes: no word is in the list, and no mark is set.
+proof fn no_notes()
+    ensures
+        forall|m: Bitmap| no_note(m) ==> #[trigger] notes_ok(m),
+{
+    assert forall|m: Bitmap| no_note(m) implies #[trigger] notes_ok(m) by {
+        assert forall|a: int| 0 <= a < m.marks.len() * 64 implies !#[trigger] bit(m.marks@, a) by {
+            let b = (a % 64) as u64;
+            assert(0u64 >> b & 1 == 0) by (bit_vector);
+        }
+    }
+}
+
+/// One call of `mark`: the mark of word `i` is one of the map, the test reads it, and with the mark set and the word
+/// in the list, or with nothing changed if it was set, the contract of `mark` holds.
+pub(super) proof fn marking(m: Bitmap, i: usize)
+    requires
+        mark_pre(m, i),
+    ensures
+        ({
+            let (w, b) = (m.marks[i as int / 64], 1u64 << (i % 64));
+            &&& i / 64 < m.marks.len()
+            &&& forall|new: Bitmap|
+                new == (Bitmap { changed: new.changed, marks: new.marks, ..m }) && (if w & b == 0 {
+                    new.marks@ == m.marks@.update(i as int / 64, w | b) && new.changed@ == m.changed@.push(i)
+                } else {
+                    new.marks@ == m.marks@.update(i as int / 64, w) && new.changed@ == m.changed@
+                }) ==> #[trigger] mark_post(m, new, i)
+        }),
+{
+    let (w, b) = (m.marks[i as int / 64], 1u64 << (i % 64));
+    let c = (i % 64) as u64;
+    assert(c < 64 ==> (w & 1u64 << c == 0) == (w >> c & 1 != 1)) by (bit_vector);
+    assert(bit(m.marks@, i as int) == (w & b != 0));
+    assert forall|new: Bitmap|
+        new == (Bitmap { changed: new.changed, marks: new.marks, ..m }) && (if w & b == 0 {
+                    new.marks@ == m.marks@.update(i as int / 64, w | b) && new.changed@ == m.changed@.push(i)
+                } else {
+                    new.marks@ == m.marks@.update(i as int / 64, w) && new.changed@ == m.changed@
+                }) implies #[trigger] mark_post(m, new, i) by {
+        if w & b == 0 {
+            assert(new.changed@.last() == i);
+            assert forall|j: usize| m.changed@.contains(j) implies new.changed@.contains(j) by {
+                let k = choose|k: int| 0 <= k < m.changed.len() && m.changed[k] == j;
+                assert(new.changed[k] == j);
+            }
+            assert forall|a: int| 0 <= a < m.marks.len() * 64 && #[trigger] bit(new.marks@, a) implies new.changed@.contains(
+                a as usize,
+            ) by {
+                let (x, d) = (m.marks[a / 64], (a % 64) as u64);
+                assert(c < 64 && d < 64 ==> ((x | 1u64 << c) >> d & 1 == 1 <==> d == c || x >> d & 1 == 1)) by (bit_vector);
+                if a != i {
+                    assert(bit(m.marks@, a));
+                }
+            }
+        } else {
+            assert(new.marks@ =~= m.marks@);
+        }
+    }
+}
+
+/// One turn of the loop of `take_changed`: the word is one of the map and has a mark to clear, and the loop goes on.
+pub(super) proof fn unmarking(old: Bitmap, m: Bitmap, words: std::collections::BTreeMap<usize, u64>, n: int)
+    requires
+        take_changed_inv(old, m, words, n),
+        n < old.changed.len(),
+    ensures
+        ({
+            let i = old.changed[n];
+            &&& i < m.words.len() && i / 64 < m.marks.len()
+            &&& forall|new: Bitmap, more: std::collections::BTreeMap<usize, u64>, next: int|
+                new == (Bitmap { marks: new.marks, ..m }) && new.marks@ == m.marks@.update(
+                    i as int / 64,
+                    m.marks[i as int / 64] & !(1u64 << (i % 64)),
+                ) && more@ == words@.insert(i, m.words[i as int]) && vstd::std_specs::btree::btree_map_wf(&more) && next == n + 1
+                    ==> #[trigger] take_changed_inv(old, new, more, next)
+        }),
+{
+    let i = old.changed[n];
+    let c = (i % 64) as u64;
+    assert forall|new: Bitmap, more: std::collections::BTreeMap<usize, u64>, next: int|
+        new == (Bitmap { marks: new.marks, ..m }) && new.marks@ == m.marks@.update(
+            i as int / 64,
+            m.marks[i as int / 64] & !(1u64 << (i % 64)),
+        ) && more@ == words@.insert(i, m.words[i as int]) && vstd::std_specs::btree::btree_map_wf(&more) && next == n + 1
+        implies #[trigger] take_changed_inv(old, new, more, next) by {
+        assert forall|j: usize| more@.contains_key(j) <==> exists|k: int| 0 <= k < next && #[trigger] old.changed[k] == j by {
+            if more@.contains_key(j) && j != i {
+                let k = choose|k: int| 0 <= k < n && #[trigger] old.changed[k] == j;
+                assert(k < next);
+            }
+            if exists|k: int| 0 <= k < next && #[trigger] old.changed[k] == j {
+                let k = choose|k: int| 0 <= k < next && #[trigger] old.changed[k] == j;
+                if k < n {
+                    assert(words@.contains_key(j));
+                }
+            }
+        }
+        assert forall|a: int| 0 <= a < new.marks.len() * 64 && #[trigger] bit(new.marks@, a) implies exists|k: int|
+            next <= k < old.changed.len() && #[trigger] old.changed[k] == a by {
+            let (x, d) = (m.marks[a / 64], (a % 64) as u64);
+            assert(c < 64 && d < 64 ==> ((x & !(1u64 << c)) >> d & 1 == 1 <==> d != c && x >> d & 1 == 1)) by (bit_vector);
+            assert(bit(m.marks@, a) && a != i);
+            let k = choose|k: int| n <= k < old.changed.len() && #[trigger] old.changed[k] == a;
+            assert(k != n);
+        }
+    }
+}
+
+/// After the loop of `take_changed`, with the list emptied: the contract holds.
+pub(super) proof fn took(old: Bitmap, m: Bitmap, words: std::collections::BTreeMap<usize, u64>)
+    requires
+        take_changed_inv(old, m, words, old.changed.len() as int),
+    ensures
+        forall|new: Bitmap, r: Changes|
+            new == (Bitmap { changed: new.changed, ..m }) && new.changed@.len() == 0 && r.words == words
+                ==> #[trigger] take_changed_post(old, new, r),
+{
+    assert forall|new: Bitmap, r: Changes|
+        new == (Bitmap { changed: new.changed, ..m }) && new.changed@.len() == 0 && r.words == words
+        implies #[trigger] take_changed_post(old, new, r) by {
+        assert(new.words@ == old.words@);
+        assert(in_use(new) == in_use(old));
+        assert forall|i: usize| #[trigger] words@.contains_key(i) <==> old.changed@.contains(i) by {
+            if old.changed@.contains(i) {
+                let k = choose|k: int| 0 <= k < old.changed.len() && old.changed[k] == i;
+                assert(old.changed[k] == i);
+            }
+        }
+    }
+}
+
+/// The words that `take_changed` took are a bitmap on every valid map of the same pages. On a base from which every
+/// word that differs was noted, they are the map itself.
+pub(super) proof fn taken_is_the_map(m: Bitmap, c: Changes, base: Bitmap)
+    requires
+        inv(m),
+        inv(base),
+        m.pages == base.pages,
+        taken(m, c.words),
+    ensures
+        changes_inv(c, base),
+        noted(m, base) ==> words_of(c, base) == m.words@ && pages_of(c, base) == in_use(m),
+{
+    assert(m.words.len() == base.words.len());
+    assert forall|i: usize| c.words@.contains_key(i) implies i < base.words.len() by {
+        let k = choose|k: int| 0 <= k < m.changed.len() && m.changed[k] == i;
+        assert(m.changed[k] < m.words.len());
+    }
+    assert forall|a: int| base.pages <= a < base.words.len() * 64 implies !#[trigger] bit(words_of(c, base), a) by {
+        assert(!bit(m.words@, a) && !bit(base.words@, a));
+    }
+    if noted(m, base) {
+        assert(words_of(c, base) =~= m.words@);
+    }
+}
+
+// What a checkpoint does with the bitmap. `saved` is the bitmap of the checkpoint before, and every word in which the
+// map differs from it is noted. Pages are taken and given back. Then the changed words are, on `saved`, the map.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn changed_words_are_the_map(m: &mut Bitmap, saved: &mut Bitmap, addr: u64)
+    requires
+        inv(*old(m)),
+        inv(*old(saved)),
+        noted(*old(m), *old(saved)),
+    ensures
+        (final(saved).pages, final(saved).words@) == (final(m).pages, final(m).words@),
+{
+    let page = m.alloc();
+    if m.is_set(addr) {
+        m.clear(addr);
+    }
+    let ghost before = *m;
+    let c = m.take_changed();
+    proof {
+        taken_is_the_map(before, c, *saved);
+    }
+    c.apply(saved);
 }
 
 } // verus!
