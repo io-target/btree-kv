@@ -313,7 +313,8 @@ flowchart TD
     ahead -- no --> rec{"a record<br/>with LSN > L?"}
     rec -- yes --> redo["decode -> replay(lsn, payload)<br/>-> tree.apply"]
     redo --> rec
-    rec -- no more --> ready([the store, as it was at the last durable commit])
+    rec -- no more --> clear["Wal::clear_left_out: if the log ended at a unit<br/>that the ring had no room for, clear it, sync"]
+    clear --> ready([the store, as it was at the last durable commit])
 ```
 
 Replay uses the same `apply` as a live commit. There is one way to change

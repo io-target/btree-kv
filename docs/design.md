@@ -153,7 +153,7 @@ This file describes what is built. It grows with each commit.
   - [42.3 The root slot and the bitmap pages](#423-the-root-slot-and-the-bitmap-pages)
 - [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
 - [44. Verus: a proof of the room rule of the log](#44-verus-a-proof-of-the-room-rule-of-the-log)
-- [45. Verus: a proof of the header check of the log](#45-verus-a-proof-of-the-header-check-of-the-log)
+- [45. Verus: a proof of the unit check of the log](#45-verus-a-proof-of-the-unit-check-of-the-log)
 - [46. TLA+: a model of commit, checkpoint, crash and replay](#46-tla-a-model-of-commit-checkpoint-crash-and-replay)
 - [47. Verus: a proof of the delta page decoders](#47-verus-a-proof-of-the-delta-page-decoders)
 - [48. Verus: what is written is read back](#48-verus-what-is-written-is-read-back)
@@ -701,7 +701,8 @@ An LSN is the number of a record: 1, 2, 3, ...
 |---|---|
 | A unit is one device write, and its checksum covers header and records | A torn unit is simply not a unit |
 | `open` reads what is not a whole unit again before the log ends there | The next append writes over that place, so one bad read must not end the log. `Corrupt` if the header fits only the second time, or if it fits and the unit is whole the second time or its header differs. What is behind the header is not compared: in a torn unit it may never have been written, and may read differently each time |
-| If the log ends at a torn unit, the first `durable` clears its first block and syncs, before it writes | The next unit goes to the same place, with the same LSN and chain. If a crash tore that one too and kept only the blocks that the old unit had lost, and they hold the same bytes in both, the old unit would be whole again. `open` itself writes nothing: a store that it refuses is left as it was |
+| A replay never takes more blocks than the ring has: it ends before a unit that does not fit, and `Store::open` clears that unit as its last step | After a fall back to the older root slot (section 8.1), replay starts at units that were released. Only the first block of a pad is written, so the last pad of the log can reach over that start. No unit behind it is durable: that one goes to block 0, in the place of a unit just read. A unit of records can do so only if a crash lost its last blocks and its checksum still fits, so its write never came back. The first `durable` is too late to clear it: it is whole, and a checkpoint makes room without a write to the log, so the next `open` would replay a batch that this one did not have |
+| If the log ends at a torn unit, the first `durable` clears its first block and syncs, before it writes | The next unit goes to the same place, with the same LSN and chain. If a crash tore that one too and kept only the blocks that the old unit had lost, and they hold the same bytes in both, the old unit would be whole again. `Wal::open` itself writes nothing: a store that is refused is left as it was |
 | Each unit holds the first LSN it carries and the checksum of the unit before it | Replay follows this chain and stops at the first block that is not the next unit. Old bytes left in the ring can never be taken for it |
 | Every unit holds the log id | A log made by an earlier format of the same device is not replayed |
 | A unit never wraps around the ring's end | If it does not fit there, a pad unit fills the rest and the unit goes to block 0. So a unit is always one run of blocks |
@@ -761,6 +762,8 @@ log, and calls them.
 - Two crashes tear the units of two runs at the same place, and the second
   keeps only the block that the first one lost: the old record stays gone.
 - A pad unit that goes to the place of a torn unit is not cleared with it.
+- A batch that one `Store::open` had no room for does not come back in the
+  next one, with only a checkpoint in between.
 - A small ring is written many times over, with releases and restarts in
   between: replay from the tail gives exactly the live records.
 - A position taken while a unit is being written does not skip that unit.
@@ -3595,40 +3598,98 @@ bad operation instead of returning the error, `postcondition not satisfied`.
 
 A commit is applied only if it can be logged, and `check_room` decides
 that (section 9.5). The proof covers `State::needed` and
-`State::check_room`, and the two helpers they call.
+`State::check_room`, the two helpers they call, and the methods of `State`
+that change the ring or the waiting groups.
 
 | Proved | |
 |---|---|
 | `check_room(len)` is `Ok` exactly when | The record fits into a unit, and the blocks in use and the worst case for all waiting records, with this one, fit into the ring |
 | It is `TooLarge` or `Full` exactly when | The first, or only the second, does not hold. No other error comes back |
 | `needed` | Is that worst case: twice the blocks of each waiting unit |
-| The worst case is enough | In a model of `next_unit`: wherever the first waiting unit starts, the units and the pads before them take at most `needed` blocks |
+| A new state has `state_ok`, and every step keeps it | See the next table |
+| The worst case is enough | A write takes at most the blocks that `needed` counted for its group, a pad unit included, wherever the head is |
 | Always | No overflow, no division by zero, no index out of range |
+
+`state_ok` is what the log keeps true between two steps:
+
+| `state_ok` says | |
+|---|---|
+| The ring | The head is a block of it, and `used` is the sum of the blocks of its units |
+| The room | `used` and the worst case for the waiting groups are no more than the blocks of the ring |
+| Each waiting group | It has a record, counts the bytes that its records take, and is no larger than a unit |
+| The LSNs | The waiting groups hold those from the head up to `next_lsn`, in order and with no gap |
+
+While a group is written, it is neither waiting nor in the ring yet. For
+that time, `kept` is `state_ok` with some blocks set aside:
+
+```
+ state_ok --next_group--> 2 * blocks of the unit set aside
+          --put_pad-----> less the blocks of the pad, only if the unit does not fit
+          --put_unit----> state_ok
+```
+
+A pad is shorter than the unit that did not fit, so what is left is enough
+for the unit.
+
+| Method | Its contract says |
+|---|---|
+| `State::new` | `state_ok`, for a head inside the ring |
+| `State::replayed` | It keeps `state_ok`, as long as nothing waits. The unit goes in exactly when the ring has room for it |
+| `State::append` | It keeps `state_ok`, for a record that `check_room` took |
+| `State::next_group`, `put_pad`, `put_unit` | The steps above |
+| `State::push` | Its unit takes its blocks from those set aside |
+| `State::release` | It keeps `state_ok`, and `used` does not grow |
+| `State::position_after` | It changes nothing, and gives the head or the place of a unit in the ring |
+| `Shape::of` | The sizes are `shape_ok`: blocks of 512 bytes or more, at most 64 in a unit |
 
 `append` asks `check_room` first and has no other way to fail. So after an
 `Ok`, an `append` of that length on the same state is not `Full` and not
 `TooLarge`. `Wal::check_room` and `Wal::append` themselves are not under
-Verus: they hold the `RefCell` and a generic device. `State::append`, which
-adds the record, holds neither, and has no contract yet.
+Verus: they hold the `RefCell` and a generic device.
 
 | Part | Where |
 |---|---|
 | The functions, as they ship, each with one attribute line, and one on the constants `HDR` and `MAX_UNIT_BLOCKS` | `src/wal.rs` |
 | The contracts, the lemmas, and what Verus must know of the types | `src/wal/proof.rs` |
-| One line on the loop of `needed`, which names its invariant | `src/wal.rs`, behind `cfg(verus_only)`, as in section 43 |
+| One line on the loops of `needed` and `release`, which names the invariant | `src/wal.rs`, behind `cfg(verus_only)`, as in section 43 |
+| One line that calls a lemma in `Shape::of`, `push`, `append`, `next_group` and `release`: a sum over a queue needs an induction | `src/wal.rs`, behind `cfg(feature = "verify")` |
 
 What the proof trusts, besides what section 42 lists:
 
 | Trusted | Note |
 |---|---|
 | The contract of `usize::div_ceil` in `src/wal/trusted.rs` | `vstd` has none: the quotient, rounded up |
-| `vstd`'s contracts for `VecDeque` (`iter`, `len`, index) | They describe the standard library |
-| `state_ok`: the state that `check_room` finds | Blocks of 512 bytes or more, at most 64 in a unit, no group larger than a unit, and `used` + worst case + 128 is no more than `u64::MAX`. `Wal::with`, `open`, `append`, `next_unit` and `release` keep it, on a device with `max_transfer` above 0 and fewer than `u64::MAX - 128` blocks. The test `the_worst_case_always_fits_into_the_ring` checks it after random steps on a new log |
-| `placed` and `sizes_with` in the proof file describe `next_unit` and `append` | Those two are not under Verus. Change them, and the model must change too |
+| `vstd`'s contracts for `VecDeque` (`new`, `iter`, `len`, index, `push_back`, `pop_front`), `Vec::push`, `vec!`, `Option::expect` and `u32::min` | They describe the standard library |
 
-Test: a wrong body is refused, as in section 42.
+What the callers must keep. They are async or hold the device, so Verus
+does not check them:
 
-## 45. Verus: a proof of the header check of the log
+| Asked of the caller | Why it holds |
+|---|---|
+| `Shape::of`: the device has fewer than `u64::MAX - 128` blocks | No device is that large |
+| `Shape::of`: a block has at most 16 MiB, so that the bytes of a unit fit their 32-bit field | `Store` gives the log a device only after the tree took the block size, and a block is no larger than a page, at most 32 KiB |
+| `State::new`: the LSN is 1 or more, and the block is in the ring | `Position::START` is so. `decode_meta` refuses the LSN 0, and `read_unit` fails at a block past the end, so `open` gives no log back |
+| `State::replayed`: the unit is one that `check_unit` returned for the head | `open` calls the two in this order |
+| `State::append`: `check_room` was `Ok` for this record on this state | `Wal::append` calls the two with no `.await` between them |
+| `next_group`, then `put_pad` if it says so, then `put_unit`, with a group waiting and buffers of one block and of the blocks of the unit | `Wal::next_unit` does this with no `.await` between them. `durable` calls it only for a record that is not durable while no write is in flight, and relies on the device to give buffers of the length asked for |
+| An LSN is left for each record, and `written` does not overflow | A checkpoint refuses an LSN above 2^63 (section 48), and no device lives for 2^64 blocks |
+| No other code changes the ring or the groups | The other fields, `durable`, `writing`, `failed` and `written`, are not in `state_ok` |
+
+Not proved: that `position_after` gives the unit that holds the next record,
+and that `release` stops at the position it is given. The tests of `wal`
+cover both.
+
+The functions `a_replay_keeps_state_ok`, `an_append_keeps_state_ok`,
+`a_write_keeps_state_ok` and `a_release_keeps_state_ok` in the proof file
+call the methods in these orders. The test
+`the_worst_case_always_fits_into_the_ring` looks at the same state after
+random steps of a whole log.
+
+Test: a wrong body is refused, as in section 42: a pad one block larger,
+a `release` that leaves `used` as it is, or an `append` that does not count
+the bytes.
+
+## 45. Verus: a proof of the unit check of the log
 
 Replay after a crash reads the first block of each unit, and
 `Shape::check_header` decides from it how many blocks to read next. The
@@ -3643,9 +3704,20 @@ block is whatever the device has. The proof covers `check_header`,
 | `Some` exactly when | The magic, the log id, the LSN and the checksum of the unit before are the expected ones, and the two rows above can be kept; a pad unit also has no records |
 
 Section 48 proves that the header of a written unit is accepted. `read_unit` and `open`
-are not under Verus, because they hold the generic device. The check that
-the records fill the unit is in `Shape::check_unit`, which holds no device,
-and has no contract yet.
+are not under Verus, because they hold the generic device.
+
+`Shape::check_unit` then checks the whole unit: its checksum, and that the
+records fill it. The proof covers every content of the buffer:
+
+| Proved of `check_unit` | |
+|---|---|
+| Always | No panic, no index out of bounds, no overflow, and the loop over the records ends |
+| On `Some(unit)` | The header is the expected one and covers these blocks. The unit starts at `at`, lies inside the ring, and counts its records from `at.lsn` on |
+| On `Some(unit)`, the next one | There is an LSN after its last one, as `Shape::after` needs. A unit whose LSNs do not fit a `u64` is refused |
+
+Not proved: that every whole unit is accepted, and that a unit which is
+returned has the right checksum and is filled by its records. `open` relies
+on the last one when it cuts the records out; the tests of `wal` cover it.
 
 `read_unit` reads a unit of more than one block, unless it is a pad, a
 second time, as a whole, and takes the number of bytes from that second
@@ -3654,14 +3726,15 @@ unit only if it covers the same `n` blocks. So the proof holds for both
 reads, and the number of bytes fits the buffer before it is used (#42).
 
 The contracts and the lemma are in `src/wal/proof.rs`, as in section 44.
+`check_unit` has one line in its body that calls the lemma.
 The proof trusts what sections 42 and 44 list for the operations used,
-`vstd`'s contract for `from_le_bytes`, and what `check_header_pre` asks of
-the caller:
+`vstd`'s contracts for `from_le_bytes`, `checked_add` and `checked_sub`, and
+what `check_header_pre` and `check_unit_pre` ask of the caller:
 
 | Asked of the caller | Why it holds |
 |---|---|
-| `shape_ok`: blocks of 512 bytes or more, so that a block holds the header, and at most 64 of them in a unit | `Wal::with` refuses smaller blocks and makes no larger unit |
-| `b` is a whole block | `read_unit` allocates one, and relies on the device to give back a buffer of that length |
+| `shape_ok`: blocks of 512 bytes or more, so that a block holds the header, and at most 64 of them in a unit | `Shape::of` makes it so, which is proved (section 44) |
+| `b` is a whole block, and for `check_unit` all the blocks of the unit | `read_unit` allocates them, and relies on the device to give back a buffer of that length |
 | `at.block < blocks` | The first position comes from the root slot, that is, from the device. `read_unit` reads the block at `at.block` first, and a device refuses a block past its end |
 
 Test: a wrong body is refused. Without `blocks <= to_end`, or without the
@@ -3852,8 +3925,9 @@ of `u32_at` and `u64_at`. With all the slice copies in the body of
 `Slot::encode`, Verus gives up (`resource limit exceeded`).
 
 Not proved: the records in a log unit, neither their length fields nor
-their bytes, and `check_unit`, which reads them; `Batch::clear`; the async
-code that carries the bytes to the device and back.
+their bytes, so not that `check_unit` accepts a unit that `encode` wrote;
+`Batch::clear`; the async code that carries the bytes to the device and
+back.
 
 What it trusts, besides what the sections above list:
 
@@ -3866,7 +3940,9 @@ What it trusts, besides what the sections above list:
 They are in the file of `io`, the one layer that `tree`, `kv` and `wal`
 all may name, because Verus takes one contract for a function only.
 
-What the callers must keep. Verus does not check them:
+What the callers must keep. Verus does not check them, but for `wal::encode`:
+there the proof of section 44 checks its two callers, `put_pad` and
+`put_unit`, for buffers of the length that `next_unit` asks for.
 
 | Function | Asked | Why it holds |
 |---|---|---|

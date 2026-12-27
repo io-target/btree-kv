@@ -38,7 +38,7 @@ against the source.
  src/io/file.rs                FileDevice: a plain file, blocking; fill
  src/io/sim.rs                 SimDevice, SimClock, Executor, Rng: the test harness
  src/wal.rs                    Wal: the log ring
- src/wal/proof.rs              what Verus proves about the room rule and the header check (feature `verify`)
+ src/wal/proof.rs              what Verus proves about the room rule, the ring and the unit check (feature `verify`)
  src/wal/trusted.rs            what the proofs of `wal` trust about `std` (feature `verify`)
  src/wal/model/Wal.tla         a TLA+ model of the log ring; Wal.cfg says what TLC checks, Wal.mistakes which
                                mistakes it must report
@@ -167,9 +167,9 @@ And in `tree.rs`:
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `wal.rs` | 560 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
-| `wal/proof.rs` | 380 | | What Verus proves about `State::needed`, `State::check_room` and `Shape::check_header` |
-| `wal/tests.rs` | 300 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
+| `wal.rs` | 740 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
+| `wal/proof.rs` | 1040 | | What Verus proves about the methods of `State` and `Shape`: the room rule, `state_ok`, and the check of a unit |
+| `wal/tests.rs` | 690 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
 
 ### 3.4 `kv`
 
