@@ -1,6 +1,9 @@
 # Traces changed by hand, to show that a run which breaks a rule is refused. scripts/tla.sh puts each change into a
 # real trace, and TLC must refuse it at the event that the line names. A line is the event, a tab, and the
-# sed command that changes the trace; the comment above it says what the changed run did.
+# sed command that changes the trace; the comment above it says what the changed run did. A line with `in`, a tab and
+# the name of a crash test says that the changes below it go into the last trace of that test.
+# this one has everything in it: commits, checkpoints, a crash, an open
+in	a_crash_at_any_write_keeps_every_acknowledged_commit
 # commit returned before its unit was synced
 ret	0,/^<<"usync">>/{//d}
 # a unit does not hold all the records that wait
