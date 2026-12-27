@@ -2220,6 +2220,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_empty_leaf_is_not_unlinked_through_a_wrong_entry() {
+        let mut t = tree();
+        for n in 0..100 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        assert_eq!(t.check(), Ok(100));
+        let [third, fourth, fifth, sixth] = {
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            [3, 4, 5, 6].map(|i| String::from_utf8_lossy(&page::key(root, i)).parse::<u64>().unwrap())
+        };
+        // the leaf of entry 5 is dirty, so the damaged entry 2 can name it without its checksum
+        t.del(&key(fifth, 8));
+        {
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            page::set_child(root, 2, page::child(root, 5));
+        }
+        // both leaves get empty, the one of entry 3 twice: when it is gone, its key leads to entry 2
+        let mut b = Batch::new();
+        for n in (fifth + 1..sixth).chain(third..fourth) {
+            b.del(&key(n, 8));
+        }
+        b.put(&key(third, 8), &[0; 300]);
+        b.del(&key(third, 8));
+        t.apply(&b).unwrap();
+        for n in fifth..sixth {
+            assert_eq!(block_on(t.0.get(&key(n, 8))), Ok(None), "{n}");
+            assert_eq!(t.put(&key(n, 8), &[1; 300]), Ok(()), "{n}");
+            assert_eq!(t.get(&key(n, 8)), Some(vec![1; 300]), "{n}");
+        }
+    }
+
+    #[test]
     fn a_chain_that_names_an_interior_page_is_an_error_not_a_panic() {
         let (mut t, model) = filled(3000, &mut Rng::new(35));
         let mut t = t.reopen();
