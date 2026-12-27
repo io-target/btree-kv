@@ -129,8 +129,10 @@ struct Shape {
     max_unit: usize,
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 impl Shape {
     /// The sizes of a log on a device of this geometry, or why it cannot hold one.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::of_pre(geo) ensures proof::of_post(geo, r)))]
     fn of(geo: Geometry) -> Result<Shape> {
         let bs = geo.block_size as usize;
         if bs < 512 {
@@ -143,6 +145,8 @@ impl Shape {
         if geo.blocks < 4 * u64::from(unit_blocks) {
             return Err(Error::BadDevice("the ring must hold at least four units"));
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::unit_bytes(unit_blocks, bs));
         Ok(Shape {
             bs,
             blocks: geo.blocks,
@@ -221,8 +225,10 @@ impl Shape {
     }
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 impl State {
     /// A log with no unit in the ring, where the next unit goes to `at`.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::new_pre(at) ensures proof::new_post(at, r)))]
     fn new(at: Position) -> State {
         State {
             units: VecDeque::new(),
@@ -238,6 +244,7 @@ impl State {
     }
 
     /// Add a unit that the replay found at the head, with its checksum. False: the ring has no room for it.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::replayed_pre(old(self), shape, unit) ensures proof::replayed_post(old(self), final(self), shape, unit, crc, r)))]
     fn replayed(&mut self, shape: &Shape, unit: Unit, crc: u32) -> bool {
         if unit.blocks > shape.blocks - self.used {
             return false;
@@ -250,9 +257,12 @@ impl State {
     }
 
     /// Add a unit at the end of the ring.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::push_pre(old(self), unit) ensures proof::push_post(old(self), final(self), unit)))]
     fn push(&mut self, unit: Unit) {
         self.used += unit.blocks;
         self.units.push_back(unit);
+        #[cfg(feature = "verify")]
+        proof!(proof::push_keeps(old(self), self, unit));
     }
 
     /// Blocks the waiting records need in the worst case (a pad before each unit), if a record joins that takes `len`
@@ -291,6 +301,7 @@ impl State {
     }
 
     /// Add a record that [`State::check_room`] took and return its LSN.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::append_pre(old(self), shape, record) ensures proof::append_post(old(self), final(self), shape, record, r)))]
     fn append(&mut self, shape: &Shape, record: Vec<u8>) -> Lsn {
         let len = 4 + record.len();
         let lsn = self.next_lsn;
@@ -307,11 +318,14 @@ impl State {
             });
         }
         self.next_lsn += 1;
+        #[cfg(feature = "verify")]
+        proof!(proof::append_keeps(old(self), self, shape, record, lsn));
         lsn
     }
 
     /// Take the oldest waiting group to write it. Returns it, the blocks of its unit, and whether that unit does not
     /// fit before the end of the ring: then a pad unit goes first.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::next_group_pre(old(self), shape) ensures proof::next_group_post(old(self), final(self), shape, r)))]
     fn next_group(&mut self, shape: &Shape) -> (Group, u64, bool) {
         let group = self
             .groups
@@ -319,10 +333,14 @@ impl State {
             .expect("a record above the durable LSN is waiting");
         self.writing = true;
         let blocks = shape.unit_blocks(group.bytes);
-        (group, blocks, blocks > shape.blocks - self.head.block)
+        let wraps = blocks > shape.blocks - self.head.block;
+        #[cfg(feature = "verify")]
+        proof!(proof::next_group_keeps(old(self), self, shape, (group, blocks, wraps)));
+        (group, blocks, wraps)
     }
 
     /// Put a pad unit at the head: it takes the rest of the ring. `b` is its first block, the only one written.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::put_pad_pre(old(self), shape, old(b)) ensures proof::put_pad_post(old(self), final(self), shape, id, old(b), final(b))))]
     fn put_pad(&mut self, shape: &Shape, id: u64, b: &mut [u8]) {
         let unit = Unit {
             at: self.head,
@@ -336,6 +354,7 @@ impl State {
     }
 
     /// Put the unit of `group` at the head. `b` is its `blocks` blocks.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::put_unit_pre(old(self), shape, old(b), group, blocks) ensures proof::put_unit_post(old(self), final(self), shape, id, old(b), final(b), group, blocks, r)))]
     fn put_unit(&mut self, shape: &Shape, id: u64, b: &mut [u8], group: &Group, blocks: u64) -> Unit {
         let unit = Unit {
             at: self.head,
@@ -352,6 +371,7 @@ impl State {
     }
 
     /// Where the unit that holds record `lsn + 1` starts, or the head if that record is not in the ring yet.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::position_after_post(self, r)))]
     fn position_after(&self, lsn: Lsn) -> Position {
         for u in self.units.iter() {
             if u.last > lsn {
@@ -362,7 +382,9 @@ impl State {
     }
 
     /// Give the units before `pos` back to the ring.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::counted(old(self)) ensures proof::release_post(old(self), final(self))))]
     fn release(&mut self, pos: Position) {
+        #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::releasing(old(self), self) invariant_except_break proof::released(old(self), self, it.index@)))]
         for _ in 0..self.units.len() {
             if self.units[0].at == pos {
                 break;
@@ -370,6 +392,8 @@ impl State {
             self.used -= self.units[0].blocks;
             self.units.pop_front();
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::release_keeps(old(self), self));
     }
 }
 

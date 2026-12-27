@@ -398,7 +398,7 @@ fn a_full_ring_refuses_and_a_release_makes_room() {
     assert_eq!(wal.append(rec(n, 3000)), Ok(n + 1));
 }
 
-/// What the proof of the room rule takes for granted about the state (`state_ok` in `proof.rs`).
+/// What `state_ok` in `proof.rs` says of the blocks and the groups, after random steps.
 #[test]
 fn the_worst_case_always_fits_into_the_ring() {
     for seed in 0..20 {
