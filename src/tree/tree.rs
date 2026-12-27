@@ -2029,6 +2029,94 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dirty_leaf_that_a_damaged_entry_names_too_hides_no_key() {
+        // the leaf is entry 3 of the root, and the damaged entry is the one before it, or after it
+        for damaged in [2, 4] {
+            let mut t = tree();
+            for i in 0..100 {
+                t.put(&key(i, 8), &[0; 300]).unwrap();
+            }
+            let mut t = t.reopen();
+            let mut model: Model = (0..100).map(|i| (key(i, 8), vec![0; 300])).collect();
+            assert_eq!(t.check(), Ok(100));
+            let sep: Vec<Vec<u8>> = {
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                (0..page::nslots(root))
+                    .map(|i| page::key(root, i).into_owned())
+                    .collect()
+            };
+            let lost = |k: &[u8]| (&sep[damaged][..]..&sep[damaged + 1][..]).contains(&k);
+            // the first key of the leaf goes: the entry at or below it is then in the leaf before
+            assert!(t.del(&sep[3]));
+            model.remove(&sep[3]);
+            {
+                // it names an address that was free, and that the leaf got since
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                page::set_child(root, damaged, page::child(root, 3));
+            }
+            for k in (0..100).map(|i| key(i, 8)) {
+                let got = block_on(t.0.get(&k));
+                let le = block_on(t.0.get_le_with(&k, |k, _| k.to_vec()));
+                if lost(&k) {
+                    assert!(matches!(got, Err(Error::Corrupt(_))), "entry {damaged}: {got:?}");
+                    assert!(matches!(le, Err(Error::Corrupt(_))), "entry {damaged}: {le:?}");
+                    continue;
+                }
+                assert_eq!(got, Ok(model.get(&k).cloned()), "entry {damaged}");
+                let (below, _) = model.range(..=k).next_back().unwrap();
+                if lost(below) {
+                    assert!(matches!(le, Err(Error::Corrupt(_))), "entry {damaged}: {le:?}");
+                } else {
+                    assert_eq!(le.as_ref(), Ok(&Some(below.clone())), "entry {damaged}");
+                }
+            }
+            let mut seen = Vec::new();
+            let end = block_on(t.0.scan(&mut Cursor::new(b"", None), |k, _| {
+                seen.push(k.to_vec());
+                ControlFlow::Continue(())
+            }));
+            assert!(matches!(end, Err(Error::Corrupt(_))), "entry {damaged}: {end:?}");
+            let before: Vec<_> = model.keys().take_while(|k| !lost(k)).cloned().collect();
+            assert_eq!(seen, before, "entry {damaged}");
+        }
+    }
+
+    #[test]
+    fn a_dirty_interior_page_that_a_damaged_entry_names_too_hides_no_key() {
+        // the page is entry 2 of the root, and the damaged entry is the one before it, or after it
+        for damaged in [1, 3] {
+            let mut t = tree();
+            for n in 0..700 {
+                t.put(&key(n, 500), b"v").unwrap();
+            }
+            let mut t = t.reopen();
+            assert_eq!(t.check(), Ok(700));
+            let root = t.0.core.borrow_mut().root_page_mut().to_vec();
+            assert!(page::level(&root) > 1 && page::nslots(&root) > 3);
+            let from = page::key(&root, damaged);
+            let to = (damaged + 1 < page::nslots(&root)).then(|| page::key(&root, damaged + 1));
+            t.put(&page::key(&root, 2), b"v").unwrap();
+            {
+                let mut core = t.0.core.borrow_mut();
+                let root = core.root_page_mut();
+                page::set_child(root, damaged, page::child(root, 2));
+            }
+            for k in (0..700).map(|n| key(n, 500)) {
+                let got = block_on(t.0.get(&k));
+                let le = block_on(t.0.get_le_with(&k, |k, _| k.to_vec()));
+                if *k >= *from && to.as_ref().is_none_or(|to| *k < **to) {
+                    assert!(matches!(got, Err(Error::Corrupt(_))), "entry {damaged}: {got:?}");
+                    assert!(matches!(le, Err(Error::Corrupt(_))), "entry {damaged}: {le:?}");
+                } else {
+                    assert_eq!((got, le), (Ok(Some(b"v".to_vec())), Ok(Some(k))), "entry {damaged}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_neighbour_in_the_wrong_place_is_not_merged() {
         // the entry after the thin leaf, or before it, names the first leaf of the tree, or the last one
         for (entry, of_last) in [(3, false), (3, true), (1, false), (1, true)] {

@@ -438,6 +438,18 @@ A child reference to an address that is not in use (free, or given up as
 in section 8.3) is `Corrupt` before anything is read. Within a step the
 tree and the pages in use agree, so only damage explains it.
 
+A dirty page has no checksum to compare yet, so a damaged entry can name
+one that belongs to another entry. Two checks look for this:
+
+| Check | When |
+|---|---|
+| The level is the one the parent expects | At every step down |
+| The page lies in the range its parent gives it | Before a batch changes anything, and in every scan step. A `get` or `get_le` checks only when the key is below or above all keys of the leaf: a key in the leaf, or between two of its keys, belongs to it. If `get_le` goes on to the leaf before, that one is checked too |
+
+A page that fails is `Corrupt` too. The ranges are those of the parent as it
+is now: when a range delete removes the entries beside a damaged one, its
+range grows, and the wrong page can then lie in it.
+
 ### 6.3 Shadow addresses
 
 A page that was written is never written again in place.
