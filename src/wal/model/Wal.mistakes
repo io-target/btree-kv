@@ -1,0 +1,21 @@
+# Deliberate mistakes, to show that each rule can fail. scripts/tla.sh puts each into a copy of Wal.tla, and TLC must
+# report the rule. A line is the rule, a tab, and the sed command that makes the mistake; the comment above it says what
+# the mistake is.
+# the first unit after a torn one is written without the clear
+Torn	s/pc' = IF torn = None THEN "write" ELSE "clear"/pc' = "write"/
+# the clear of a torn unit is not synced before the unit at its place is written
+Torn	/^SyncClear ==/,/^$/s/safe' = dev/safe' = safe/
+# a pad unit is not synced before the unit after it is written
+Replay	/^Sync ==/,/^$/s/safe' = dev/safe' = IF Len(todo) = 2 THEN safe ELSE dev/
+# a unit counts as durable before its sync
+Replay	/^Sync ==/,/^$/s/safe' = dev/safe' = IF Len(todo) = 1 THEN safe ELSE dev/
+# replay does not compare the checksum of the unit before
+Replay	s/ \/\\ b.prev = at.prev$//
+# the room for a record leaves out the pad unit
+Replay	s/2 \* BlocksOf(groups)/BlocksOf(groups)/
+# release gives back every unit, not only those before the position
+Position	s/ring' = Released(ring, pos)/ring' = Released(ring, head)/
+# a new log does not clear the first block
+Replay	s/dev' = \[dev EXCEPT !\[0\] = Zero\]/dev' = dev/
+# a position taken while a unit is written skips that unit
+Position	s/later == {i \\in 1 .. Len(ring) :/later == {i \\in 1 .. Len(ring) - Len(todo) :/
