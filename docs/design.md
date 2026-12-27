@@ -1106,7 +1106,7 @@ leaf:
 |---|---|
 | The root of the tree, not in memory | It stays: the tree knows its address |
 | An address that is not in use, a root slot, or a page of the bitmap, the change lists or the deltas | Nothing: it is no page to give up |
-| A page that an entry which stays in the same parent names too | If it is not in memory and both name the same version, it is read first. Its last key, followed from the root, leads to its good entry. If that is the dead entry, the page is given up at once. If it is another one, in this parent or in another, the page does not join the dead list |
+| A page that an entry which stays in the same parent names too | If it is not in memory and both name the same version, it is read first. Its last key, followed from the root, leads to its good entry. For an interior page with one entry, a page below it gives the key: the first one with more entries, or the leaf. If that is the dead entry, the page is given up at once. If it is another one, in this parent or in another, the page does not join the dead list |
 | A page in memory of another level, or one that the tree, followed to the first key of the page, still names | It stays. Pages missing on that way are read first; if one cannot be read, the page is given up: nothing can reach it while that page is unreadable |
 
 A page that stays must not hide damage either. If a page that died
@@ -1124,10 +1124,10 @@ does this. If they are in different parents, two rules do:
 
 The batch is not refused for a page that two entries of one parent name:
 that would depend on the addresses that pages have, and a replay of the log
-gives out other ones. Nor is it if the page is damaged on the device,
-because it passes with the page in memory. The page then stays, at most as a
-leak, and a read through the damaged entry fails too. Only an I/O error of
-the read is one for the batch. If the page is not in memory and the two name
+gives out other ones. Nor is it if the page, or one on the way down to the
+key, is damaged on the device, because it passes with the pages in memory.
+The page then stays, at most as a leak, and a read through the damaged entry
+fails too. Only an I/O error of the read is one for the batch. If the page is not in memory and the two name
 different versions, it stays unread: a read through the damaged entry finds
 the wrong checksum. The pages read count as misses of the batch, so with a
 cold cache very many of them can make it `BatchTooLarge`.
@@ -1142,10 +1142,12 @@ Not all such damage is found:
   be opened.
 - The good entry is damaged too, for example because two have changed
   places.
-- The page is an interior page with one entry. Its only separator may lie
-  outside its range, so it does not tell which entry is the good one. If the
-  entries are in different parents, this matters only for a page that is
-  read after `finish`.
+- The entries are in different parents, and the page is an interior page with
+  one entry that is read after `finish`. Its only separator may lie outside
+  its range, so it does not tell which entry is the good one.
+- The page is an interior page with one entry that a split in the same batch
+  made, at an address that a damaged entry already named, and the page below
+  it is not in memory. The prepare phase cannot know that page.
 
 One more case is left, the other way round. A leaf entry can name a page
 that is not in memory and
