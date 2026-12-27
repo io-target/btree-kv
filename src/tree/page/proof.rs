@@ -2,7 +2,7 @@
 //! page as `valid_page` says; on such a page each read accessor returns what the format says, and `search` finds the
 //! place of a key; `rebuild` keeps a page and its entries, and `clear` gives an empty page; `insert_leaf` and
 //! `insert_child` add one entry, or leave the page as it is; `set_value` changes one value and `remove` takes one entry
-//! out. Only the feature `verify` compiles this file.
+//! out; `split` shares the entries of a page between two and loses none. Only the feature `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -1617,7 +1617,7 @@ pub proof fn packed_as_is(p: Seq<u8>, n: int)
 }
 
 // The contracts as a caller uses them. `open_entry` moves the entries of a page together: that keeps the page valid,
-// each entry in its place and the map. `remove` and `split` clear a page: a leaf is then valid and has no entry. If
+// each entry in its place and the map. `remove` and `tidy` clear a page: a leaf is then valid and has no entry. If
 // one of the two loses its contract, or says less, Verus refuses this or `rebuild_takes_any_prefix`.
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
 fn writers_keep_their_contracts(p: &mut [u8], i: usize)
@@ -1645,7 +1645,7 @@ fn writers_keep_their_contracts(p: &mut [u8], i: usize)
     assert(rest_of_header_stays(old(p)@, p@));
 }
 
-// `insert_leaf` and `split` give `rebuild` another prefix than the page has: all of its contract holds for any `q`.
+// `insert_leaf` and `tidy` give `rebuild` another prefix than the page has: all of its contract holds for any `q`.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn rebuild_takes_any_prefix(p: &mut [u8], q: usize)
     requires
@@ -1735,13 +1735,13 @@ pub proof fn used_with_fits(p: Seq<u8>, q: usize)
     assert(n * (old - q) == n * old - n * q) by (nonlinear_arith);
 }
 
-/// The contract of `best_prefix`: a prefix that the page may get, and that `extra` starts with. Not that it is the
-/// longest.
+/// The contract of `best_prefix`: a prefix that the page may get, and that `extra` starts with. Without `extra`, and
+/// with two entries or more, it is no shorter than the one the page has. Not that it is the longest.
 pub open(super) spec fn best_prefix_post(p: Seq<u8>, extra: Option<&[u8]>, q: usize) -> bool {
     &&& may_be_prefix(p, q)
     &&& match extra {
         Some(k) => begins(k@, prefix_for(p, q as int)),
-        None => true,
+        None => nslots_of(p) >= 2 ==> q >= prefix_len_of(p),
     }
 }
 
@@ -2983,6 +2983,376 @@ fn remove_takes_any_page(p: &mut [u8], i: usize)
         view_of(final(p)@) == view_of(old(p)@).remove(key_of(old(p)@, i as int)),
 {
     super::remove(p, i);
+}
+
+/// The contract of `tidy`: the page is whole and has no holes, and each entry keeps its index, its key and the bytes
+/// after it.
+pub open(super) spec fn tidy_post(old: Seq<u8>, new: Seq<u8>) -> bool {
+    &&& whole_page(new) && holes_of(new) == 0
+    &&& new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old)
+    &&& rest_of_header_stays(old, new)
+    &&& same_entries(old, new)
+    &&& view_of(new) == view_of(old)
+}
+
+/// The hint in `tidy`: the page has room for itself with the prefix that `best_prefix` gives. With two entries or
+/// more that prefix is no shorter than the old one, so no entry grows; one entry grows by what the prefix loses.
+pub(super) proof fn tidy_fits(p: Seq<u8>)
+    requires
+        whole_page(p),
+    ensures
+        forall|q: usize| #[trigger] best_prefix_post(p, None, q) && nslots_of(p) > 0 ==> rebuild_pre(p, q),
+{
+    let (n, old) = (nslots_of(p), prefix_len_of(p));
+    assert forall|q: usize| #[trigger] best_prefix_post(p, None, q) && n > 0 implies rebuild_pre(p, q) by {
+        packed_sum(p, n, q as int);
+        assert(q + n * (old - q) <= old) by (nonlinear_arith)
+            requires
+                n == 1 || n >= 2 && q >= old,
+        ;
+    }
+}
+
+/// The first `b` entries take at least what the first `a` of them take, and that is not below zero.
+proof fn used_rises(p: Seq<u8>, a: int, b: int)
+    requires
+        0 <= a <= b,
+    ensures
+        0 <= used_of(p, a) <= used_of(p, b),
+    decreases b,
+{
+    if a < b {
+        used_rises(p, a, b - 1);
+    } else if b > 0 {
+        used_rises(p, a - 1, b - 1);
+    }
+}
+
+/// The first `m` entries of `r`, which are as long as those of `l` from `at` on, take what those take.
+proof fn used_moved(l: Seq<u8>, r: Seq<u8>, at: int, m: int)
+    requires
+        0 <= at,
+        0 <= m,
+        forall|j: int|
+            0 <= j < m ==> entry_len_of(r, #[trigger] slot_of(r, j)) == entry_len_of(l, slot_of(l, at + j)),
+    ensures
+        used_of(r, m) == used_of(l, at + m) - used_of(l, at),
+    decreases m,
+{
+    if m > 0 {
+        used_moved(l, r, at, m - 1);
+        assert(entry_len_of(r, slot_of(r, m - 1)) == entry_len_of(l, slot_of(l, at + m - 1)));
+    }
+}
+
+/// The map of the first `at + m` entries of `l` is that of the first `at` and that of the first `m` of `r`, which
+/// are those of `l` from `at` on.
+proof fn view_joins(l: Seq<u8>, r: Seq<u8>, at: int, m: int)
+    requires
+        0 <= at,
+        0 <= m,
+        forall|j: int|
+            #![trigger key_of(r, j)]
+            #![trigger rest_of(r, j)]
+            0 <= j < m ==> key_of(r, j) == key_of(l, at + j) && rest_of(r, j) == rest_of(l, at + j),
+    ensures
+        view_to(l, at + m) == view_to(l, at).union_prefer_right(view_to(r, m)),
+    decreases m,
+{
+    if m > 0 {
+        view_joins(l, r, at, m - 1);
+        assert(key_of(r, m - 1) == key_of(l, at + m - 1) && rest_of(r, m - 1) == rest_of(l, at + m - 1));
+        assert(view_to(l, at + m) =~= view_to(l, at).union_prefer_right(view_to(r, m)));
+    } else {
+        assert(view_to(l, at) =~= view_to(l, at).union_prefer_right(view_to(r, 0)));
+    }
+}
+
+/// A key of the map is the key of an entry.
+proof fn view_keys(p: Seq<u8>, n: int, k: Seq<u8>) -> (j: int)
+    requires
+        view_to(p, n).dom().contains(k),
+    ensures
+        0 <= j < n && key_of(p, j) == k,
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else if key_of(p, n - 1) == k {
+        n - 1
+    } else {
+        view_keys(p, n - 1, k)
+    }
+}
+
+/// What `split` needs: a whole page, an index up to the number of its entries, and a page of the same size and kind
+/// that is empty as `init` and `clear` leave one.
+pub open(super) spec fn split_pre(l: Seq<u8>, r: Seq<u8>, at: usize) -> bool {
+    &&& whole_page(l) && at <= nslots_of(l)
+    &&& header_ok(r) && r.len() == l.len() && kind_of(r) == kind_of(l)
+    &&& nslots_of(r) == 0 && prefix_len_of(r) == 0 && heap_of(r) == r.len() && holes_of(r) == 0
+}
+
+/// The contract of `split`, where `l0` and `r0` are the pages before. Both pages are whole, and valid but for an
+/// interior page that got no entry. The left one keeps its first `at` entries and the right one has the others, in
+/// their order. Every key of the left is below every key of the right, and the two maps together are the old map.
+pub open(super) spec fn split_post(l0: Seq<u8>, r0: Seq<u8>, l: Seq<u8>, r: Seq<u8>, at: usize) -> bool {
+    let n = nslots_of(l0);
+    &&& whole_page(l) && whole_page(r)
+    &&& is_leaf_of(l0) || at > 0 ==> valid_page(l)
+    &&& is_leaf_of(l0) || at < n ==> valid_page(r)
+    &&& l.len() == l0.len() && kind_of(l) == kind_of(l0) && level_of(l) == level_of(l0)
+    &&& r.len() == r0.len() && kind_of(r) == kind_of(r0) && level_of(r) == level_of(r0)
+    &&& rest_of_header_stays(l0, l) && rest_of_header_stays(r0, r)
+    &&& nslots_of(l) == at && nslots_of(r) == n - at
+    &&& forall|j: int|
+        #![trigger key_of(l, j)]
+        #![trigger rest_of(l, j)]
+        0 <= j < at ==> key_of(l, j) == key_of(l0, j) && rest_of(l, j) == rest_of(l0, j)
+    &&& forall|j: int|
+        #![trigger key_of(r, j)]
+        #![trigger rest_of(r, j)]
+        0 <= j < n - at ==> key_of(r, j) == key_of(l0, at + j) && rest_of(r, j) == rest_of(l0, at + j)
+    &&& forall|a: Seq<u8>, b: Seq<u8>|
+        #![trigger view_of(l).dom().contains(a), view_of(r).dom().contains(b)]
+        view_of(l).dom().contains(a) && view_of(r).dom().contains(b) ==> below(a, b)
+    &&& view_of(l).union_prefer_right(view_of(r)) == view_of(l0)
+}
+
+/// What holds in the loop of `split`, where `l0` and `r0` are the pages before: the left page is as it was, and the
+/// right one is whole and holds the entries `at..i` of the left one, which take `moved` bytes.
+pub open(super) spec fn moving(
+    l0: Seq<u8>,
+    l: Seq<u8>,
+    r0: Seq<u8>,
+    r: Seq<u8>,
+    at: usize,
+    n: usize,
+    moved: usize,
+    i: usize,
+) -> bool {
+    &&& l == l0 && split_pre(l, r0, at) && n == nslots_of(l) && at <= i <= n
+    &&& whole_page(r) && r.len() == r0.len() && kind_of(r) == kind_of(r0) && level_of(r) == level_of(r0)
+    &&& rest_of_header_stays(r0, r)
+    &&& prefix_len_of(r) == prefix_len_of(l) && prefix_of(r) == prefix_of(l)
+    &&& nslots_of(r) == i - at
+    &&& moved == used_of(l, i as int) - used_of(l, at as int)
+    &&& holes_of(l) + moved <= l.len() - heap_of(l)
+    &&& forall|j: int|
+        #![trigger key_of(r, j)]
+        #![trigger rest_of(r, j)]
+        0 <= j < i - at ==> key_of(r, j) == key_of(l, at + j) && rest_of(r, j) == rest_of(l, at + j)
+}
+
+/// The hint in `split` before its loop: with the prefix of the left page, the right one is still an empty page.
+pub(super) proof fn split_begins(l: Seq<u8>, r0: Seq<u8>, r: Seq<u8>, at: usize)
+    requires
+        split_pre(l, r0, at),
+        r.len() == r0.len(),
+        r[super::field::PREFIX_LEN as int] == prefix_len_of(l),
+        r.subrange(super::HDR as int, slots_at_of(l)) == prefix_of(l),
+        forall|x: int|
+            0 <= x < r.len() && x != super::field::PREFIX_LEN && !(super::HDR <= x < slots_at_of(l)) ==> r[x] == r0[x],
+    ensures
+        moving(l, l, r0, r, at, nslots_of(l) as usize, 0, at),
+{
+    assert(r.subrange(10, 12) =~= r0.subrange(10, 12));
+    assert(r.subrange(12, 14) =~= r0.subrange(12, 14));
+    assert(r.subrange(14, 16) =~= r0.subrange(14, 16));
+    assert(prefix_of(r) =~= prefix_of(l));
+}
+
+/// The hint in the loop of `split`: entry `i` of the left page can be read, the right page has room for it, and with
+/// its bytes in that room the loop may go on.
+pub(super) proof fn moves_one(l: Seq<u8>, r0: Seq<u8>, r: Seq<u8>, at: usize, n: usize, moved: usize, i: usize)
+    requires
+        moving(l, l, r0, r, at, n, moved, i),
+        i < n,
+    ensures
+        entry_ok(l, i as int),
+        0 <= slot_of(l, i as int),
+        slots_at_of(l) + super::SLOT * i + 2 <= l.len(),
+        free_space_of(r) >= entry_len_of(l, slot_of(l, i as int)) + super::SLOT,
+        forall|mid: Seq<u8>, new: Seq<u8>, j: int, len: int, to: int, moved2: usize, i2: usize|
+            #![trigger opened(r, mid, j, len, to), moving(l, l, r0, new, at, n, moved2, i2)]
+            {
+                let off = slot_of(l, i as int);
+                &&& opened(r, mid, j, len, to) && j == i - at && len == entry_len_of(l, off)
+                &&& new == mid.subrange(0, to) + l.subrange(off, off + len) + mid.subrange(to + len, mid.len() as int)
+                &&& moved2 == moved + len && i2 == i + 1
+            } ==> moving(l, l, r0, new, at, n, moved2, i2),
+{
+    let (ii, a) = (i as int, at as int);
+    let (off, q) = (slot_of(l, ii), prefix_len_of(l));
+    let hdr = if is_leaf_of(l) { 4int } else { 2int };
+    let k = key_of(l, ii);
+    assert(entry_ok(l, ii));
+    assert(prefix_of(l).len() == q);
+    assert forall|j: int| 0 <= j < i - at implies entry_len_of(r, #[trigger] slot_of(r, j)) == entry_len_of(
+        l,
+        slot_of(l, a + j),
+    ) by {
+        assert(key_of(r, j) == key_of(l, a + j) && rest_of(r, j) == rest_of(l, a + j));
+        assert(entry_ok(r, j) && entry_ok(l, a + j));
+        len_of_entry(r, j);
+        len_of_entry(l, a + j);
+    }
+    used_moved(l, r, a, i - at);
+    used_rises(l, a, ii);
+    used_rises(l, ii + 1, n as int);
+    assert forall|j: int| 0 <= j < i - at implies below(#[trigger] key_of(r, j), k) by {
+        assert(key_of(r, j) == key_of(l, a + j));
+        whole_keys_rise(l, a + j, ii);
+    }
+    assert forall|mid: Seq<u8>, new: Seq<u8>, j: int, len: int, to: int, moved2: usize, i2: usize|
+        #![trigger opened(r, mid, j, len, to), moving(l, l, r0, new, at, n, moved2, i2)]
+        {
+            &&& opened(r, mid, j, len, to) && j == i - at && len == entry_len_of(l, off)
+            &&& new == mid.subrange(0, to) + l.subrange(off, off + len) + mid.subrange(to + len, mid.len() as int)
+            &&& moved2 == moved + len && i2 == i + 1
+        } implies moving(l, l, r0, new, at, n, moved2, i2) by {
+        assert(new.subrange(to, to + 2) =~= l.subrange(off, off + 2));
+        if is_leaf_of(l) {
+            assert(new.subrange(to + 2, to + 4) =~= l.subrange(off + 2, off + 4));
+        }
+        assert(new.subrange(to + hdr, to + hdr + k.len() - q) =~= k.skip(q));
+        assert(written(r, r, mid, new, j, len, to, k));
+        written_at(r, r, mid, new, j, len, to, k);
+        written_in(r, r, mid, new, j, len, to, k);
+        assert(rest_of(new, j) =~= rest_of(l, ii));
+        assert(prefix_of(new) =~= prefix_of(mid));
+    }
+}
+
+/// The hint in `split` after its loop, where `l` is the left page with its new count and holes: both pages are whole,
+/// and when `tidy` has written them again, they are what `split` promises.
+pub(super) proof fn halves(l0: Seq<u8>, r0: Seq<u8>, l: Seq<u8>, r: Seq<u8>, at: usize, n: usize, moved: usize)
+    requires
+        moving(l0, l0, r0, r, at, n, moved, n),
+        l.len() == l0.len(),
+        forall|x: int|
+            0 <= x < l.len() && !(super::field::NSLOTS <= x < super::field::NSLOTS + 2) && !(super::field::HOLES <= x
+                < super::field::HOLES + 2) ==> l[x] == l0[x],
+        nslots_of(l) == at,
+        holes_of(l) == holes_of(l0) + moved,
+    ensures
+        whole_page(l) && whole_page(r),
+        forall|l2: Seq<u8>, r2: Seq<u8>|
+            #![trigger tidy_post(l, l2), tidy_post(r, r2)]
+            tidy_post(l, l2) && tidy_post(r, r2) ==> split_post(l0, r0, l2, r2, at),
+{
+    let a = at as int;
+    let q = prefix_len_of(l0);
+    let s = slots_at_of(l0);
+    assert(l.subrange(12, 14) =~= l0.subrange(12, 14));
+    assert(prefix_of(l) =~= prefix_of(l0));
+    assert(prefix_of(l0).len() == q);
+    assert forall|j: int| 0 <= j < a implies #[trigger] slot_of(l, j) == slot_of(l0, j) && end_of(l, j) == end_of(l0, j)
+        && suffix_of(l, j) == suffix_of(l0, j) && key_of(l, j) == key_of(l0, j) && rest_of(l, j) == rest_of(l0, j) by {
+        assert(entry_ok(l0, j));
+        assert(l.subrange(s + 2 * j, s + 2 * j + 2) =~= l0.subrange(s + 2 * j, s + 2 * j + 2));
+        entry_stays(l0, l, j, j, super::HDR as int);
+    }
+    assert forall|j: int| 0 <= j < a implies #[trigger] entry_ok(l, j) by {
+        assert(slot_of(l, j) == slot_of(l0, j) && entry_ok(l0, j));
+    }
+    assert forall|i: int, j: int| 0 <= i < j < a implies #[trigger] apart(l, i, j) by {
+        assert(slot_of(l, i) == slot_of(l0, i) && slot_of(l, j) == slot_of(l0, j) && apart(l0, i, j));
+    }
+    assert forall|j: int| 0 < j < a implies #[trigger] rises(l, j) by {
+        assert(slot_of(l, j - 1) == slot_of(l0, j - 1) && slot_of(l, j) == slot_of(l0, j) && rises(l0, j));
+    }
+    assert forall|j: int| 0 <= j < a implies entry_len_of(l, #[trigger] slot_of(l, j)) == len_for(l0, q, j) by {
+        assert(slot_of(l, j) == slot_of(l0, j) && end_of(l, j) == end_of(l0, j));
+    }
+    used_is_packed(l0, l, q, a);
+    packed_as_is(l0, a);
+    assert(whole_page(l));
+    assert forall|j: int|
+        #![trigger key_of(l, j)]
+        #![trigger rest_of(l, j)]
+        0 <= j < a implies key_of(l, j) == key_of(l0, j) && rest_of(l, j) == rest_of(l0, j) by {
+        assert(slot_of(l, j) == slot_of(l0, j));
+    }
+    same_view(l0, l, a);
+    view_joins(l0, r, a, n - at);
+    assert forall|l2: Seq<u8>, r2: Seq<u8>|
+        #![trigger tidy_post(l, l2), tidy_post(r, r2)]
+        tidy_post(l, l2) && tidy_post(r, r2) implies split_post(l0, r0, l2, r2, at) by {
+        assert forall|j: int|
+            #![trigger key_of(l2, j)]
+            #![trigger rest_of(l2, j)]
+            0 <= j < a implies key_of(l2, j) == key_of(l0, j) && rest_of(l2, j) == rest_of(l0, j) by {
+            assert(key_of(l2, j) == key_of(l, j) && rest_of(l2, j) == rest_of(l, j));
+        }
+        assert forall|j: int|
+            #![trigger key_of(r2, j)]
+            #![trigger rest_of(r2, j)]
+            0 <= j < n - at implies key_of(r2, j) == key_of(l0, a + j) && rest_of(r2, j) == rest_of(l0, a + j) by {
+            assert(key_of(r2, j) == key_of(r, j) && rest_of(r2, j) == rest_of(r, j));
+        }
+        assert forall|x: Seq<u8>, y: Seq<u8>|
+            view_of(l2).dom().contains(x) && view_of(r2).dom().contains(y) implies below(x, y) by {
+            let (i, j) = (view_keys(l2, a, x), view_keys(r2, n - at, y));
+            assert(key_of(l2, i) == key_of(l0, i) && key_of(r2, j) == key_of(l0, a + j));
+            whole_keys_rise(l0, i, a + j);
+        }
+    }
+}
+
+// `split` as `put_in` uses it on a full leaf: both halves are valid leaves, no key is lost, and the key that did not
+// fit may be searched for and put into either half. If the contract says less, Verus refuses this.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_full_leaf_is_split(left: &mut [u8], right: &mut [u8], at: usize, k: &[u8], v: &[u8])
+    requires
+        valid_page(old(left)@),
+        is_leaf_of(old(left)@),
+        at <= nslots_of(old(left)@),
+        split_pre(old(left)@, old(right)@, at),
+        k.len() <= max_key_of(old(left)@.len() as int),
+        v.len() <= u16::MAX,
+{
+    let n = super::nslots(left);
+    super::split(left, right, at);
+    assert(valid_page(left@) && valid_page(right@) && is_leaf_of(left@) && is_leaf_of(right@));
+    assert(left@.len() == old(left)@.len() && right@.len() == old(right)@.len());
+    assert(nslots_of(left@) == at && nslots_of(right@) == n - at);
+    assert(view_of(left@).union_prefer_right(view_of(right@)) == view_of(old(left)@));
+    assert(rest_of_header_stays(old(left)@, left@) && rest_of_header_stays(old(right)@, right@));
+    assert forall|x: Seq<u8>, y: Seq<u8>|
+        view_of(left@).dom().contains(x) && view_of(right@).dom().contains(y) implies below(x, y) by {}
+    assert(view_of(left@).dom().disjoint(view_of(right@).dom())) by {
+        assert forall|x: Seq<u8>| view_of(left@).dom().contains(x) implies !view_of(right@).dom().contains(x) by {
+            order_equal(x, x);
+        }
+    }
+    if at < n {
+        assert(key_of(right@, 0) == key_of(old(left)@, at as int));
+    }
+    if at > 0 {
+        assert(rest_of(left@, at - 1) == rest_of(old(left)@, at - 1));
+    }
+    if let Err(i) = super::search(right, k) {
+        let _ = super::insert_leaf(right, i, k, v);
+    }
+    if let Err(i) = super::search(left, k) {
+        let _ = super::insert_leaf(left, i, k, v);
+    }
+}
+
+// An interior page is split between two of its entries, as `add_entry` does with a full parent: both halves are
+// valid. A half without an entry is whole, and not valid.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_full_parent_is_split(left: &mut [u8], right: &mut [u8], at: usize)
+    requires
+        valid_page(old(left)@),
+        !is_leaf_of(old(left)@),
+        split_pre(old(left)@, old(right)@, at),
+{
+    super::split(left, right, at);
+    assert(0 < at < nslots_of(old(left)@) ==> valid_page(left@) && valid_page(right@));
+    assert(whole_page(left@) && whole_page(right@));
+    assert(at == 0 ==> !valid_page(left@));
 }
 
 /// The contract of `validate`.
