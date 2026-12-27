@@ -3,6 +3,9 @@ use crate::io::sim::{Executor, Rng, SimDevice, block_on};
 use crate::io::{Geometry, IoResult};
 use std::cell::Cell;
 use std::rc::Rc;
+use tape::Tape;
+
+mod tape;
 
 const ID: u64 = 7;
 
@@ -92,9 +95,12 @@ fn records_appended_during_a_write_go_out_together() {
 
 #[test]
 fn a_crash_keeps_every_durable_record_and_only_whole_records() {
+    let mut traces = Vec::new();
     for nth in 1..60 {
         let d = dev(1024, nth);
-        let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+        let tape = Rc::new(Tape::default());
+        let wal = block_on(Wal::create(tape.on(&d), ID)).unwrap();
+        tape.created();
         d.crash_at_write(nth);
         let mut rng = Rng::new(nth);
         let (mut appended, mut durable) = (Vec::new(), 0);
@@ -103,10 +109,14 @@ fn a_crash_keeps_every_durable_record_and_only_whole_records() {
             if wal.append(r.clone()).is_err() {
                 break;
             }
+            tape.appended(&wal);
             appended.push(r);
             if rng.below(3) == 0 {
                 match block_on(wal.durable(n)) {
-                    Ok(()) => durable = n as usize,
+                    Ok(()) => {
+                        tape.durable(n);
+                        durable = n as usize;
+                    }
                     Err(e) => {
                         assert_eq!(e, Error::Io(crate::io::Error::Dead));
                         assert_eq!(wal.append(rec(0, 8)), Err(e), "a failed log takes nothing more");
@@ -115,12 +125,20 @@ fn a_crash_keeps_every_durable_record_and_only_whole_records() {
                 }
             }
         }
-        let (_, got) = replay(&Rc::new(d.restart()), Position::START);
+        let d = Rc::new(d.restart());
+        let (wal, got) = replay(&d, Position::START);
+        tape.opened(&d, Position::START, &wal);
         assert!(got.len() >= durable, "{} durable, {} replayed", durable, got.len());
         for (i, (lsn, r)) in got.iter().enumerate() {
             assert_eq!((*lsn, r), (i as u64 + 1, &appended[i]), "a prefix of what was appended");
         }
+        traces.push(tape.trace());
     }
+    tape::save(
+        "a_crash_keeps_every_durable_record_and_only_whole_records",
+        1024,
+        &traces,
+    );
 }
 
 /// A device with a volatile write cache: a write is on `media` only after a sync. The power goes at the sync after
@@ -169,13 +187,20 @@ impl Device for Cached {
 #[test]
 fn a_crash_does_not_bring_back_a_record_that_the_crash_before_lost() {
     const LEN: usize = 60 * 512 - HDR - 4;
+    let mut traces = Vec::new();
     for case in 0..64 {
         let d = dev(256, 1);
-        let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+        let tape = Rc::new(Tape::default());
+        let wal = block_on(Wal::create(tape.on(&d), ID)).unwrap();
+        tape.created();
         for n in 1..=4 {
             wal.append(rec(n, LEN)).unwrap();
+            tape.appended(&wal);
             block_on(wal.durable(n)).unwrap();
-            wal.release(wal.position_after(n));
+            tape.durable(n);
+            tape.release(&wal, n - 1);
+            assert_eq!(wal.free_blocks(), 196, "the unit at the position stays");
+            tape.release(&wal, n);
         }
         let start = wal.position_after(4);
         assert_eq!(start.block, 240, "a unit of 60 blocks does not fit before the end");
@@ -187,16 +212,22 @@ fn a_crash_does_not_bring_back_a_record_that_the_crash_before_lost() {
                 cache: RefCell::default(),
                 syncs: Cell::new(plan % 2),
             });
-            let wal = block_on(Wal::open(cached.clone(), ID, start, |_, _| {})).unwrap();
+            let wal = block_on(Wal::open(tape.on(&cached), ID, start, |_, _| {})).unwrap();
+            tape.opened(&d, start, &wal);
             let lsn = wal.append(rec(100 * run, LEN)).unwrap();
+            tape.appended(&wal);
             let durable = block_on(wal.durable(lsn)).is_ok();
+            if durable {
+                tape.durable(lsn);
+            }
             for (i, (block, buf)) in cached.cache.take().into_iter().enumerate() {
                 if plan >> (1 + i) & 1 == 1 {
                     block_on(d.write_at(block, buf)).0.unwrap();
                 }
             }
 
-            let (_, got) = replay(&d, start);
+            let (wal, got) = replay(&d, start);
+            tape.opened(&d, start, &wal);
             let least = had.len() + usize::from(durable);
             had.push((lsn, rec(100 * run, LEN)));
             assert!(got.len() >= least, "case {case}, run {run}: a durable record is gone");
@@ -206,7 +237,13 @@ fn a_crash_does_not_bring_back_a_record_that_the_crash_before_lost() {
             );
             had = got;
         }
+        traces.push(tape.trace());
     }
+    tape::save(
+        "a_crash_does_not_bring_back_a_record_that_the_crash_before_lost",
+        256,
+        &traces,
+    );
 }
 
 /// Two runs append a record of three blocks at the same place, and the power goes in each. The first crash loses the
@@ -214,8 +251,10 @@ fn a_crash_does_not_bring_back_a_record_that_the_crash_before_lost() {
 /// write if that has three: it holds the same bytes in both units.
 #[test]
 fn a_crash_does_not_make_a_torn_unit_whole_with_the_next_unit_at_its_place() {
+    let mut traces = Vec::new();
     for second in 0..2 {
         let d = dev(1024, 1);
+        let tape = Rc::new(Tape::default());
         drop(block_on(Wal::create(d.clone(), ID)).unwrap());
         for (n, syncs, kept) in [(1, 0, 0..2), (2, second, 2..3)] {
             let cached = Rc::new(Cached {
@@ -224,20 +263,29 @@ fn a_crash_does_not_make_a_torn_unit_whole_with_the_next_unit_at_its_place() {
                 syncs: Cell::new(syncs),
             });
             let mut got = 0;
-            let wal = block_on(Wal::open(cached.clone(), ID, Position::START, |_, _| got += 1)).unwrap();
+            let wal = block_on(Wal::open(tape.on(&cached), ID, Position::START, |_, _| got += 1)).unwrap();
+            tape.opened(&d, Position::START, &wal);
             assert_eq!(got, 0, "run {n}");
             let mut r = rec(n, 8);
             r.resize(1200, 9);
             wal.append(r).unwrap();
+            tape.appended(&wal);
             block_on(wal.durable(1)).unwrap_err();
             let (at, buf) = cached.cache.take().pop().unwrap();
             for (i, block) in buf.chunks(512).enumerate().filter(|(i, _)| kept.contains(i)) {
                 block_on(d.write_at(at + i as u64, block.to_vec())).0.unwrap();
             }
         }
-        let (_, got) = replay(&d, Position::START);
+        let (wal, got) = replay(&d, Position::START);
+        tape.opened(&d, Position::START, &wal);
         assert!(got.is_empty(), "sync {second}: a record that the run did not have");
+        traces.push(tape.trace());
     }
+    tape::save(
+        "a_crash_does_not_make_a_torn_unit_whole_with_the_next_unit_at_its_place",
+        1024,
+        &traces,
+    );
 }
 
 #[test]
