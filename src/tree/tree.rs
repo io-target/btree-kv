@@ -1801,7 +1801,7 @@ pub(crate) mod tests {
         // the last entry but one of the first page of `level` is damaged: it names the page of entry 1 of the second
         // one; the range goes from the last entry of the first page to the end of the second one, or to the third one
         for (level, to_next) in [(1, false), (1, true), (2, false), (2, true)] {
-            for state in ["clean", "dirty", "emptied", "behind"] {
+            for state in ["clean", "dirty", "emptied", "behind", "evicted"] {
                 let at = format!("{level} {to_next} {state}");
                 let mut t = tree();
                 for n in 0..700 {
@@ -1820,17 +1820,18 @@ pub(crate) mod tests {
                     let last = (0..700).map(|n| key(n, 500)).rfind(|k| *k < to).unwrap();
                     to = [last, vec![0]].concat();
                 }
-                if state != "clean" {
+                if !["clean", "evicted"].contains(&state) {
                     t.put(&good, &[0; 300]).unwrap();
                 }
                 {
                     let mut core = t.0.core.borrow_mut();
                     let named = page::child(core.page_mut(second), 1);
                     page::set_child(core.page_mut(first), n - 2, named);
-                    if state == "behind" {
-                        // the page before it is not in memory, so that one waits for a read
-                        let before = page::child(core.page_mut(second), 0);
-                        let f = core.clean_pages(level - 1).iter().find(|p| p.1 == before).unwrap().0;
+                    if ["behind", "evicted"].contains(&state) {
+                        // the page before it is not in memory, so that one waits for a read; or the page itself
+                        let entry = usize::from(state == "evicted");
+                        let waits = page::child(core.page_mut(second), entry);
+                        let f = core.clean_pages(level - 1).iter().find(|p| p.1 == waits).unwrap().0;
                         core.evict(f);
                     }
                 }
@@ -1854,9 +1855,102 @@ pub(crate) mod tests {
                         }
                     }
                 };
-                check("at once");
+                if state != "evicted" {
+                    check("at once");
+                }
+                block_on(t.0.reap()).unwrap();
+                check("after reap");
             }
         }
+    }
+
+    #[test]
+    fn a_living_page_whose_only_separator_lies_in_the_range_stays() {
+        let mut t = tree();
+        for n in 0..700 {
+            t.put(&key(n, 500), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        assert_eq!((t.height(), t.check()), (4, Ok(700)));
+        // the page of entry 1 of the second page of level 2 keeps one entry
+        let (f, start, second, next) = {
+            let mut core = t.0.core.borrow_mut();
+            let above = core.clean_pages(2)[1].0;
+            let named = page::child(core.page_mut(above), 1);
+            let (start, next) = (
+                page::key(core.page_mut(above), 1).into_owned(),
+                page::key(core.page_mut(above), 2).into_owned(),
+            );
+            let f = core.clean_pages(1).iter().find(|p| p.1 == named).unwrap().0;
+            (f, start, page::key(core.page_mut(f), 1).into_owned(), next)
+        };
+        block_on(t.0.del_range(&second, &next)).unwrap();
+        {
+            // its separator lies below its range
+            let mut core = t.0.core.borrow_mut();
+            let p = core.page_mut(f);
+            assert_eq!(page::nslots(p), 1);
+            let child = page::child(p, 0);
+            page::remove(p, 0);
+            assert!(page::insert_child(p, 0, &key(5, 500), child));
+        }
+        t.flush();
+        {
+            // entry 1 of the first page of level 2 is damaged: it names that page, which is not in memory
+            let mut core = t.0.core.borrow_mut();
+            let above = core.clean_pages(2);
+            let named = page::child(core.page_mut(above[1].0), 1);
+            page::set_child(core.page_mut(above[0].0), 1, named);
+            let f = core.clean_pages(1).iter().find(|p| p.1 == named).unwrap().0;
+            core.evict(f);
+        }
+        // everything before the page goes, so that its separator leads to it
+        let end = [below(&start), vec![0]].concat();
+        block_on(t.0.del_range(b"", &end)).unwrap();
+        block_on(t.0.reap()).unwrap();
+        for n in 0..700 {
+            let k = key(n, 500);
+            let gone = k < start || (&second..&next).contains(&&k);
+            assert_eq!(block_on(t.0.get(&k)), Ok((!gone).then(|| vec![0; 300])), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_dead_page_that_a_damaged_entry_made_the_root_stays() {
+        let mut t = tree();
+        for n in 0..700 {
+            t.put(&key(n, 500), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        assert_eq!((t.height(), t.check()), (4, Ok(700)));
+        let (from, last, addr) = {
+            // entry 0 of the first page of level 2 is damaged: it names the page of entry 1 of the second one, which is
+            // not in memory
+            let mut core = t.0.core.borrow_mut();
+            let above = core.clean_pages(2);
+            let named = page::child(core.page_mut(above[1].0), 1);
+            let p = core.page_mut(above[0].0);
+            page::set_child(p, 0, named);
+            let keys = (page::key(p, 2).into_owned(), page::key(p, 1).into_owned());
+            let f = core.clean_pages(1).iter().find(|p| p.1 == named).unwrap().0;
+            core.evict(f);
+            (keys.0, keys.1, named.addr)
+        };
+        // the entries 0 and 1 stay, a read brings the dead page in, and then entry 1 goes too
+        block_on(t.0.del_range(&from, &key(700, 500))).unwrap();
+        let bad = block_on(t.0.get(&key(0, 500)));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        let mut b = Batch::new();
+        for k in (0..700).map(|n| key(n, 500)).filter(|k| last <= *k && *k < from) {
+            b.del(&k);
+        }
+        t.apply(&b).unwrap();
+        assert_eq!(t.0.core.borrow().root_addr(), addr);
+        assert!(t.0.core.borrow().has_dead());
+        // The deleted keys of that page are back. Without a root, nothing could be read at all.
+        t.flush();
+        t.flush();
+        t.reopen();
     }
 
     #[test]
