@@ -1,10 +1,17 @@
-//! What Verus proves about the decoders of a delta page: [`entries`](super::entries) and the functions it calls. No
-//! content of a page makes them panic, and what they return lies inside the input. Only the feature `verify` compiles
-//! this file.
+//! What Verus proves about the leaf deltas. The decoders of a delta page, [`entries`](super::entries) and the
+//! functions it calls: no content of a page makes them panic, and what they return lies inside the input.
+//! [`apply`](super::apply): it returns for any list of changes, and on `Ok` the leaf is valid and its map is the old
+//! one with the changes applied. Only the feature `verify` compiles this file.
 
 use vstd::prelude::*;
 
 use super::Entry;
+// stable Rust, which only checks that this file compiles, does not see the spec functions of another file
+#[cfg(verus_only)]
+use crate::tree::page::proof::{
+    insert_leaf_post, insert_leaf_pre, is_leaf_of, leaf_changes, leaf_still, max_entry_pre, max_key_of, place,
+    remove_post, remove_pre, set_value_post, set_value_pre, valid_page, value_of, value_pre, view_of,
+};
 
 verus! {
 
@@ -34,12 +41,23 @@ pub open(super) spec fn change_size(s: Seq<u8>) -> Option<int> {
     }
 }
 
-/// `c` is the change `s` begins with, and its slices are the bytes of `s` right after the lengths.
+/// The key of the change `s` begins with.
+pub open(super) spec fn key_in(s: Seq<u8>) -> Seq<u8> {
+    let at = if s[0] == 1 { 5int } else { 3int };
+    s.subrange(at, at + len_at(s, 1))
+}
+
+/// The value of the put `s` begins with. `None`: it begins with a delete.
+pub open(super) spec fn value_in(s: Seq<u8>) -> Option<Seq<u8>> {
+    let at = 5 + len_at(s, 1);
+    if s[0] == 1 { Some(s.subrange(at, at + len_at(s, 3))) } else { None }
+}
+
+/// `c` is the change `s` begins with: its slices are the bytes of `s` right after the lengths.
 pub open(super) spec fn change_reads(c: (&[u8], Option<&[u8]>), s: Seq<u8>) -> bool {
-    let n = len_at(s, 1);
-    match c.1 {
-        Some(val) => s[0] == 1 && c.0@ =~= s.subrange(5, 5 + n) && val@ =~= s.subrange(5 + n, 5 + n + len_at(s, 3)),
-        None => s[0] == 2 && c.0@ =~= s.subrange(3, 3 + n),
+    c.0@ =~= key_in(s) && match c.1 {
+        Some(val) => value_in(s) matches Some(v) && val@ =~= v,
+        None => s[0] == 2,
     }
 }
 
@@ -103,6 +121,276 @@ pub open(super) spec fn entries_inv(p: &[u8], used: usize, at: usize, out: Seq<E
 /// What holds in the inner loop of `entries`: `changes` is whole changes exactly when `rest`, not yet read, is.
 pub open(super) spec fn changes_inv(changes: Seq<u8>, rest: Seq<u8>) -> bool {
     whole_changes(changes) == whole_changes(rest)
+}
+
+/// A change of `s` names the key `k`: a put or a delete.
+pub open(super) spec fn names(s: Seq<u8>, k: Seq<u8>) -> bool
+    decreases s.len(),
+{
+    change_size(s) matches Some(n) && (key_in(s) == k || names(s.skip(n), k))
+}
+
+/// A change of `s` puts the value `v` at the key `k`.
+pub open(super) spec fn puts(s: Seq<u8>, k: Seq<u8>, v: Seq<u8>) -> bool
+    decreases s.len(),
+{
+    change_size(s) matches Some(n) && (key_in(s) == k && value_in(s) == Some(v) || puts(s.skip(n), k, v))
+}
+
+/// The two maps have the same at `k`: the same value, or both nothing.
+pub open(super) spec fn same_at(a: Map<Seq<u8>, Seq<u8>>, b: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>) -> bool {
+    a.contains_key(k) == b.contains_key(k) && (a.contains_key(k) ==> a[k] == b[k])
+}
+
+/// The map `new` is the map `old` with the changes `s` applied. A key that no change names is as it was. A key that
+/// a change puts has the value of that put: so all puts of one key have the same value, and a put wins over a delete
+/// of its key, whichever comes first. Any other key that a change names is not there: the list only deletes it.
+pub open(super) spec fn applied(old: Map<Seq<u8>, Seq<u8>>, new: Map<Seq<u8>, Seq<u8>>, s: Seq<u8>) -> bool {
+    &&& forall|k: Seq<u8>| !#[trigger] names(s, k) ==> same_at(old, new, k)
+    &&& forall|k: Seq<u8>, v: Seq<u8>| #[trigger] puts(s, k, v) ==> new.contains_pair(k, v)
+    &&& forall|k: Seq<u8>| #[trigger] names(s, k) && new.contains_key(k) ==> puts(s, k, new[k])
+}
+
+/// What `apply` needs: a valid leaf.
+pub open(super) spec fn apply_pre(p: Seq<u8>) -> bool {
+    valid_page(p) && is_leaf_of(p)
+}
+
+/// The contract of `apply`. `Ok`: the leaf is valid, the changes are whole, and the map of the leaf is the old one
+/// with the changes applied. `Err`: nothing is said of the page.
+pub open(super) spec fn apply_post(old: Seq<u8>, new: Seq<u8>, s: Seq<u8>, r: Result<(), &'static str>) -> bool {
+    r is Ok ==> leaf_still(old, new) && whole_changes(s) && applied(view_of(old), view_of(new), s)
+}
+
+/// What holds in a pass of `apply` over the changes `s`, of which `rest` is not yet read. `old` is the map before the
+/// pass and `now` the map so far. The first pass leaves of a named key nothing, or the value of one of its puts. The
+/// second pass only adds puts, and the map has every put that it read.
+pub open(super) spec fn passing(
+    old: Map<Seq<u8>, Seq<u8>>,
+    now: Map<Seq<u8>, Seq<u8>>,
+    s: Seq<u8>,
+    rest: Seq<u8>,
+    insert: bool,
+) -> bool {
+    &&& whole_changes(s) == whole_changes(rest)
+    &&& forall|k: Seq<u8>| #[trigger] names(rest, k) ==> names(s, k)
+    &&& forall|k: Seq<u8>, v: Seq<u8>| #[trigger] puts(rest, k, v) ==> puts(s, k, v)
+    &&& forall|k: Seq<u8>| !#[trigger] names(s, k) ==> same_at(old, now, k)
+    &&& if insert {
+        &&& forall|k: Seq<u8>| #[trigger] old.contains_key(k) ==> now.contains_pair(k, old[k])
+        &&& forall|k: Seq<u8>| #[trigger] now.contains_key(k) && !old.contains_key(k) ==> puts(s, k, now[k])
+        &&& forall|k: Seq<u8>, v: Seq<u8>| #[trigger] puts(s, k, v) ==> puts(rest, k, v) || now.contains_pair(k, v)
+    } else {
+        forall|k: Seq<u8>| #[trigger] names(s, k) && now.contains_key(k) ==> names(rest, k) || puts(s, k, now[k])
+    }
+}
+
+/// The invariant of the loop of `pass`: `p0` is the leaf before the pass, `p` the leaf now.
+pub open(super) spec fn pass_inv(p0: Seq<u8>, p: Seq<u8>, s: Seq<u8>, rest: Seq<u8>, insert: bool) -> bool {
+    leaf_still(p0, p) && passing(view_of(p0), view_of(p), s, rest, insert)
+}
+
+/// The contract of `pass`. `Ok`: the invariant holds with all changes read.
+pub open(super) spec fn pass_post(
+    old: Seq<u8>,
+    new: Seq<u8>,
+    s: Seq<u8>,
+    insert: bool,
+    r: Result<(), &'static str>,
+) -> bool {
+    r is Ok ==> pass_inv(old, new, s, Seq::empty(), insert)
+}
+
+/// The map `next` is the map `now` after a pass read the change that `rest` begins with: the same but at the key of
+/// the change. The first pass leaves there nothing, or the value of the put. The second pass does nothing for a
+/// delete; for a put it adds the value, or finds it there.
+pub open(super) spec fn stepped(
+    now: Map<Seq<u8>, Seq<u8>>,
+    next: Map<Seq<u8>, Seq<u8>>,
+    rest: Seq<u8>,
+    insert: bool,
+) -> bool {
+    let k = key_in(rest);
+    &&& forall|j: Seq<u8>|
+        #![trigger now.contains_key(j)]
+        #![trigger next.contains_key(j)]
+        j != k ==> same_at(now, next, j)
+    &&& match value_in(rest) {
+        Some(v) => if insert {
+            next.contains_pair(k, v) && (now.contains_key(k) ==> now[k] == v)
+        } else {
+            !next.contains_key(k) || next[k] == v
+        },
+        None => if insert {
+            same_at(now, next, k)
+        } else {
+            !next.contains_key(k)
+        },
+    }
+}
+
+/// Such a step keeps what holds in the pass.
+proof fn step_keeps(
+    old: Map<Seq<u8>, Seq<u8>>,
+    now: Map<Seq<u8>, Seq<u8>>,
+    next: Map<Seq<u8>, Seq<u8>>,
+    s: Seq<u8>,
+    rest: Seq<u8>,
+    insert: bool,
+)
+    requires
+        passing(old, now, s, rest, insert),
+        change_size(rest) is Some,
+    ensures
+        stepped(now, next, rest, insert) ==> passing(old, next, s, rest.skip(change_size(rest).unwrap()), insert),
+{
+    let (k, after) = (key_in(rest), rest.skip(change_size(rest).unwrap()));
+    assert(names(rest, k) && (value_in(rest) matches Some(v) ==> puts(rest, k, v)));
+    assert forall|j: Seq<u8>| #[trigger] names(after, j) implies names(rest, j) by {}
+    assert forall|j: Seq<u8>, v: Seq<u8>| #[trigger] puts(after, j, v) implies puts(rest, j, v) by {}
+}
+
+/// The invariant of `pass` holds for the page `new` and what follows the change that `rest` begins with.
+pub open(super) spec fn goes_on(p0: Seq<u8>, new: Seq<u8>, s: Seq<u8>, rest: Seq<u8>, insert: bool) -> bool {
+    pass_inv(p0, new, s, rest.skip(change_size(rest).unwrap()), insert)
+}
+
+/// What holds when a writer of the page was called at the place `i` of the key of the put that `rest` begins with,
+/// with its value `v`, and left the page `new`. `set_value` that gives `false` changed nothing. After `set_value`
+/// in the first pass and after `insert_leaf` in the second, the pass goes on.
+pub open(super) spec fn wrote(
+    p0: Seq<u8>,
+    p: Seq<u8>,
+    new: Seq<u8>,
+    s: Seq<u8>,
+    rest: Seq<u8>,
+    insert: bool,
+    i: usize,
+    v: Seq<u8>,
+) -> bool {
+    let k = key_in(rest);
+    let on = goes_on(p0, new, s, rest, insert);
+    &&& place(p, k, i as int, true) && set_value_post(p, new, i, v, false) ==> new == p
+    &&& place(p, k, i as int, true) && set_value_post(p, new, i, v, true) && !insert ==> on
+    &&& place(p, k, i as int, false) && insert_leaf_post(p, new, i, k, v, true) && insert ==> on
+}
+
+/// The hint in `pass`, before a change is read. `k` is the key of the change that `rest` begins with and `x` its
+/// value. Whatever `search` finds, the writers of the page may be called as `pass` calls them, and the pass goes on:
+/// with the page as it is where `pass` does nothing, and with the page `new` that a writer leaves.
+pub proof fn reads_one(p0: Seq<u8>, p: &[u8], s: Seq<u8>, rest: Seq<u8>, insert: bool)
+    requires
+        pass_inv(p0, p@, s, rest, insert),
+    ensures
+        max_entry_pre(p.len()),
+        change_size(rest) is Some ==> {
+            // not as one tuple: a trigger would then hold the tuple, and never match
+            let k = key_in(rest);
+            let x = value_in(rest);
+            let stays = goes_on(p0, p@, s, rest, insert);
+            &&& forall|i: usize| #[trigger]
+                place(p@, k, i as int, true) ==> {
+                    &&& value_pre(p, i) && set_value_pre(p@, i) && remove_pre(p@, i)
+                    &&& insert && (x matches Some(v) ==> v =~= value_of(p@, i as int)) ==> stays
+                }
+            &&& forall|i: usize| #[trigger]
+                place(p@, k, i as int, false) ==> {
+                    &&& x is Some && k.len() <= max_key_of(p.len() as int) ==> insert_leaf_pre(p@, i, k, x.unwrap())
+                    &&& !insert || x is None ==> stays
+                }
+            &&& forall|i: usize, new: Seq<u8>, v: Seq<u8>|
+                #![trigger set_value_post(p@, new, i, v, false)]
+                #![trigger set_value_post(p@, new, i, v, true)]
+                #![trigger insert_leaf_post(p@, new, i, k, v, true)]
+                x == Some(v) ==> wrote(p0, p@, new, s, rest, insert, i, v)
+            &&& forall|i: usize, new: Seq<u8>| #[trigger]
+                remove_post(p@, new, i) && place(p@, k, i as int, true) && !insert
+                    ==> goes_on(p0, new, s, rest, insert)
+        },
+{
+    let none = Seq::<u8>::empty();
+    leaf_changes(p, none, none, 0, none);
+    if change_size(rest) is Some {
+        let (k, x) = (key_in(rest), value_in(rest));
+        let (old, now) = (view_of(p0), view_of(p@));
+        let stays = goes_on(p0, p@, s, rest, insert);
+        step_keeps(old, now, now, s, rest, insert);
+        assert forall|i: usize| #[trigger] place(p@, k, i as int, true) implies {
+            &&& value_pre(p, i) && set_value_pre(p@, i) && remove_pre(p@, i)
+            &&& insert && (x matches Some(v) ==> v =~= value_of(p@, i as int)) ==> stays
+        } by {
+            leaf_changes(p, none, k, i, none);
+        }
+        assert forall|i: usize| #[trigger] place(p@, k, i as int, false) implies {
+            &&& x is Some && k.len() <= max_key_of(p.len() as int) ==> insert_leaf_pre(p@, i, k, x.unwrap())
+            &&& !insert || x is None ==> stays
+        } by {
+            leaf_changes(p, none, k, i, if x is Some { x.unwrap() } else { none });
+        }
+        assert forall|i: usize, new: Seq<u8>, v: Seq<u8>|
+            #![trigger set_value_post(p@, new, i, v, false)]
+            #![trigger set_value_post(p@, new, i, v, true)]
+            #![trigger insert_leaf_post(p@, new, i, k, v, true)]
+            x == Some(v) implies wrote(p0, p@, new, s, rest, insert, i, v) by {
+            leaf_changes(p, new, k, i, v);
+            step_keeps(old, now, view_of(new), s, rest, insert);
+        }
+        assert forall|i: usize, new: Seq<u8>| #[trigger]
+            remove_post(p@, new, i) && place(p@, k, i as int, true) && !insert implies goes_on(p0, new, s, rest, insert)
+        by {
+            leaf_changes(p, new, k, i, none);
+            step_keeps(old, now, view_of(new), s, rest, insert);
+        }
+    }
+}
+
+// `apply` as `Core::install` uses it, for one entry of a chain after the other: a leaf with changes applied is a leaf
+// that takes the next changes. If the contract loses that, Verus refuses this. `applied_examples` checks what it says of
+// the map.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn apply_keeps_its_contract(p: &mut [u8], first: &[u8], second: &[u8], k: &[u8])
+    requires
+        apply_pre(old(p)@),
+{
+    if super::apply(p, first).is_ok() {
+        assert(whole_changes(first@) && applied(view_of(old(p)@), view_of(p@), first@));
+        assert(!names(first@, k@) ==> same_at(view_of(old(p)@), view_of(p@), k@));
+        let _ = super::apply(p, second);
+    }
+}
+
+/// The contract on single changes, where it leaves one map only; and on a put with a delete of its key after it,
+/// where the put wins.
+proof fn applied_examples(old: Map<Seq<u8>, Seq<u8>>, new: Map<Seq<u8>, Seq<u8>>, s: Seq<u8>)
+    requires
+        applied(old, new, s),
+        change_size(s) is Some,
+    ensures
+        change_size(s) == Some(s.len() as int) ==> new == match value_in(s) {
+            Some(v) => old.insert(key_in(s), v),
+            None => old.remove(key_in(s)),
+        },
+        ({
+            let t = s.skip(change_size(s).unwrap());
+            value_in(s) is Some && change_size(t) is Some && key_in(t) == key_in(s) && value_in(t) is None
+                ==> new.contains_pair(key_in(s), value_in(s).unwrap())
+        }),
+{
+    let (k, t) = (key_in(s), s.skip(change_size(s).unwrap()));
+    assert(names(s, k) && (value_in(s) matches Some(v) ==> puts(s, k, v)));
+    if change_size(s) == Some(s.len() as int) {
+        assert(t.len() == 0);
+        let one = match value_in(s) {
+            Some(v) => old.insert(k, v),
+            None => old.remove(k),
+        };
+        assert forall|j: Seq<u8>| #[trigger]
+            new.contains_key(j) == one.contains_key(j) && (new.contains_key(j) ==> new[j] == one[j]) by {
+            assert(!names(t, j) && !puts(t, k, new[k]));
+            assert(if j != k { !names(s, j) } else { new.contains_key(k) ==> puts(s, k, new[k]) });
+        }
+        assert(new =~= one);
+    }
 }
 
 /// The contracts on plain numbers, so that a slip in the format shows here.

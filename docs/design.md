@@ -163,6 +163,7 @@ This file describes what is built. It grows with each commit.
 - [52. Verus: one entry more, by `insert_leaf` and `insert_child`](#52-verus-one-entry-more-by-insert_leaf-and-insert_child)
 - [53. Verus: `remove` and `set_value` keep a page valid](#53-verus-remove-and-set_value-keep-a-page-valid)
 - [54. Verus: one page becomes two, by `split`](#54-verus-one-page-becomes-two-by-split)
+- [55. Verus: a list of changes applied to a leaf, by `delta::apply`](#55-verus-a-list-of-changes-applied-to-a-leaf-by-deltaapply)
 
 ## 1. `io`: the device and the clock
 
@@ -3743,8 +3744,8 @@ bytes read from the device. The proof covers `take`, `take_u16`,
 Not proved: that a good page is accepted, that every entry comes back,
 that its fields, `changes` too, come from the right offsets, and that a
 page is refused if it is not the one `named` or if its entries do not end
-where it says. `apply` and `merge`, which call `next_change`, are not
-under Verus.
+where it says. Two other functions call `next_change`: `pass`, the helper
+of `apply`, has section 55, and `merge` is not under Verus.
 
 | Part | Where |
 |---|---|
@@ -3859,8 +3860,9 @@ It also trusts `crc32c_append` (section 42.3) and `vstd`'s contracts for
 the other operations used, such as `from_le_bytes`, `copy_from_slice`,
 slices of slices and a `for` over a range.
 
-What the callers must keep. Verus does not check them. `validate` and
-`max_key` ask nothing, and only `validate` calls `take`:
+What the callers must keep. Verus checks them only in callers that have a
+contract: most of `page.rs`, and outside it `delta::apply` (section 55).
+`validate` and `max_key` ask nothing, and only `validate` calls `take`:
 
 | Function | Asked | Why it holds |
 |---|---|---|
@@ -3877,8 +3879,8 @@ for `clear` of a leaf (section 51), for the two inserts (section 52), for
 `set_value`, for `remove` unless it takes the only entry of an interior
 page (section 53), and for `split` unless it leaves an interior page
 without an entry (section 54); for the others, the model tests call
-`validate` after the changes. It is not proved that each caller passes
-`i < nslots(p)`.
+`validate` after the changes. Outside `page.rs`, it is proved
+only for `delta::apply` that the caller passes `i < nslots(p)`.
 
 Test: a wrong body is refused. If `validate` does not look at the result
 of `take`, or lets equal keys pass, Verus says `invariant not satisfied at
@@ -3928,9 +3930,10 @@ It also trusts the order of byte slices (`std_orders_bytes`, section 49)
 and `vstd`'s contracts for the other operations used, such as
 `starts_with`, `get` with a range and `extend_from_slice`.
 
-What the callers must keep. Verus does not check them. Each line follows
-from `valid_page(p)`, `i < nslots(p)` and, for `value` and `child`, the
-kind of the page:
+What the callers must keep. Verus checks them only in callers that have a
+contract: most of `page.rs`, and outside it `delta::apply` (section 55).
+Each line follows from `valid_page(p)`, `i < nslots(p)` and, for `value` and
+`child`, the kind of the page:
 
 | Function | Asked | Why it holds |
 |---|---|---|
@@ -3950,9 +3953,10 @@ That a page stays valid when it changes is proved only for `rebuild`, for
 `clear` of a leaf (section 51), for the two inserts (section 52), for
 `set_value`, for `remove` unless it takes the only entry of an interior
 page (section 53), and for `split` unless it leaves an interior page
-without an entry (section 54). It is not proved that each caller passes an
-`i` in range and a page of the right kind. `lsn` and `split_point` read a
-page too and have no contract yet.
+without an entry (section 54). Outside `page.rs`, it is proved
+only for `delta::apply` that the caller passes an `i` in range and a page of
+the right kind. `lsn` and `split_point` read a page too and have no contract
+yet.
 `ChildRef::write` is marked `external`: Verus does not look at it, and
 nothing proved here calls it.
 
@@ -4098,8 +4102,8 @@ without an entry; there is room for both children.
 | The spec functions, the contracts, the lemmas | `src/tree/page/proof.rs` |
 | Trusted | Nothing new. The proof uses `to_le_bytes` (`src/io/trusted.rs`), the order of byte slices (section 49) and `vstd`'s contracts, such as that of `copy_within` |
 
-What the callers must keep. Verus does not check them; the reasons are
-read from the code:
+What the callers must keep. Verus checks them for `delta::apply` only
+(section 55); the other reasons are read from the code:
 
 | `insert_leaf` asks | `put_in` | `delta::apply` | `merge` |
 |---|---|---|---|
@@ -4121,7 +4125,7 @@ One test breaks the third row on purpose: it builds a damaged tree
 `split` calls two of the helpers, `open_entry` and `best_prefix`. Section 54
 proves that it gives them what they ask for.
 
-Not proved: that the callers keep this, the order of the tree among them;
+Not proved: that the other callers keep this, the order of the tree among them;
 `init`; that `best_prefix` finds the longest prefix, and so that
 `insert_leaf` gives `false` only if no prefix makes the entry fit. The
 `assert!`s of the tree that an entry fits after a split rest on the tests.
@@ -4183,10 +4187,11 @@ How the proof goes:
 | The contracts and the lemmas | `src/tree/page/proof.rs` |
 | Trusted, new | Nothing. `copy_within` and `copy_from_slice` have a contract in `vstd` |
 
-What the callers must keep. Verus does not check them. Both ask for a valid
-page and an `i` below `nslots(p)`, and `set_value` for a leaf. A page in
-memory is valid between two changes: it comes from `validate`, or from
-`init` and the functions of `page.rs` (section 49).
+What the callers must keep. Verus checks them for `delta::apply` only
+(section 55). Both ask for a valid page and an `i` below `nslots(p)`, and
+`set_value` for a leaf. A page in memory is valid between two changes: it
+comes from `validate`, or from `init` and the functions of `page.rs`
+(section 49).
 
 | Caller | Why it holds |
 |---|---|
@@ -4199,8 +4204,7 @@ memory is valid between two changes: it comes from `validate`, or from
 | `merge` | It takes only neighbours below `nslots` of the parent |
 | `unlink` | `index` is the entry through which the path went down, and the page did not change since. If that empties the page, `unlink` drops it |
 
-Not proved: that the callers keep this, and anything about `init` and
-`delta::apply`.
+Not proved: that the other callers keep this, and anything about `init`.
 
 Test: a wrong body or contract is refused.
 
@@ -4292,5 +4296,97 @@ Test: a wrong body and a weaker contract are refused.
 
 Before the proofs of section 53 were in the file, a contract that calls the
 left page always valid also made the proof of `view_with_one_more` fail, a
-lemma of the inserts that does not use it. Now it does not. That proof may
-lie near the limit of the solver, so an edit elsewhere may break it.
+lemma of the inserts that does not use it. Section 55 says what keeps such
+an edit from breaking it now.
+
+## 55. Verus: a list of changes applied to a leaf, by `delta::apply`
+
+When a leaf is read, `Core::install` applies the entries of its delta chain
+to it with `delta::apply(p, changes)`. The changes are bytes that came from
+the device.
+
+| | Proved, for a valid leaf `p` and any bytes `changes` |
+|---|---|
+| Always | It returns: no panic, no index out of bounds, no overflow, and the loops end |
+| `Ok`: the page | It is a valid leaf of the same size |
+| `Ok`: the list | It is whole changes up to its last byte |
+| `Ok`: the map | A key that no change names is as it was. A key that a change puts has the value of that put. Any other key that a change names is gone |
+| `Err` | Nothing about the page: it must not be used |
+
+For a list that names each key once, this is the old map with the changes
+applied. The tree writes only such lists: `entry_changes` drops repeated
+keys, and `merge` keeps the last change of each key. A list that names a key
+more than once can only come from outside, and the contract covers it too.
+That `Ok` comes back is read from the code; what holds after it is proved,
+and that the second list never gives `Ok`:
+
+| List | `apply` gives, if the changes fit |
+|---|---|
+| Two puts of one key, with the same value | `Ok`: the key has the value |
+| Two puts of one key, with different values | `Err` |
+| A delete and a put of one key | `Ok`: the key has the value, **also if the delete is the later one** |
+| Two deletes of one key | `Ok`: the key is gone |
+
+How the proof goes:
+
+```
+ old map --pass 1: remove, or write in place--> a named key: nothing, or the value of a put --pass 2: insert--> new map
+```
+
+1. `pass` is one pass over the list, and `passing` is what holds in it.
+   The first pass leaves of a named key nothing, or the value of one of its
+   puts. The second only adds puts, and the map has every put it has read.
+   The contract of `apply` follows from the two.
+2. Before a change is read, `reads_one` says what may follow: whatever
+   `search` finds, the page functions may be called, and with the page that
+   each of them leaves, `passing` holds for the rest of the list.
+3. A proof in `delta` cannot read the contracts of `set_value`, `remove` and
+   `insert_leaf`, because they name private constants of `page`.
+   `leaf_changes`, in the proof file of `page`, says them again in the words
+   of the map.
+
+`pass` was the body of a loop over `[false, true]`. Verus takes that loop,
+but an invariant cannot say which of the passes has run.
+
+Two functions in the proof file use the contract.
+`apply_keeps_its_contract` applies two lists one after the other, as
+`install` does for a chain. `applied_examples` shows that a list of one
+change leaves one possible map, and that a put wins over a later delete.
+
+| Part | Where |
+|---|---|
+| `apply` and `pass`, as they ship, with one attribute line each, one on the loop, and one hint line | `src/tree/delta.rs` |
+| The contract, the invariant, the lemmas | `src/tree/delta/proof.rs` |
+| `leaf_changes` | `src/tree/page/proof.rs` |
+| Trusted | Nothing new |
+
+What the caller must keep. Verus does not check it; the reasons are read
+from the code. The one caller is `install`:
+
+| `apply` asks | Why it holds |
+|---|---|
+| `p` is a valid page | For the first list of a chain: `validate` has just accepted it, and `install` only read it since. For a later one: `apply` gave `Ok` for the list before, or `install` has returned the error |
+| `p` is a leaf | `install` refuses a page of another level than its parent says, and a chain on a page that is not at level 0. `validate` ties kind to level |
+
+Not proved: that `apply` gives `Ok` for whole changes that fit, because the
+contract says only what holds after an `Ok`; that the caller keeps this; that
+the changes fit; that the tree names each key once in a list; anything about
+`merge`.
+
+Test: a wrong body and a wrong contract are refused.
+
+| Mistake | Verus says |
+|---|---|
+| The first pass removes nothing, or the second compares only the lengths of the values | `invariant not satisfied at end of loop body` |
+| `pass` does not check the length of a key | `precondition not satisfied`, at `insert_leaf` |
+| `apply` runs only the first pass, or the passes in the other order | `postcondition not satisfied` |
+| Damaged changes end the pass with `Ok` | `postcondition not satisfied` |
+| The contract promises the same on `Err`, or that the map did not change | `postcondition not satisfied` |
+| The contract does not ask for a leaf | `invariant not satisfied before loop` |
+| The contract leaves out the values of the puts | `assertion failed`, in `applied_examples` |
+| `leaf_changes` leaves out that the map has no key that `search` did not find | `assertion failed`, in `reads_one` |
+
+`lands`, a lemma of `rebuild`, and `view_with_one_more`, one of the inserts,
+lie near the limit of the solver: edits that have nothing to do with them
+made them fail. Verus now checks each in a solver of its own
+(`spinoff_prover`).
