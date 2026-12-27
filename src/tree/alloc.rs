@@ -32,7 +32,9 @@ pub(crate) struct Bitmap {
 
 /// Two maps are equal when they hold the same pages. Where the next search starts, and what changed since when, is
 /// not part of that.
+#[cfg_attr(feature = "verify", verus_verify)]
 impl PartialEq for Bitmap {
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::eq_post(*self, *other, r)))]
     fn eq(&self, other: &Bitmap) -> bool {
         self.pages == other.pages && self.words == other.words
     }
@@ -120,6 +122,7 @@ impl Bitmap {
         Changes { words }
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::pages_post(*self, r)))]
     pub fn pages(&self) -> u64 {
         self.pages
     }
@@ -217,13 +220,16 @@ impl Bitmap {
     }
 
     /// Length of [`Bitmap::to_bytes`], without building it.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::byte_len_pre(*self) ensures proof::byte_len_post(*self, r)))]
     pub fn byte_len(&self) -> usize {
         self.words.len() * 8
     }
 
     /// The bits as bytes, for the device.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::byte_len_pre(*self) ensures proof::to_bytes_post(*self, r)))]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.byte_len());
+        #[cfg_attr(verus_only, verus_spec(it => invariant proof::to_bytes_inv(*self, bytes, it.index())))]
         for w in &self.words {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
@@ -235,7 +241,7 @@ impl Bitmap {
 #[cfg_attr(feature = "verify", verus_verify)]
 impl Bitmap {
     /// The map that [`Bitmap::to_bytes`] wrote. `None`: the bytes do not fit `pages`.
-    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::from_bytes_post(pages, r)))]
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::from_bytes_post(bytes, pages, r)))]
     pub fn from_bytes(bytes: &[u8], pages: u64) -> Option<Bitmap> {
         if bytes.len() as u64 != pages.div_ceil(64) * 8 {
             return None;
@@ -248,6 +254,8 @@ impl Bitmap {
         #[cfg_attr(verus_only, verus_spec(invariant proof::from_bytes_inv(bytes, words, pages, used, i, len)))]
         for i in 0..len {
             let word = u64_at(bytes, i * 8);
+            #[cfg(feature = "verify")]
+            proof!(proof::reading_a_word(bytes@, words@, pages));
             // no bit past the last page
             if i as u64 == pages / 64 && word >> (pages % 64) != 0 {
                 return None;

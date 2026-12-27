@@ -7,8 +7,7 @@
 //! [`Changes`] has the same model, through its base: `pages_of`, with `changes_inv`. Its `set` and `clear` do to that
 //! set what those of the map do to `in_use`, and `apply` makes it the `in_use` of the base.
 //!
-//! Not proven yet: which pages `from_bytes` finds in use and that it takes the bytes of every map, and every function
-//! without a contract.
+//! Not proven yet: what `runs` and `to_bytes` of [`Changes`] give, and every function without a contract.
 
 use vstd::prelude::*;
 
@@ -102,9 +101,84 @@ pub open(super) spec fn ones(words: Seq<u64>, from: int) -> Set<int> {
     vstd::set_lib::set_int_range(from, words.len() as int * 64).filter(|a: int| bit(words, a))
 }
 
-/// For any bytes and any page count. `Some`: a map that `alloc` may be called on.
-pub open(super) spec fn from_bytes_post(pages: u64, r: Option<Bitmap>) -> bool {
-    r matches Some(m) ==> inv(m) && m.pages == pages
+/// The word that the 8 bytes from `i * 8` on hold, the lowest byte first.
+pub open(super) spec fn word_in(bytes: Seq<u8>, i: int) -> u64 {
+    vstd::bytes::spec_u64_from_le_bytes(
+        seq![
+            bytes[i * 8],
+            bytes[i * 8 + 1],
+            bytes[i * 8 + 2],
+            bytes[i * 8 + 3],
+            bytes[i * 8 + 4],
+            bytes[i * 8 + 5],
+            bytes[i * 8 + 6],
+            bytes[i * 8 + 7],
+        ],
+    )
+}
+
+/// The words that `bytes` hold.
+pub open(super) spec fn words_in(bytes: Seq<u8>) -> Seq<u64> {
+    Seq::new(bytes.len() / 8, |i: int| word_in(bytes, i))
+}
+
+/// `bytes` are the bytes of a map of `pages` pages: a word for each 64 pages, and no bit set past the last page.
+pub open(super) spec fn bytes_fit(bytes: Seq<u8>, pages: u64) -> bool {
+    bytes.len() == groups(pages, 64) * 8 && none_past(words_in(bytes), pages)
+}
+
+/// For any bytes and any page count. `Some`: exactly for the bytes of a map of `pages` pages, and then the map that has
+/// these words, without a note of a change. `alloc` may be called on it.
+pub open(super) spec fn from_bytes_post(bytes: &[u8], pages: u64, r: Option<Bitmap>) -> bool {
+    match r {
+        Some(m) => {
+            &&& inv(m) && m.pages == pages && m.changed.len() == 0
+            &&& bytes.len() == m.words.len() * 8 && m.words@ =~= words_in(bytes@)
+        },
+        None => !bytes_fit(bytes@, pages),
+    }
+}
+
+/// The bytes fit in memory. With a 64-bit `usize` this is always true of a valid map.
+pub open(super) spec fn byte_len_pre(m: Bitmap) -> bool {
+    m.words.len() * 8 <= usize::MAX
+}
+
+pub open(super) spec fn byte_len_post(m: Bitmap, r: usize) -> bool {
+    r == m.words.len() * 8
+}
+
+pub open(super) spec fn pages_post(m: Bitmap, r: u64) -> bool {
+    r == m.pages
+}
+
+/// The same number of pages and the same words: for valid maps, the same pages in use.
+pub open(super) spec fn eq_post(a: Bitmap, b: Bitmap, r: bool) -> bool {
+    r == (a.pages == b.pages && a.words@ =~= b.words@)
+}
+
+// only Verus has `std_specs`: a build with the feature alone must not see this
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::PartialEqSpecImpl for Bitmap {
+    open spec fn obeys_eq_spec() -> bool {
+        true
+    }
+
+    open(super) spec fn eq_spec(&self, other: &Bitmap) -> bool {
+        self.pages == other.pages && self.words@ =~= other.words@
+    }
+}
+
+/// 8 bytes for each word, and `from_bytes` reads the words back.
+pub open(super) spec fn to_bytes_post(m: Bitmap, r: Vec<u8>) -> bool {
+    r.len() == m.words.len() * 8 && words_in(r@) =~= m.words@
+}
+
+/// In the loop of `to_bytes`, after `n` words: their bytes are written.
+pub open(super) spec fn to_bytes_inv(m: Bitmap, bytes: Vec<u8>, n: int) -> bool {
+    &&& 0 <= n <= m.words.len()
+    &&& bytes.len() == n * 8
+    &&& forall|j: int| 0 <= j < n ==> word_in(bytes@, j) == #[trigger] m.words[j]
 }
 
 /// No bit of `words` is set past the last page.
@@ -117,6 +191,7 @@ pub open(super) spec fn none_past(words: Seq<u64>, pages: u64) -> bool {
 pub open(super) spec fn from_bytes_inv(bytes: &[u8], words: Vec<u64>, pages: u64, used: u64, i: usize, len: usize) -> bool {
     &&& len == groups(pages, 64) && len * 8 == bytes.len()
     &&& words.len() == i
+    &&& forall|j: int| 0 <= j < i ==> #[trigger] words[j] == word_in(bytes@, j)
     &&& none_past(words@, pages)
     &&& used == ones(words@, 0).len() && used <= pages
 }
@@ -383,6 +458,7 @@ fn contracts_are_kept() {
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
 fn from_bytes_keeps_its_contract(bytes: &[u8], pages: u64) {
     if let Some(mut m) = Bitmap::from_bytes(bytes, pages) {
+        assert(bytes_fit(bytes@, pages));
         let free = m.free();
         let page = m.alloc();
         assert(page.is_some() ==> page.unwrap() < pages);
@@ -1099,6 +1175,40 @@ fn changed_words_are_the_map(m: &mut Bitmap, saved: &mut Bitmap, addr: u64)
         taken_is_the_map(before, c, *saved);
     }
     c.apply(saved);
+}
+
+/// In the loop of `from_bytes`, before the word `i`: its 8 bytes are there. If it is the last word of the map and has
+/// a bit past the last page, the bytes are not those of a map.
+pub(super) proof fn reading_a_word(bytes: Seq<u8>, words: Seq<u64>, pages: u64)
+    requires
+        bytes.len() == groups(pages, 64) * 8,
+        words.len() < groups(pages, 64),
+    ensures
+        words.len() * 8 + 8 <= bytes.len(),
+        words.len() == pages / 64 && word_in(bytes, words.len() as int) >> (pages % 64) != 0 ==> !bytes_fit(bytes, pages),
+{
+    let (i, p) = (words.len() as int, pages % 64);
+    let w = word_in(bytes, i);
+    if i == pages / 64 && w >> p != 0 && bytes_fit(bytes, pages) {
+        assert forall|c: u64| p <= c < 64 implies #[trigger] (w >> c) & 1 != 1 by {
+            assert(!bit(words_in(bytes), i * 64 + c));
+        }
+        assert((forall|c: u64| p <= c < 64 ==> #[trigger] (w >> c) & 1 != 1) && p < 64 ==> w >> p == 0) by (bit_vector);
+    }
+}
+
+// What `to_bytes` writes, `from_bytes` reads back as the same map: it takes the bytes of every valid map.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn bytes_give_the_map_back(m: &Bitmap)
+    requires
+        inv(*m),
+        byte_len_pre(*m),
+{
+    let bytes = m.to_bytes();
+    let back = Bitmap::from_bytes(&bytes, m.pages());
+    assert(back matches Some(b) && b.pages == m.pages && b.words@ == m.words@ && in_use(b) == in_use(*m));
+    let same = back.unwrap() == *m;
+    assert(same);
 }
 
 } // verus!
