@@ -1080,7 +1080,9 @@ dead list:
 | A page in memory | Its children join the dead list; the page is dropped. A damaged page can name a living one, so the tree is followed to its first key first (see below) |
 | An interior page that is not in memory | It must be read first, to learn its children |
 
-`apply` reaps at once, up to the first page that must be read. The rest is
+`apply` reaps at once what its own range deletes left, before `finish`
+unlinks the empty leaves. Only pages that must be read, or that a
+checkpoint is writing, wait, and it goes past them. They are
 reaped before the next freeze: **a checkpoint never holds dead subtrees.** That keeps the
 dead list out of the device format: a crash before the checkpoint simply
 replays the range delete from the log. In the same test, freeing over 600
@@ -1107,33 +1109,48 @@ leaf:
 | A page that an entry which stays in the same parent names too | If it is not in memory and both name the same version, it is read first. Its last key, followed from the root, leads to its good entry. If that is the dead entry, the page is given up at once. If it is another one, in this parent or in another, the page does not join the dead list |
 | A page in memory of another level, or one that the tree, followed to the first key of the page, still names | It stays. Pages missing on that way are read first; if one cannot be read, the page is given up: nothing can reach it while that page is unreadable |
 
-The last row but one also keeps damage from being hidden. If the page
-stayed because the damaged entry names it, the range of that entry could
-grow over it when the leaves beside the range get empty. A read would then
-miss the keys that are lost, and find deleted ones. Now the damaged entry
-is left with an address not in use, which is `Corrupt`.
+A page that stays must not hide damage either. If a page that died
+stayed because a damaged entry of the living tree names it, the range of
+that entry could grow over it when the leaves beside the range get empty. A
+read would then miss the keys that are lost, and find deleted ones. So the
+page is given up, and the damaged entry is left with an address not in use,
+which is `Corrupt`. If the two entries are in the same parent, the third row
+does this. If they are in different parents, two rules do:
 
-The batch is not refused for such a page: that would depend on the
-addresses that pages have, and a replay of the log gives out other ones.
-Nor is it if the page is damaged on the device, because it passes with the
-page in memory. The page then stays, at most as a leak, and a read through
-the damaged entry fails too. Only an I/O error of the read is one for the
-batch. If the page is not in memory and the two name different versions, it
-stays unread: a read through the damaged entry finds the wrong checksum.
-The pages read count as misses of the batch, so with a cold cache very many
-of them can make it `BatchTooLarge`.
+| Rule | Reason |
+|---|---|
+| `reap` runs before `finish` | The way to a dead key still ends at a page on the edge of the range. After `finish` it can end at an entry before the range, and that can be the damaged one |
+| A clean page with its last key in the range of the delete is given up, also if the tree names it. Not an interior page with one entry | A living page with a key in that range is dirty until the next freeze, and that waits for the dead pages. This is for pages that are read after `finish` |
 
-Three such cases can still be missed:
+The batch is not refused for a page that two entries of one parent name:
+that would depend on the addresses that pages have, and a replay of the log
+gives out other ones. Nor is it if the page is damaged on the device,
+because it passes with the page in memory. The page then stays, at most as a
+leak, and a read through the damaged entry fails too. Only an I/O error of
+the read is one for the batch. If the page is not in memory and the two name
+different versions, it stays unread: a read through the damaged entry finds
+the wrong checksum. The pages read count as misses of the batch, so with a
+cold cache very many of them can make it `BatchTooLarge`.
 
-- The two entries are in different parents.
+Not all such damage is found:
+
+- The entries are in different parents, and the page waits, or a dead page
+  above it does. Until the next checkpoint, the damaged entry can lead a
+  call to the old keys, and a put there can move their page out of reach of
+  `reap`. If that entry is the last one in the root, the page can become the
+  root. Then it stays, with its old keys: a tree without its root could not
+  be opened.
 - The good entry is damaged too, for example because two have changed
   places.
 - The page is an interior page with one entry. Its only separator may lie
-  outside its range, so it does not tell which entry is the good one.
+  outside its range, so it does not tell which entry is the good one. If the
+  entries are in different parents, this matters only for a page that is
+  read after `finish`.
 
-One more case is left. A leaf entry can name a page that is not in memory and
+One more case is left, the other way round. A leaf entry can name a page
+that is not in memory and
 that another parent names. Only a read of every dead leaf would show it,
-so the page is given up. A read through the living tree is then `Corrupt`,
+so the page is given up, in the batch of the range delete. A read through the living tree is then `Corrupt`,
 until the address is used again: a parent does not hold the checksum of a
 dirty page, so a new leaf at that address is taken for the old one.
 
