@@ -22,7 +22,7 @@
 //! * **Group commit.** One unit is written at a time. Records appended meanwhile wait and go out together in the next
 //!   unit.
 
-use crate::io::{Device, Event, crc32c};
+use crate::io::{Device, Event, Geometry, crc32c};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
@@ -130,6 +130,26 @@ struct Shape {
 }
 
 impl Shape {
+    /// The sizes of a log on a device of this geometry, or why it cannot hold one.
+    fn of(geo: Geometry) -> Result<Shape> {
+        let bs = geo.block_size as usize;
+        if bs < 512 {
+            return Err(Error::BadDevice("blocks of at least 512 bytes are needed"));
+        }
+        if geo.max_transfer == 0 {
+            return Err(Error::BadDevice("a transfer must hold at least one block"));
+        }
+        let unit_blocks = MAX_UNIT_BLOCKS.min(geo.max_transfer);
+        if geo.blocks < 4 * u64::from(unit_blocks) {
+            return Err(Error::BadDevice("the ring must hold at least four units"));
+        }
+        Ok(Shape {
+            bs,
+            blocks: geo.blocks,
+            max_unit: unit_blocks as usize * bs - HDR,
+        })
+    }
+
     /// Largest record this log takes.
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::shape_ok(self) ensures proof::max_record_post(self, r)))]
     fn max_record(&self) -> usize {
@@ -198,6 +218,21 @@ impl Shape {
 }
 
 impl State {
+    /// A log with no unit in the ring, where the next unit goes to `at`.
+    fn new(at: Position) -> State {
+        State {
+            units: VecDeque::new(),
+            used: 0,
+            head: at,
+            groups: VecDeque::new(),
+            next_lsn: at.lsn,
+            durable: at.lsn - 1,
+            writing: false,
+            failed: None,
+            written: 0,
+        }
+    }
+
     /// Add a unit at the end of the ring.
     fn push(&mut self, unit: Unit) {
         self.used += unit.blocks;
@@ -405,38 +440,12 @@ fn encode(id: u64, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -
 }
 
 impl<D: Device> Wal<D> {
-    fn with(dev: D, id: u64) -> Result<Self> {
-        let geo = dev.geometry();
-        let bs = geo.block_size as usize;
-        if bs < 512 {
-            return Err(Error::BadDevice("blocks of at least 512 bytes are needed"));
-        }
-        if geo.max_transfer == 0 {
-            return Err(Error::BadDevice("a transfer must hold at least one block"));
-        }
-        let unit_blocks = MAX_UNIT_BLOCKS.min(geo.max_transfer);
-        if geo.blocks < 4 * u64::from(unit_blocks) {
-            return Err(Error::BadDevice("the ring must hold at least four units"));
-        }
+    fn with(dev: D, id: u64, at: Position) -> Result<Self> {
         Ok(Wal {
+            shape: Shape::of(dev.geometry())?,
             dev,
             id,
-            shape: Shape {
-                bs,
-                blocks: geo.blocks,
-                max_unit: unit_blocks as usize * bs - HDR,
-            },
-            st: RefCell::new(State {
-                units: VecDeque::new(),
-                used: 0,
-                head: Position::START,
-                groups: VecDeque::new(),
-                next_lsn: 1,
-                durable: 0,
-                writing: false,
-                failed: None,
-                written: 0,
-            }),
+            st: RefCell::new(State::new(at)),
             torn: Cell::new(None),
             no_room: Cell::new(false),
             changed: Event::default(),
@@ -450,7 +459,7 @@ impl<D: Device> Wal<D> {
     /// same id that started there would be read as the first unit of this one; every later unit must chain to the
     /// checksum of the one before it, so the first block is the only one to clear.
     pub async fn create(dev: D, id: u64) -> Result<Self> {
-        let wal = Wal::with(dev, id)?;
+        let wal = Wal::with(dev, id, Position::START)?;
         wal.clear(0).await.map_err(Error::Io)?;
         Ok(wal)
     }
@@ -479,7 +488,7 @@ impl<D: Device> Wal<D> {
     /// Open the log `id` and replay it from `start`: `f` gets every record from there on, in order, with its LSN.
     /// The slices lie in the buffer that was read. New records are appended after the last one found.
     pub async fn open(dev: D, id: u64, start: Position, mut f: impl FnMut(Lsn, &[u8])) -> Result<Self> {
-        let wal = Wal::with(dev, id)?;
+        let wal = Wal::with(dev, id, start)?;
         let mut at = start;
         // a ring of n blocks holds at most n units
         for _ in 0..wal.shape.blocks {
