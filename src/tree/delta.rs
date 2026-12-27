@@ -86,15 +86,20 @@ fn next_change<'a>(b: &mut &'a [u8]) -> Option<Change<'a>> {
 /// long as the one that is there is written in place in the first pass, and needs no room at all: in a full leaf
 /// the other way moves every entry of the page. An error means the changes are damaged or do not fit: the page is
 /// then in an unknown state and must not be used.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::apply_pre(old(p)@) ensures proof::apply_post(old(p)@, final(p)@, changes@, r)))]
 pub(crate) fn apply(p: &mut [u8], changes: &[u8]) -> Result<(), &'static str> {
     pass(p, changes, false)?;
     pass(p, changes, true)
 }
 
 /// One pass of [`apply`] over the changes: the removals, or with `insert` the inserts.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::apply_pre(old(p)@) ensures proof::pass_post(old(p)@, final(p)@, changes@, insert, r)))]
 fn pass(p: &mut [u8], changes: &[u8], insert: bool) -> Result<(), &'static str> {
     let mut rest = changes;
+    #[cfg_attr(verus_only, verus_spec(invariant proof::pass_inv(old(p)@, p@, changes@, rest@, insert), decreases rest.len()))]
     while !rest.is_empty() {
+        #[cfg(feature = "verify")]
+        proof!(proof::reads_one(old(p)@, p, changes@, rest@, insert));
         let (key, val) = next_change(&mut rest).ok_or("damaged changes")?;
         if key.len() > page::max_key(p.len()) {
             return Err("a key is too long");
