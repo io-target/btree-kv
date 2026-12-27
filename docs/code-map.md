@@ -50,7 +50,7 @@ against the source.
  src/tree/batch.rs             Batch and its byte format
  src/tree/batch/proof.rs       what Verus proves about the decoder (feature `verify`)
  src/tree/delta.rs             leaf delta formats
- src/tree/delta/proof.rs       what Verus proves about the decoders of a delta page (feature `verify`)
+ src/tree/delta/proof.rs       what Verus proves about the decoders of a delta page and `apply` (feature `verify`)
  src/tree/meta.rs              root slot and bitmap page formats
  src/tree/meta/proof.rs        what Verus proves about their decoders (feature `verify`)
  src/tree/trusted.rs           what the proofs of `tree` trust about `std` (feature `verify`)
