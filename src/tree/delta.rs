@@ -99,7 +99,7 @@ fn pass(p: &mut [u8], changes: &[u8], insert: bool) -> Result<(), &'static str> 
         if key.len() > page::max_key(p.len()) {
             return Err("a key is too long");
         }
-        if val.is_some_and(|val| key.len() + val.len() > page::max_entry(p.len())) {
+        if matches!(val, Some(val) if key.len() + val.len() > page::max_entry(p.len())) {
             return Err("an entry is too long");
         }
         match (insert, page::search(p, key), val) {
