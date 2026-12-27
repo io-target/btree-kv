@@ -57,6 +57,8 @@ pub struct Tree<D: Device> {
     loading: RefCell<HashSet<u64>>,
     /// True while a checkpoint is written: one at a time.
     flushing: Cell<bool>,
+    /// True from the moment a hook gave its batch until a checkpoint starts with it: the next ask says "again".
+    hook_given: Cell<bool>,
     /// True after a device write failed: the tree in memory and the device may no longer agree.
     poisoned: Cell<bool>,
     /// True if `open` found only one valid root slot.
@@ -108,6 +110,8 @@ enum Freeze {
     Hook(Want),
     /// The hook's batch was applied and left work to do before the freeze.
     Again,
+    /// The hook's batch is too large. Nothing of it was read.
+    TooLarge,
 }
 
 /// Device requests one piece of work of the tree keeps in flight, such as the page writes of a checkpoint.
@@ -143,6 +147,7 @@ impl<D: Device + Clone> Tree<D> {
             core: RefCell::new(core),
             loading: RefCell::default(),
             flushing: Cell::new(false),
+            hook_given: Cell::new(false),
             poisoned: Cell::new(false),
             lone_slot: false,
             changed: Event::default(),
@@ -474,7 +479,8 @@ impl<D: Device + Clone> Tree<D> {
     ///
     /// Every page goes to an address the previous checkpoint does not use, so that checkpoint stays whole.
     pub async fn checkpoint_begin(&self, at_freeze: impl FnOnce()) -> Result<()> {
-        self.checkpoint_begin_with(|_, _| (), at_freeze).await
+        // without a hook there is no batch to refuse
+        self.checkpoint_begin_with(|_, _| (), at_freeze).await.map(drop)
     }
 
     /// Like [`Tree::checkpoint_begin`], for a caller with state of its own that must be in the tree of the
@@ -485,11 +491,14 @@ impl<D: Device + Clone> Tree<D> {
     /// is applied, the page is loaded, and the hook is asked again with `true`: "the checkpoint has not started
     /// since your last answer, say everything again". Other calls ran in between, so the answer may differ. A hook
     /// can be asked more than once after a batch that was applied, so its puts must be plain state, not steps.
+    ///
+    /// `Ok(false)`: the hook's batch is too large. Nothing of it was read, no checkpoint started, and the tree works
+    /// on. The next checkpoint asks its hook with `true`.
     pub async fn checkpoint_begin_with(
         &self,
         hook: impl FnMut(&mut Batch, bool),
         at_freeze: impl FnOnce(),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.usable()?;
         while self.flushing.replace(true) {
             self.changed.wait().await;
@@ -497,33 +506,32 @@ impl<D: Device + Clone> Tree<D> {
         let r = self.freeze_and_write(hook, at_freeze).await;
         if r.is_err() {
             self.poisoned.set(true);
+        }
+        if !matches!(r, Ok(true)) {
             self.flushing.set(false);
             self.changed.notify();
         }
         r
     }
 
-    async fn freeze_and_write(&self, mut hook: impl FnMut(&mut Batch, bool), at_freeze: impl FnOnce()) -> Result<()> {
+    async fn freeze_and_write(&self, mut hook: impl FnMut(&mut Batch, bool), at_freeze: impl FnOnce()) -> Result<bool> {
         // the entries of the dirty leaves are built ahead, a slice per step, so that the freeze step stays short
         while self.core.borrow_mut().draft(DRAFT_SLICE) {
             Yield(false).await;
         }
         let (mut last, mut tries) = (None, 0);
-        let (mut batch, mut asked, mut misses) = (Batch::new(), false, Misses::default());
+        let (mut batch, mut misses) = (Batch::new(), Misses::default());
         let pages = loop {
-            let want = match self.freeze_step(&mut hook, &mut batch, asked, &misses.damaged)? {
+            let want = match self.freeze_step(&mut hook, &mut batch, &misses.damaged)? {
                 Freeze::Done(pages) => break pages,
-                Freeze::Again => {
-                    asked = true;
-                    continue;
-                }
+                Freeze::Again => continue,
+                Freeze::TooLarge => return Ok(false),
                 // a checkpoint must not hold dead subtrees: after it, nothing would remember to free them
                 Freeze::Dead(want) => {
                     self.load_dead(want).await?;
                     continue;
                 }
                 Freeze::Hook(want) => {
-                    asked = true;
                     self.load_for_batch(want, &mut misses).await?;
                     continue;
                 }
@@ -542,7 +550,8 @@ impl<D: Device + Clone> Tree<D> {
             }
         };
         at_freeze();
-        self.write_pages(pages).await
+        self.write_pages(pages).await?;
+        Ok(true)
     }
 
     /// One try to start a checkpoint, in one step: give up dead subtrees, fold old chains, put the caller's state,
@@ -551,7 +560,6 @@ impl<D: Device + Clone> Tree<D> {
         &self,
         hook: &mut impl FnMut(&mut Batch, bool),
         batch: &mut Batch,
-        asked: bool,
         damaged: &[ChildRef],
     ) -> Result<Freeze> {
         let mut core = self.core.borrow_mut();
@@ -570,10 +578,13 @@ impl<D: Device + Clone> Tree<D> {
         // the hook must be free to look at its own things, not at a tree that is borrowed
         drop(core);
         batch.clear();
-        hook(batch, asked);
+        hook(batch, self.hook_given.replace(true));
         let mut core = self.core.borrow_mut();
         if !batch.is_empty() {
-            match core.apply(batch.ops()?, damaged) {
+            let Ok(ops) = batch.ops() else {
+                return Ok(Freeze::TooLarge);
+            };
+            match core.apply(ops, damaged) {
                 Ok(()) => {}
                 Err(Stop::Err(e)) => return Err(e),
                 Err(Stop::Want(want)) => return Ok(Freeze::Hook(want)),
@@ -586,6 +597,7 @@ impl<D: Device + Clone> Tree<D> {
         // the freeze settles leaves: its cost grows with the dirty leaves
         let start = std::time::Instant::now();
         let pages = core.freeze();
+        self.hook_given.set(false);
         self.freeze_max.set(self.freeze_max.get().max(start.elapsed()));
         Ok(Freeze::Done(pages))
     }

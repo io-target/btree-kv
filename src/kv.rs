@@ -56,7 +56,8 @@ pub enum Error {
     /// Key plus value is longer than a page of this size takes. The caller splits such a value.
     EntryTooLarge { len: usize, max: usize },
     /// The batch touches more pages than the cache can hold at once, its log record is larger than one unit of the
-    /// log takes, or it has 4 GiB or more. Nothing changed: make it smaller.
+    /// log takes, or it has 4 GiB or more. Nothing changed: make it smaller. But a batch of the checkpoint hook or of
+    /// [`Store::apply_unlogged`] that touches too many pages poisons the store.
     BatchTooLarge,
     /// The batch breaks a rule of batches: a put inside an earlier range delete of the same batch, or two range
     /// deletes of it that overlap. Nothing changed.
@@ -431,6 +432,8 @@ pub struct Store<D: Device + Clone> {
     /// True while a checkpoint runs; `checkpoint_done` is notified when it ends.
     checkpointing: Cell<bool>,
     checkpoint_done: Event,
+    /// Checkpoints made since the store was opened, for the calls that wait for one: it may fail.
+    checkpoints: Cell<u64>,
     stopped: Cell<bool>,
     /// The caller's hook for its own state; see [`Store::set_checkpoint_hook`].
     hook: RefCell<Option<Hook>>,
@@ -498,6 +501,7 @@ impl<D: Device + Clone> Store<D> {
             cfg,
             checkpointing: Cell::new(false),
             checkpoint_done: Event::default(),
+            checkpoints: Cell::new(0),
             stopped: Cell::new(false),
             hook: RefCell::new(None),
         })
@@ -598,6 +602,7 @@ impl<D: Device + Clone> Store<D> {
             cfg,
             checkpointing: Cell::new(false),
             checkpoint_done: Event::default(),
+            checkpoints: Cell::new(0),
             stopped: Cell::new(false),
             hook: RefCell::new(None),
         })
@@ -631,7 +636,8 @@ impl<D: Device + Clone> Store<D> {
     /// The batch is visible to other tasks from the moment it is applied, which is before this call returns.
     ///
     /// When the log is full or too many pages are dirty, the call waits for a checkpoint to make room. It never
-    /// fails for that reason, unless the batch is larger than the log can ever hold.
+    /// fails for that reason, unless the batch is larger than the log can ever hold. If that checkpoint fails, the call
+    /// returns its error, and the batch is not applied.
     pub async fn commit(&self, batch: Batch) -> Result<Lsn> {
         self.commit_with(batch, |_| ()).await
     }
@@ -698,6 +704,9 @@ impl<D: Device + Clone> Store<D> {
     ///   your last answer; give those changes again, with whatever changed since.
     /// - After a crash, the tree holds the state as of the checkpoint, and the replay hook of [`Store::open`] gets
     ///   every later batch: the caller reads the state and applies those payloads to it.
+    /// - A batch of 4 GiB or more is not applied: the checkpoint fails with [`Error::BatchTooLarge`], and the store
+    ///   works on. The next checkpoint asks with `true`, also a hook that was set in between. A batch that touches too
+    ///   many pages gives the same error, but poisons the store.
     ///
     /// The hook must not call the store.
     pub fn set_checkpoint_hook(&self, hook: impl FnMut(&mut Batch, bool) + 'static) {
@@ -718,12 +727,19 @@ impl<D: Device + Clone> Store<D> {
     /// Make the tree durable up to the latest batch, and let the log forget everything up to it.
     ///
     /// Reads and commits go on while a checkpoint runs. If one is running already, this call waits for it and
-    /// returns: a caller that needs more looks again.
+    /// returns: a caller that needs more looks again. If that one refused the hook's batch, this call makes its own.
+    ///
+    /// Fails with [`Error::BatchTooLarge`] if the hook's batch has 4 GiB or more; see [`Store::set_checkpoint_hook`].
     pub async fn checkpoint(&self) -> Result<()> {
         self.usable()?;
-        if self.checkpointing.replace(true) {
+        let before = self.checkpoints.get();
+        while self.checkpointing.replace(true) {
             self.checkpoint_done.wait().await;
-            return self.usable();
+            self.usable()?;
+            if self.checkpoints.get() > before {
+                return Ok(());
+            }
+            // the one this call waited for did not start, because of the hook's batch: make one here
         }
         let r = self.checkpoint_now().await;
         self.checkpointing.set(false);
@@ -749,7 +765,10 @@ impl<D: Device + Clone> Store<D> {
         if let Some(hook) = hook {
             self.hook.borrow_mut().get_or_insert(hook);
         }
-        self.or_poison(begin.map_err(Error::from))?;
+        if !self.or_poison(begin.map_err(Error::from))? {
+            // the hook's batch: nothing of it was read, and no checkpoint started
+            return Err(Error::BatchTooLarge);
+        }
         let lsn = frozen.get();
         // the log first: the checkpoint must never be ahead of the log
         if let Err(e) = self.wal.durable(lsn).await {
@@ -769,6 +788,7 @@ impl<D: Device + Clone> Store<D> {
                 .map_err(Error::from),
         )?;
         self.checkpointed.set(lsn);
+        self.checkpoints.set(self.checkpoints.get() + 1);
         self.wal.release(start);
         Ok(())
     }
@@ -784,7 +804,8 @@ impl<D: Device + Clone> Store<D> {
     }
 
     /// The background work of the store: checkpoints when they are due. The caller spawns this on its executor; the
-    /// store itself never spawns anything. It returns after [`Store::stop`], or when the store fails.
+    /// store itself never spawns anything. It returns after [`Store::stop`], or when the store fails. A checkpoint that
+    /// refuses the batch of the hook is no such failure: `run` tries again when the next one is due.
     ///
     /// A checkpoint is due when `checkpoint_log_percent` of the log ring is in use, when `checkpoint_dirty_percent`
     /// of the cache is dirty pages, or when `checkpoint_interval` passed since the last one and something changed.
@@ -796,7 +817,7 @@ impl<D: Device + Clone> Store<D> {
             let changed = self.wal.last_lsn() > self.checkpointed.get();
             let timed = changed && clock.now() - last >= self.cfg.checkpoint_interval;
             if self.wants_checkpoint() || timed {
-                if self.checkpoint().await.is_err() {
+                if self.checkpoint().await.is_err() && self.usable().is_err() {
                     return;
                 }
                 last = clock.now();
