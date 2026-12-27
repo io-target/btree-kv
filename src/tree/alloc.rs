@@ -104,10 +104,11 @@ impl Bitmap {
     /// changed and changed back is among them.
     pub fn take_changed(&mut self) -> Changes {
         let mut words = BTreeMap::new();
-        for i in std::mem::take(&mut self.changed) {
+        for &i in &self.changed {
             self.marks[i / 64] &= !(1 << (i % 64));
             words.insert(i, self.words[i]);
         }
+        self.changed.clear();
         Changes { words }
     }
 
@@ -175,7 +176,7 @@ impl Bitmap {
     pub fn diff(&self, other: &Bitmap) -> Vec<u64> {
         debug_assert_eq!(self.pages, other.pages);
         let words = self.words.iter().zip(&other.words).enumerate();
-        runs_of(words.map(|(i, (a, b))| (i as u64, a ^ b)))
+        runs_of(&words.map(|(i, (a, b))| (i as u64, a ^ b)).collect::<Vec<_>>())
     }
 
     /// Take a free page. `None`: there is none.
@@ -214,7 +215,11 @@ impl Bitmap {
 
     /// The bits as bytes, for the device.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        let mut bytes = Vec::with_capacity(self.byte_len());
+        for w in &self.words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
     }
 }
 
@@ -256,11 +261,11 @@ impl Bitmap {
 }
 
 /// The runs of the bits set in `words`: pairs of a word's index and its bits, in the order of the index.
-fn runs_of(words: impl Iterator<Item = (u64, u64)>) -> Vec<u64> {
+fn runs_of(words: &[(u64, u64)]) -> Vec<u64> {
     let mut runs = Vec::new();
     // the run that is open: its first page and its length
     let (mut start, mut len) = (0, 0);
-    for (i, mut x) in words {
+    for &(i, mut x) in words {
         while x != 0 {
             let addr = i * 64 + u64::from(x.trailing_zeros());
             x &= x - 1;
@@ -321,7 +326,7 @@ impl Changes {
     /// Where this bitmap differs from its base: runs of pages, each as [`run`] packs it.
     pub fn runs(&self, base: &Bitmap) -> Vec<u64> {
         let words = self.words.iter();
-        runs_of(words.map(|(&i, &w)| (i as u64, w ^ base.words[i])))
+        runs_of(&words.map(|(&i, &w)| (i as u64, w ^ base.words[i])).collect::<Vec<_>>())
     }
 
     /// The whole bitmap as bytes, for the device.
