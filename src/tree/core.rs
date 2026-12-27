@@ -938,6 +938,13 @@ impl<D: Device> Core<D> {
     /// there would link a separator that the parent has already, or one out of order.
     fn locate_in_range(&mut self, key: &[u8]) -> Try<u32> {
         let leaf = self.locate(key)?;
+        self.check_range(leaf)?;
+        Ok(leaf)
+    }
+
+    /// Check that `leaf`, which `self.path` leads to, and each page on the way lie in the range their parent gives
+    /// them.
+    fn check_range(&self, leaf: u32) -> Result<()> {
         let bad = |f| {
             Error::Corrupt(format!(
                 "page {}: not in the range its parent gives it",
@@ -953,7 +960,7 @@ impl<D: Device> Core<D> {
                 && (low.is_some_and(|low| page::suffix(p, 1) <= low)
                     || high.is_some_and(|high| page::suffix(p, n - 1) >= high))
             {
-                return Err(bad(frame).into());
+                return Err(bad(frame));
             }
             if index > 0 {
                 low = Some(page::suffix(p, index));
@@ -969,9 +976,9 @@ impl<D: Device> Core<D> {
             || low.is_some_and(|low| !matches!(page::search(p, low), Ok(0) | Err(0)))
             || high.is_some_and(|high| page::search(p, high) != Err(n))
         {
-            return Err(bad(leaf).into());
+            return Err(bad(leaf));
         }
-        Ok(leaf)
+        Ok(())
     }
 
     /// Make every page on the path, and `leaf`, changeable, root first. See [`Core::touch`].
@@ -1486,8 +1493,10 @@ impl<D: Device> Core<D> {
             }
         }
         while let Some(key) = self.thinned.pop() {
-            // as above: the leaf may be unlinked
-            let Ok(leaf) = self.locate(&key) else { continue };
+            // as above: the leaf may be unlinked, and the one the key leads to now may be in the wrong place
+            let Ok(leaf) = self.locate_in_range(&key) else {
+                continue;
+            };
             // A merge changes the parent, so it must be changeable. It is if the leaf is, and the leaf that the key of
             // an unlinked one leads to need not be.
             if self.frame(leaf).dirty && !self.is_frozen(leaf) {
@@ -1497,7 +1506,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Join the thin leaf `leaf`, which the path leads to, with a neighbour under the same parent, if one is in
-    /// memory and both fit in 65 % of a page. Best effort: no page is read for it.
+    /// memory and in its place, and both fit in 65 % of a page. Best effort: no page is read for it.
     fn merge(&mut self, leaf: u32) {
         let Some(&Hop { frame: parent, index }) = self.path.last() else {
             return;
@@ -1519,11 +1528,18 @@ impl<D: Device> Core<D> {
             let Some(&of) = self.map.get(&named.addr) else {
                 continue;
             };
-            // a page that is not the leaf the parent names is left alone: the call that goes to it gets the error
-            if self.frame(of).buf.is_none() || self.is_named(of, named, 0).is_err() {
+            // A page that is not the leaf the parent names is left alone: the call that goes to it gets the error. In a
+            // damaged parent the entry can also name `leaf` itself.
+            if of == leaf || self.frame(of).buf.is_none() || self.is_named(of, named, 0).is_err() {
                 continue;
             }
             if used + page::full_used(self.buf(of)) > room {
+                continue;
+            }
+            // A wrong parent can name a good leaf in the wrong place. If the two were joined, the keys would be out of
+            // order, or where no read finds them. The path leads to the neighbour from here on.
+            self.path.last_mut().expect("it has the parent").index = other;
+            if self.check_range(of).is_err() {
                 continue;
             }
             let (lf, rf) = if l == index { (leaf, of) } else { (of, leaf) };

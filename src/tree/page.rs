@@ -129,6 +129,7 @@ pub const fn max_key(psz: usize) -> usize {
 ///
 /// It is a little under a quarter page so that an insert always fits after one split: the fuller half then holds at
 /// most half a page plus one entry, which leaves room for another one.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::max_entry_pre(psz) ensures proof::max_entry_post(psz, r)))]
 pub const fn max_entry(psz: usize) -> usize {
     psz / 4 - 32
 }
@@ -159,15 +160,18 @@ fn put_u16(p: &mut [u8], at: usize, v: usize) {
     proof!(proof::others_stay(old(p)@, p@, at));
 }
 
-/// Write `parts` one after the other, from `at` on.
-fn put_parts(p: &mut [u8], mut at: usize, parts: &[&[u8]]) {
-    for part in parts {
-        p[at..at + part.len()].copy_from_slice(part);
-        at += part.len();
-    }
+/// Write `part` at `at` and return where it ends.
+#[cfg_attr(feature = "verify", verus_spec(end => requires proof::holds(old(p), at, part.len()) ensures proof::put_post(old(p)@, final(p)@, at, part@, end)))]
+fn put(p: &mut [u8], at: usize, part: &[u8]) -> usize {
+    let end = at + part.len();
+    p[at..end].copy_from_slice(part);
+    #[cfg(feature = "verify")]
+    proof!(proof::ranges_stay(old(p)@, p@, at, part@, end));
+    end
 }
 
 /// The length of a key or of a value, as an entry stores it.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::le16_post(b.len(), r@)))]
 fn len16(b: &[u8]) -> [u8; 2] {
     le16(b.len())
 }
@@ -439,12 +443,18 @@ pub fn used(p: &[u8]) -> usize {
 }
 
 /// Bytes the page would use without a prefix. Never less than [`used`] with any prefix, for a page with an entry.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::header_ok(p@) ensures r == proof::full_used_of(p@)))]
 pub fn full_used(p: &[u8]) -> usize {
+    #[cfg(feature = "verify")]
+    proof!(proof::full_used_fits(p@));
     used(p) - prefix_len(p) + nslots(p) * prefix_len(p)
 }
 
 /// Bytes the page would use with a prefix of `q` bytes.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::may_be_prefix(p@, q) ensures proof::used_with_post(p@, q, r)))]
 fn used_with(p: &[u8], q: usize) -> usize {
+    #[cfg(feature = "verify")]
+    proof!(proof::used_with_fits(p@, q));
     full_used(p) + q - nslots(p) * q
 }
 
@@ -460,7 +470,10 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// The longest prefix a leaf can have: what all its keys share, and `extra` too. A page with one key has none.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::whole_page(p@) ensures proof::best_prefix_post(p@, extra, r)))]
 fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
+    #[cfg(feature = "verify")]
+    proof!(proof::prefix_found(p@));
     let (n, old) = (nslots(p), prefix_len(p));
     if !is_leaf(p) || n == 0 || n == 1 && extra.is_none() {
         return 0;
@@ -482,6 +495,7 @@ fn best_prefix(p: &[u8], extra: Option<&[u8]>) -> usize {
 
 /// Write the page again with a prefix of `q` bytes, and with all free space in the gap. Every key must share `q`
 /// bytes, and the result must fit: see [`used_with`].
+#[cfg_attr(feature = "verify", verus_verify(rlimit(40)))]
 #[cfg_attr(feature = "verify", verus_spec(requires proof::rebuild_pre(old(p)@, q) ensures proof::rebuild_post(old(p)@, final(p)@, q)))]
 fn rebuild(p: &mut [u8], q: usize) {
     let (n, old) = (nslots(p), prefix_len(p));
@@ -533,6 +547,7 @@ fn clear(p: &mut [u8]) {
 }
 
 /// Make room for an entry of `len` bytes at index `i` and return where its bytes go. `None`: the page is full.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::open_entry_pre(old(p)@, i, len) ensures proof::open_entry_post(old(p)@, final(p)@, i, len, r)))]
 fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
     let need = len + SLOT;
     if free_space(p) < need {
@@ -540,29 +555,53 @@ fn open_entry(p: &mut [u8], i: usize, len: usize) -> Option<usize> {
     }
     if gap(p) < need {
         // the room is there, but a part of it is holes: move the entries together
+        #[cfg(feature = "verify")]
+        proof!(proof::packed_as_is(p@, proof::nslots_of(p@)));
         rebuild(p, prefix_len(p));
     }
+    #[cfg(feature = "verify")]
+    proof!(proof::opens(old(p)@, p@, i, len));
     // the entry goes right below the heap; the slots from `i` on make way for its slot
     let off = heap(p) - len;
-    let (here, end) = (slots_at(p) + SLOT * i, slots_at(p) + SLOT * nslots(p));
+    let (n, at) = (nslots(p), slots_at(p));
+    let (here, end) = (at + SLOT * i, at + SLOT * n);
     p.copy_within(here..end, here + SLOT);
     put_u16(p, here, off);
-    put_u16(p, field::NSLOTS, nslots(p) + 1);
+    put_u16(p, field::NSLOTS, n + 1);
     put_u16(p, field::HEAP, off);
     Some(off)
 }
 
 /// Write a leaf entry at `off`: the key `k`, which is without the prefix of the page, and the value `v`.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::put_leaf_pre(old(p), off, k, v) ensures proof::leaf_entry_at(old(p)@, final(p)@, off, k@, v@)))]
 fn put_leaf(p: &mut [u8], off: usize, k: &[u8], v: &[u8]) {
-    put_parts(p, off, &[&len16(k), &len16(v), k, v]);
+    let at = put(p, off, &len16(k));
+    let at = put(p, at, &len16(v));
+    let at = put(p, at, k);
+    put(p, at, v);
+}
+
+/// Write an interior entry at `off`: the key `k` and the child `c`.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::put_child_pre(old(p), off, k) ensures proof::child_entry_at(old(p)@, final(p)@, off, k@, c)))]
+fn put_child(p: &mut [u8], off: usize, k: &[u8], c: ChildRef) {
+    let (addr, crc) = (c.addr.to_le_bytes(), c.crc.to_le_bytes());
+    let at = put(p, off, &len16(k));
+    let at = put(p, at, k);
+    let end = put(p, at, &addr);
+    put(p, end, &crc);
+    #[cfg(feature = "verify")]
+    proof!(proof::child_put(p@, at as int, addr@, crc@));
 }
 
 /// Insert a leaf entry at index `i`. `false`: it does not fit and the page is unchanged.
 ///
 /// "Fit" does not depend on the prefix the page has now: if the entry does not fit as the page is, the page is
 /// written again with the longest prefix its keys and `k` share, which is the smallest form it has.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::insert_leaf_pre(old(p)@, i, k@, v@) ensures proof::insert_leaf_post(old(p)@, final(p)@, i, k@, v@, r)))]
 pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
     debug_assert!(is_leaf(p));
+    #[cfg(feature = "verify")]
+    proof!(proof::leaf_goes_in(vstd::prelude::old(p)@, p@, i, k@, v@));
     let old = prefix_len(p);
     let room = if k.starts_with(prefix(p)) {
         open_entry(p, i, 4 + k.len() - old + v.len())
@@ -578,18 +617,23 @@ pub fn insert_leaf(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) -> bool {
         return false;
     }
     rebuild(p, q);
+    #[cfg(feature = "verify")]
+    proof!(proof::leaf_goes_in(vstd::prelude::old(p)@, p@, i, k@, v@));
     let off = open_entry(p, i, 4 + k.len() - q + v.len()).expect("it was counted");
     put_leaf(p, off, &k[q..], v);
     true
 }
 
 /// Insert an interior entry at index `i`. `false`: it does not fit and the page is unchanged.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::insert_child_pre(old(p)@, i, k@) ensures proof::insert_child_post(old(p)@, final(p)@, i, k@, c, r)))]
 pub fn insert_child(p: &mut [u8], i: usize, k: &[u8], c: ChildRef) -> bool {
     debug_assert!(!is_leaf(p));
     let Some(off) = open_entry(p, i, 2 + k.len() + ChildRef::LEN) else {
         return false;
     };
-    put_parts(p, off, &[&len16(k), k, &c.addr.to_le_bytes(), &c.crc.to_le_bytes()]);
+    #[cfg(feature = "verify")]
+    proof!(proof::child_goes_in(old(p)@, p@, i, off, k@, c));
+    put_child(p, off, k, c);
     true
 }
 
@@ -757,6 +801,10 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
         }
         let len = entry_len(p, off);
         if prefix_len(p) + u16_at(p, off) > max_key(p.len()) || off + len > p.len() {
+            return Err("an entry is too long");
+        }
+        // a put relies on this limit: with a longer entry, one split may not make enough room
+        if leaf && prefix_len(p) + len > 4 + max_entry(p.len()) {
             return Err("an entry is too long");
         }
         #[cfg(feature = "verify")]
@@ -1081,6 +1129,20 @@ mod tests {
         put_u16(&mut p, HDR + 2, s0);
         seal(&mut p, 1, 0);
         assert_eq!(validate(&p, 1), Err("keys are not in order"));
+    }
+
+    #[test]
+    fn validate_refuses_a_leaf_entry_over_the_limit_and_counts_the_prefix() {
+        for (more, result) in [(0, Ok(())), (1, Err("an entry is too long"))] {
+            let mut p = leaf();
+            put(&mut p, b"prefix/a", b"");
+            put(&mut p, b"prefix/b", &vec![0; max_entry(PSZ) - 8 + more]);
+            let q = best_prefix(&p, None);
+            rebuild(&mut p, q);
+            assert_eq!(prefix_len(&p), 7);
+            seal(&mut p, 1, 0);
+            assert_eq!(validate(&p, 1), result);
+        }
     }
 
     /// Random puts and removes give the same content as a sorted map.
