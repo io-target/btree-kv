@@ -398,7 +398,7 @@ fn a_full_ring_refuses_and_a_release_makes_room() {
     assert_eq!(wal.append(rec(n, 3000)), Ok(n + 1));
 }
 
-/// What the proof of the room rule takes for granted about the state (`state_ok` in `proof.rs`).
+/// What `state_ok` in `proof.rs` says of the blocks and the groups, after random steps.
 #[test]
 fn the_worst_case_always_fits_into_the_ring() {
     for seed in 0..20 {
@@ -645,4 +645,126 @@ fn a_device_that_transfers_no_blocks_is_refused() {
         block_on(Wal::create(Rc::new(d), ID)),
         Err(Error::BadDevice(_))
     ));
+}
+
+#[test]
+fn a_unit_whose_lsns_do_not_fit_ends_the_replay() {
+    let d = dev(256, 1);
+    let at = Position {
+        block: 0,
+        lsn: u64::MAX,
+        prev_crc: 0,
+    };
+    let mut b = d.alloc(512);
+    encode(ID, &mut b, &Unit { at, blocks: 1, last: 0 }, 0, &[rec(1, 8), rec(2, 8)]);
+    block_on(d.write_at(0, b)).0.unwrap();
+    assert_eq!(replay(&d, at).1, vec![]);
+}
+
+#[test]
+fn a_pad_over_the_start_of_the_replay_ends_it() {
+    let d = dev(256, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    let mut n = 0;
+    let mut add = |len| {
+        n += 1;
+        wal.append(rec(n, len)).unwrap();
+        block_on(wal.durable(n)).unwrap();
+        wal.position_after(n)
+    };
+    // 15 units of 16 blocks: the replay will start at block 240
+    let mut start = Position::START;
+    for _ in 0..15 {
+        start = add(8000);
+        wal.release(start);
+    }
+    assert_eq!(start.block, 240);
+    // they go round to block 224, and the units before are released too
+    let mut head = start;
+    for _ in 0..15 {
+        head = add(8000);
+        wal.release(head);
+    }
+    assert_eq!(head.block, 224);
+    // the crash comes after the pad and before the unit behind it
+    let pad = Unit {
+        at: head,
+        blocks: 32,
+        last: head.lsn - 1,
+    };
+    let mut b = d.alloc(512);
+    encode(ID, &mut b, &pad, PAD, &[]);
+    block_on(d.write_at(head.block, b)).0.unwrap();
+    // as after a fall back to the older root slot
+    let (wal, got) = replay(&d, start);
+    assert_eq!(got.len(), 15);
+    assert_eq!(wal.free_blocks(), 16);
+    assert_eq!(wal.torn.get(), Some(224), "the first write clears the pad");
+    // the log goes on from there
+    wal.release(wal.position_after(30));
+    assert_eq!(wal.append(rec(31, 20_000)), Ok(31));
+    block_on(wal.durable(31)).unwrap();
+    assert_eq!(replay(&d, head).1, vec![(31, rec(31, 20_000))]);
+}
+
+#[test]
+fn units_that_take_more_blocks_than_the_ring_end_the_replay() {
+    let d = dev(256, 1);
+    // the device makes up a good unit of two blocks for each place: it is read twice, first its header
+    let next = Cell::new(Position::START);
+    let bad = BadReads::new(&d, |n, b: &mut [u8]| {
+        let at = next.get();
+        let mut unit = vec![0; 1024];
+        let crc = encode(
+            ID,
+            &mut unit,
+            &Unit {
+                at,
+                blocks: 2,
+                last: at.lsn,
+            },
+            0,
+            &[rec(at.lsn, 600)],
+        );
+        b.copy_from_slice(&unit[..b.len()]);
+        if n % 2 == 0 {
+            let block = (at.block + 2) % 256;
+            next.set(Position {
+                block,
+                lsn: at.lsn + 1,
+                prev_crc: crc,
+            });
+        }
+    });
+    let mut got = 0;
+    let wal = block_on(Wal::open(bad, ID, Position::START, |_, _| got += 1)).unwrap();
+    assert_eq!((got, wal.free_blocks()), (128, 0));
+}
+
+#[test]
+fn a_release_stops_at_its_position() {
+    let wal = block_on(Wal::create(dev(256, 1), ID)).unwrap();
+    for n in 1..=4 {
+        wal.append(rec(n, 1000)).unwrap();
+        block_on(wal.durable(n)).unwrap();
+    }
+    assert_eq!(wal.free_blocks(), 256 - 4 * 3);
+    wal.release(wal.position_after(2));
+    assert_eq!(wal.free_blocks(), 256 - 2 * 3, "the units of records 3 and 4 stay");
+}
+
+#[test]
+fn records_that_do_not_fill_their_unit_are_not_a_unit() {
+    let wal = block_on(Wal::create(dev(256, 1), ID)).unwrap();
+    let at = Position::START;
+    let mut b = vec![0; 512];
+    let unit = Unit { at, blocks: 1, last: 1 };
+    encode(ID, &mut b, &unit, 0, &[rec(1, 100)]);
+    // the length of the record, under a checksum that fits
+    for (len, whole) in [(100, true), (99, false), (101, false), (u32::MAX, false)] {
+        put_u32(&mut b, HDR, len);
+        let crc = crc32c(0, &b[4..HDR + 104]);
+        put_u32(&mut b, 0, crc);
+        assert_eq!(wal.shape.check_unit(ID, &b, at, 1).is_some(), whole, "{len}");
+    }
 }

@@ -492,7 +492,8 @@ impl<D: Device + Clone> Store<D> {
     /// `replay` is called for each record that is applied again, in LSN order, with the payload its batch carried.
     ///
     /// The device is synced before the first read, so a power loss cannot take away what `open` found. An error of
-    /// that sync is returned as [`Error::Io`].
+    /// that sync is returned as [`Error::Io`]. The only write is the last step, and rare: it clears a unit of the log
+    /// that the log had no room for.
     pub async fn open(dev: D, cfg: Config, mut replay: impl FnMut(Lsn, &[u8])) -> Result<Self> {
         cfg.check()?;
         let bs = dev.geometry().block_size as usize;
@@ -557,6 +558,9 @@ impl<D: Device + Clone> Store<D> {
             replay(*lsn, payload);
             tree.apply_if(ops, || true).await.map_err(in_log)?;
         }
+        // after the last check: a store that is refused is left as it was. Before the first checkpoint: it releases
+        // units, and the next open could then replay a batch that this one did not have.
+        wal.clear_left_out().await.map_err(Error::Io)?;
         Ok(Store {
             tree,
             wal,

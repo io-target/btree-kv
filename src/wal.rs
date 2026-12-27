@@ -22,11 +22,11 @@
 //! * **Group commit.** One unit is written at a time. Records appended meanwhile wait and go out together in the next
 //!   unit.
 
-use crate::io::{Device, Event, crc32c};
+use crate::io::{Device, Event, Geometry, crc32c};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
-#[cfg(verus_only)]
+#[cfg(feature = "verify")]
 use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
@@ -111,7 +111,7 @@ struct Unit {
 type Pad<B> = (u64, B);
 
 /// Records that will go out as one unit.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Group {
     first: Lsn,
     records: Vec<Vec<u8>>,
@@ -129,7 +129,31 @@ struct Shape {
     max_unit: usize,
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 impl Shape {
+    /// The sizes of a log on a device of this geometry, or why it cannot hold one.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::of_pre(geo) ensures proof::of_post(geo, r)))]
+    fn of(geo: Geometry) -> Result<Shape> {
+        let bs = geo.block_size as usize;
+        if bs < 512 {
+            return Err(Error::BadDevice("blocks of at least 512 bytes are needed"));
+        }
+        if geo.max_transfer == 0 {
+            return Err(Error::BadDevice("a transfer must hold at least one block"));
+        }
+        let unit_blocks = MAX_UNIT_BLOCKS.min(geo.max_transfer);
+        if geo.blocks < 4 * u64::from(unit_blocks) {
+            return Err(Error::BadDevice("the ring must hold at least four units"));
+        }
+        #[cfg(feature = "verify")]
+        proof!(proof::unit_bytes(unit_blocks, bs));
+        Ok(Shape {
+            bs,
+            blocks: geo.blocks,
+            max_unit: unit_blocks as usize * bs - HDR,
+        })
+    }
+
     /// Largest record this log takes.
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::shape_ok(self) ensures proof::max_record_post(self, r)))]
     fn max_record(&self) -> usize {
@@ -162,6 +186,7 @@ impl Shape {
     }
 
     /// Where the unit after `unit` starts.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::after_pre(self, unit) ensures proof::after_post(self, unit, crc, r)))]
     fn after(&self, unit: &Unit, crc: u32) -> Position {
         Position {
             block: (unit.at.block + unit.blocks) % self.blocks,
@@ -171,11 +196,14 @@ impl Shape {
     }
 
     /// The unit of log `id` in `b`, if that is a whole unit of `blocks` blocks expected at `at`.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::check_unit_pre(self, b, at, blocks) ensures proof::check_unit_post(self, id, b, at, blocks, r)))]
     fn check_unit(&self, id: u64, b: &[u8], at: Position, blocks: u64) -> Option<Unit> {
         // a device can give another header than in the first read: `bytes` must still fit the buffer
         if self.check_header(id, b, at) != Some(blocks) {
             return None;
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::header_is_enough(self, id, b, at, blocks));
         let (records, bytes) = (u64::from(u32_at(b, 24)), u32_at(b, 28) as usize);
         if u32_at(b, 0) != crc32c(0, &b[4..HDR + bytes]) {
             return None;
@@ -188,19 +216,53 @@ impl Shape {
             }
             rest = &rest[4 + u32_at(rest, 0) as usize..];
         }
-        rest.is_empty().then(|| Unit {
-            at,
-            blocks,
-            last: at.lsn + records - 1,
-        })
+        if !rest.is_empty() {
+            return None;
+        }
+        // an LSN that does not fit is not one of this log
+        let last = at.lsn.checked_add(records)?.checked_sub(1)?;
+        Some(Unit { at, blocks, last })
     }
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 impl State {
+    /// A log with no unit in the ring, where the next unit goes to `at`.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::new_pre(at) ensures proof::new_post(at, r)))]
+    fn new(at: Position) -> State {
+        State {
+            units: VecDeque::new(),
+            used: 0,
+            head: at,
+            groups: VecDeque::new(),
+            next_lsn: at.lsn,
+            durable: at.lsn - 1,
+            writing: false,
+            failed: None,
+            written: 0,
+        }
+    }
+
+    /// Add a unit that the replay found at the head, with its checksum. False: the ring has no room for it.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::replayed_pre(old(self), shape, unit) ensures proof::replayed_post(old(self), final(self), shape, unit, crc, r)))]
+    fn replayed(&mut self, shape: &Shape, unit: Unit, crc: u32) -> bool {
+        if unit.blocks > shape.blocks - self.used {
+            return false;
+        }
+        self.head = shape.after(&unit, crc);
+        self.next_lsn = self.head.lsn;
+        self.durable = unit.last;
+        self.push(unit);
+        true
+    }
+
     /// Add a unit at the end of the ring.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::push_pre(old(self), unit) ensures proof::push_post(old(self), final(self), unit)))]
     fn push(&mut self, unit: Unit) {
         self.used += unit.blocks;
         self.units.push_back(unit);
+        #[cfg(feature = "verify")]
+        proof!(proof::push_keeps(old(self), self, unit));
     }
 
     /// Blocks the waiting records need in the worst case (a pad before each unit), if a record joins that takes `len`
@@ -239,24 +301,31 @@ impl State {
     }
 
     /// Add a record that [`State::check_room`] took and return its LSN.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::append_pre(old(self), shape, record) ensures proof::append_post(old(self), final(self), shape, record, r)))]
     fn append(&mut self, shape: &Shape, record: Vec<u8>) -> Lsn {
         let len = 4 + record.len();
         let lsn = self.next_lsn;
-        if self.groups.back().is_none_or(|g| g.bytes + len > shape.max_unit) {
+        let n = self.groups.len();
+        if n > 0 && self.groups[n - 1].bytes + len <= shape.max_unit {
+            let group = &mut self.groups[n - 1];
+            group.bytes += len;
+            group.records.push(record);
+        } else {
             self.groups.push_back(Group {
                 first: lsn,
-                ..Group::default()
+                records: vec![record],
+                bytes: len,
             });
         }
-        let group = self.groups.back_mut().unwrap();
-        group.bytes += len;
-        group.records.push(record);
         self.next_lsn += 1;
+        #[cfg(feature = "verify")]
+        proof!(proof::append_keeps(old(self), self, shape, record, lsn));
         lsn
     }
 
     /// Take the oldest waiting group to write it. Returns it, the blocks of its unit, and whether that unit does not
     /// fit before the end of the ring: then a pad unit goes first.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::next_group_pre(old(self), shape) ensures proof::next_group_post(old(self), final(self), shape, r)))]
     fn next_group(&mut self, shape: &Shape) -> (Group, u64, bool) {
         let group = self
             .groups
@@ -264,10 +333,14 @@ impl State {
             .expect("a record above the durable LSN is waiting");
         self.writing = true;
         let blocks = shape.unit_blocks(group.bytes);
-        (group, blocks, self.head.block + blocks > shape.blocks)
+        let wraps = blocks > shape.blocks - self.head.block;
+        #[cfg(feature = "verify")]
+        proof!(proof::next_group_keeps(old(self), self, shape, (group, blocks, wraps)));
+        (group, blocks, wraps)
     }
 
     /// Put a pad unit at the head: it takes the rest of the ring. `b` is its first block, the only one written.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::put_pad_pre(old(self), shape, old(b)) ensures proof::put_pad_post(old(self), final(self), shape, id, old(b), final(b))))]
     fn put_pad(&mut self, shape: &Shape, id: u64, b: &mut [u8]) {
         let unit = Unit {
             at: self.head,
@@ -281,6 +354,7 @@ impl State {
     }
 
     /// Put the unit of `group` at the head. `b` is its `blocks` blocks.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::put_unit_pre(old(self), shape, old(b), group, blocks) ensures proof::put_unit_post(old(self), final(self), shape, id, old(b), final(b), group, blocks, r)))]
     fn put_unit(&mut self, shape: &Shape, id: u64, b: &mut [u8], group: &Group, blocks: u64) -> Unit {
         let unit = Unit {
             at: self.head,
@@ -297,16 +371,29 @@ impl State {
     }
 
     /// Where the unit that holds record `lsn + 1` starts, or the head if that record is not in the ring yet.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::position_after_post(self, r)))]
     fn position_after(&self, lsn: Lsn) -> Position {
-        self.units.iter().find(|u| u.last > lsn).map_or(self.head, |u| u.at)
+        for u in self.units.iter() {
+            if u.last > lsn {
+                return u.at;
+            }
+        }
+        self.head
     }
 
     /// Give the units before `pos` back to the ring.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::counted(old(self)) ensures proof::release_post(old(self), final(self))))]
     fn release(&mut self, pos: Position) {
-        while self.units.front().is_some_and(|u| u.at != pos) {
-            let unit = self.units.pop_front().expect("it was looked at");
-            self.used -= unit.blocks;
+        #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::releasing(old(self), self) invariant_except_break proof::released(old(self), self, it.index@)))]
+        for _ in 0..self.units.len() {
+            if self.units[0].at == pos {
+                break;
+            }
+            self.used -= self.units[0].blocks;
+            self.units.pop_front();
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::release_keeps(old(self), self));
     }
 }
 
@@ -334,8 +421,11 @@ pub struct Wal<D: Device> {
     id: u64,
     shape: Shape,
     st: RefCell<State>,
-    /// The block of a torn unit where the replay ended, until the first write clears it.
+    /// The block of a torn unit, or of one that the ring has no room for, where the replay ended, until it
+    /// is cleared: by the first write, or by [`Wal::clear_left_out`].
     torn: Cell<Option<u64>>,
+    /// The ring has no room for the unit at `torn`.
+    no_room: Cell<bool>,
     changed: Event,
 }
 
@@ -401,39 +491,14 @@ fn encode(id: u64, b: &mut [u8], unit: &Unit, flags: u32, records: &[Vec<u8>]) -
 }
 
 impl<D: Device> Wal<D> {
-    fn with(dev: D, id: u64) -> Result<Self> {
-        let geo = dev.geometry();
-        let bs = geo.block_size as usize;
-        if bs < 512 {
-            return Err(Error::BadDevice("blocks of at least 512 bytes are needed"));
-        }
-        if geo.max_transfer == 0 {
-            return Err(Error::BadDevice("a transfer must hold at least one block"));
-        }
-        let unit_blocks = MAX_UNIT_BLOCKS.min(geo.max_transfer);
-        if geo.blocks < 4 * u64::from(unit_blocks) {
-            return Err(Error::BadDevice("the ring must hold at least four units"));
-        }
+    fn with(dev: D, id: u64, at: Position) -> Result<Self> {
         Ok(Wal {
+            shape: Shape::of(dev.geometry())?,
             dev,
             id,
-            shape: Shape {
-                bs,
-                blocks: geo.blocks,
-                max_unit: unit_blocks as usize * bs - HDR,
-            },
-            st: RefCell::new(State {
-                units: VecDeque::new(),
-                used: 0,
-                head: Position::START,
-                groups: VecDeque::new(),
-                next_lsn: 1,
-                durable: 0,
-                writing: false,
-                failed: None,
-                written: 0,
-            }),
+            st: RefCell::new(State::new(at)),
             torn: Cell::new(None),
+            no_room: Cell::new(false),
             changed: Event::default(),
         })
     }
@@ -445,7 +510,7 @@ impl<D: Device> Wal<D> {
     /// same id that started there would be read as the first unit of this one; every later unit must chain to the
     /// checksum of the one before it, so the first block is the only one to clear.
     pub async fn create(dev: D, id: u64) -> Result<Self> {
-        let wal = Wal::with(dev, id)?;
+        let wal = Wal::with(dev, id, Position::START)?;
         wal.clear(0).await.map_err(Error::Io)?;
         Ok(wal)
     }
@@ -456,31 +521,46 @@ impl<D: Device> Wal<D> {
         self.dev.sync().await
     }
 
+    /// If the ring had no room for the unit where the replay ended, clear it and make that durable.
+    ///
+    /// That unit is whole. Without this, the caller can release units with no write to the log, and the next replay
+    /// has the room and gives records that this one left out. [`Wal::open`] itself writes nothing, so the caller does
+    /// this once it has accepted the log. A torn unit is left to the first write: it is no unit in the next replay
+    /// either, and if it was only read wrong, that one can still find it.
+    pub async fn clear_left_out(&self) -> crate::io::Result<()> {
+        if self.no_room.get()
+            && let Some(block) = self.torn.take()
+        {
+            self.clear(block).await?;
+        }
+        Ok(())
+    }
+
     /// Open the log `id` and replay it from `start`: `f` gets every record from there on, in order, with its LSN.
     /// The slices lie in the buffer that was read. New records are appended after the last one found.
     pub async fn open(dev: D, id: u64, start: Position, mut f: impl FnMut(Lsn, &[u8])) -> Result<Self> {
-        let wal = Wal::with(dev, id)?;
-        let mut at = start;
+        let wal = Wal::with(dev, id, start)?;
         // a ring of n blocks holds at most n units
         for _ in 0..wal.shape.blocks {
+            let at = wal.st.borrow().head;
             let Some((unit, buf)) = wal.read_unit(at).await? else {
                 break;
             };
             let b = buf.as_ref();
+            if !wal.st.borrow_mut().replayed(&wal.shape, unit, u32_at(b, 0)) {
+                // Only the first block of a pad is written. So if replay starts at units that were released, the last
+                // pad can reach over them. No unit behind it is durable: that one goes to block 0, in the place of one
+                // that was just read. The log ends here, and this unit is cleared as a torn one is.
+                wal.torn.set(Some(at.block));
+                wal.no_room.set(true);
+                break;
+            }
             let mut rest = &b[HDR..HDR + u32_at(b, 28) as usize];
             for lsn in at.lsn..=unit.last {
                 let len = u32_at(rest, 0) as usize;
                 f(lsn, &rest[4..4 + len]);
                 rest = &rest[4 + len..];
             }
-            at = wal.shape.after(&unit, u32_at(b, 0));
-            wal.st.borrow_mut().push(unit);
-        }
-        {
-            let mut st = wal.st.borrow_mut();
-            st.head = at;
-            st.next_lsn = at.lsn;
-            st.durable = at.lsn - 1;
         }
         Ok(wal)
     }
