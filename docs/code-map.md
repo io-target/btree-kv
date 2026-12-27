@@ -40,7 +40,11 @@ against the source.
  src/wal.rs                    Wal: the log ring
  src/wal/proof.rs              what Verus proves about the room rule and the header check (feature `verify`)
  src/wal/trusted.rs            what the proofs of `wal` trust about `std` (feature `verify`)
+ src/wal/model/Wal.tla         a TLA+ model of the log ring; Wal.cfg says what TLC checks, Wal.mistakes which
+                               mistakes it must report
+ src/wal/model/trace/          WalTrace.tla replays what the crash tests of `wal` did against that model
  src/wal/tests.rs
+ src/wal/tests/tape.rs         a device that records what the crash tests do, for WalTrace.tla
  src/tree.rs                   re-exports
  src/tree/page.rs              the slotted page
  src/tree/page/proof.rs        what Verus proves about `validate`, the read accessors, `rebuild`, `clear`, the inserts, `remove`, `set_value` and `split` (feature `verify`)

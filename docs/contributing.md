@@ -51,10 +51,11 @@ under `#[cfg(test)]` is not counted. To add a file:
 3. Add the path of the file to `WHOLE`. A submodule in a file of its own
    needs its own entry.
 
-A change to a TLA+ model (`src/*/model/`), or to the order in which `kv`
-writes the tree and the log, must also pass `scripts/tla.sh`. It checks
-each model with TLC, then runs the crash tests of `kv` and checks that the
-model accepts what they did. If cargo, Java or the pinned `tla2tools.jar`
+A change to a TLA+ model (`src/*/model/`), to the order in which `kv`
+writes the tree and the log, or to the order of the writes and syncs of
+`wal`, must also pass `scripts/tla.sh`. It checks each model with TLC, then
+runs the crash tests of `kv` and `wal` and checks that the models accept
+what they did. If cargo, Java or the pinned `tla2tools.jar`
 is missing, it says what to get. CI runs it in a job of its own.
 
 ## 2. How a change is shaped
@@ -147,9 +148,10 @@ The usual crash test, in words:
      check() passes, and the store works on
 ```
 
-A crash test of `kv` has a name that begins with `a_crash_` and records its
-runs with `src/kv/tests/tape.rs`: `scripts/tla.sh` replays the traces of
-every test with such a name, and fails if one has none.
+A crash test of `kv` or `wal` has a name that begins with `a_crash_` and
+records its runs with the `tests/tape.rs` of its layer: `scripts/tla.sh`
+replays the traces of every test with such a name, and fails if one has
+none.
 
 ### 4.4 Names
 
