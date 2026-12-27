@@ -3606,8 +3606,9 @@ that (section 9.5). The proof covers `State::needed` and
 
 `append` asks `check_room` first and has no other way to fail. So after an
 `Ok`, an `append` of that length on the same state is not `Full` and not
-`TooLarge`. `Wal::check_room` and `append` themselves are not under Verus:
-they hold the `RefCell` and a generic device.
+`TooLarge`. `Wal::check_room` and `Wal::append` themselves are not under
+Verus: they hold the `RefCell` and a generic device. `State::append`, which
+adds the record, holds neither, and has no contract yet.
 
 | Part | Where |
 |---|---|
@@ -3640,8 +3641,10 @@ block is whatever the device has. The proof covers `check_header`,
 | On `Some(n)`, the bytes | The header states at most `max_unit` bytes of records, and the header and those bytes fit into `n` blocks |
 | `Some` exactly when | The magic, the log id, the LSN and the checksum of the unit before are the expected ones, and the two rows above can be kept; a pad unit also has no records |
 
-Section 48 proves that the header of a written unit is accepted. `read_unit`, `open` and the walk over the records
-are not under Verus, because they hold the generic device.
+Section 48 proves that the header of a written unit is accepted. `read_unit` and `open`
+are not under Verus, because they hold the generic device. The check that
+the records fill the unit is in `Shape::check_unit`, which holds no device,
+and has no contract yet.
 
 `read_unit` reads a unit of more than one block, unless it is a pad, a
 second time, as a whole, and takes the number of bytes from that second
@@ -3874,8 +3877,8 @@ What the callers must keep. Verus does not check them:
 | `encode_meta`, for the round trip | The replay position has an LSN from 1 to `MAX_START_LSN` | `Position::START` has 1, and the LSNs count up from there. `Store::checkpoint_now` refuses a higher one before it writes |
 | `wal::encode` | `b` has room for the header and the records | `next_unit` allocates `unit_blocks(group.bytes)` blocks, and `append` adds `4 + len` to `group.bytes` for each record; a pad has one block |
 | | The bytes and the number of the records fit a `u32` | A group has at most `max_unit` bytes. That is less than 64 blocks, and a block is no larger than a page, at most 32 KiB |
-| | For the round trip: `at.block < blocks` | `Position::START` has block 0, `Wal::after` takes the block modulo `blocks`, and `read_unit` could read the block at a position from the root slot |
-| | For the round trip: a unit of records ends before the ring does, and a pad unit takes the rest of the ring | `next_unit` writes a pad unit of `blocks - at.block` blocks first if the unit does not fit |
+| | For the round trip: `at.block < blocks` | `Position::START` has block 0, `Shape::after` takes the block modulo `blocks`, and `read_unit` could read the block at a position from the root slot |
+| | For the round trip: a unit of records ends before the ring does, and a pad unit takes the rest of the ring | `State::next_group` says if the unit does not fit, and `next_unit` then writes a pad unit of `blocks - at.block` blocks first, with `State::put_pad` |
 | `with_payload`, `put`, `del`, `del_range` | Each slice is shorter than 4 GiB | **No code checks it.** A longer one has its length cut. `Store::commit` refuses such a batch, because no log unit is that large. `Store::apply_unlogged` and the batch of the checkpoint hook have no such check |
 | `put`, `del`, `del_range`, for the round trip | The batch was a payload and whole operations before | `with_payload` and the three keep it so, which is proved. `clear` cuts the buffer where the operations begin. The fields are private |
 
