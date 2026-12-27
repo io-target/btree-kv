@@ -248,6 +248,8 @@ pub(crate) struct Core<D: Device> {
     /// The pages of the change lists written since, the newest list last, and the newest page of them.
     changes: Vec<u64>,
     changes_head: ChildRef,
+    /// The pages of `chain`, `changes` and `dir`, as a set: every page that comes from the device is looked up here.
+    own: AddrSet,
     /// The bitmap as the latest checkpoint left it on the device: that bitmap with those lists applied. The next
     /// checkpoint writes how its own bitmap differs from this one.
     saved: Bitmap,
@@ -338,6 +340,7 @@ impl<D: Device> Core<D> {
             chain: Vec::new(),
             changes: Vec::new(),
             changes_head: ChildRef::default(),
+            own: AddrSet::default(),
             saved: Bitmap::new(geo.blocks / bpp),
             seq: 0,
             meta: Vec::new(),
@@ -424,7 +427,7 @@ impl<D: Device> Core<D> {
         drop(alloc.take_changed());
         (t.saved, t.changes, t.changes_head) = (alloc.clone(), changes, slot.changes);
         (t.alloc, t.chain, t.meta) = (alloc, chain, slot.meta);
-        (t.dir, t.dir_head) = (dir, slot.deltas);
+        (t.dir, t.dir_head, t.own) = (dir, slot.deltas, seen);
         // the chains, in the order their entries were written
         deltas.sort_by_key(|(at, checkpoint, _)| (*checkpoint, at.addr));
         for (at, checkpoint, entries) in deltas {
@@ -596,17 +599,25 @@ impl<D: Device> Core<D> {
     #[cfg(test)]
     pub fn chain_on_root(&mut self, changes: Vec<u8>) {
         let checkpoint = page::lsn(self.root_page_mut());
-        let base = Base {
-            at: self.root,
-            checkpoint,
-        };
-        self.chain_add(base, changes, 0);
+        self.chain_on(self.root, checkpoint, changes);
+    }
+
+    /// Give the version `at` that `checkpoint` wrote an entry of a delta chain.
+    #[cfg(test)]
+    pub fn chain_on(&mut self, at: ChildRef, checkpoint: u64, changes: Vec<u8>) {
+        self.chain_add(Base { at, checkpoint }, changes, 0);
     }
 
     /// The pages of the latest whole bitmap, and of the change lists written since.
     #[cfg(test)]
     pub fn bitmap_pages(&self) -> (Vec<u64>, Vec<u64>) {
         (self.chain.clone(), self.changes.clone())
+    }
+
+    /// The delta pages, and the pages of their directory.
+    #[cfg(test)]
+    pub fn delta_pages(&self) -> (Vec<u64>, Vec<u64>) {
+        (self.dpages.keys().copied().collect(), self.dir.clone())
     }
 
     #[cfg(test)]
@@ -737,13 +748,13 @@ impl<D: Device> Core<D> {
     }
 
     /// Check that the page `child` names, which is not usable now, is one to wait for. Within a step the tree and the
-    /// pages in use agree, so a parent that names a page not in use is damaged. A read would not help:
-    /// [`Core::install`] keeps such a page out, and the step would want it again without end.
+    /// pages in use agree, so a parent that names an address with no page of the tree is damaged. A read would not
+    /// help: [`Core::install`] keeps such a page out, and the step would want it again without end.
     fn is_in_use(&self, child: ChildRef) -> Result<()> {
         let addr = child.addr;
-        if self.given_up(addr) {
+        if self.no_tree_page(addr) {
             return Err(Error::Corrupt(format!(
-                "page {addr}: a parent names it, but it is not in use"
+                "page {addr}: a parent names it, but it is no page of the tree"
             )));
         }
         Ok(())
@@ -792,19 +803,17 @@ impl<D: Device> Core<D> {
         }
     }
 
-    /// True if no page of the tree is at `addr`: the address is free, or it will be when the running checkpoint or the
-    /// next one is durable.
-    fn given_up(&self, addr: u64) -> bool {
+    /// True if no page of the tree is at `addr`. The tree gave it up: the address is free, or it will be when the
+    /// running checkpoint or the next one is durable. Or the store uses it for itself: a root slot, a delta page, or a
+    /// page of the bitmap, of the change lists or of the delta directory. All but the slots get their address before
+    /// they are written, and until then the device still holds what was there before: maybe an old page of the tree.
+    fn no_tree_page(&self, addr: u64) -> bool {
         !self.alloc.is_set(addr)
             || self.retired.contains(&addr)
             || self.ckpt.as_ref().is_some_and(|ck| ck.retired.contains(&addr))
-    }
-
-    /// The pages in use that no parent names, but for the delta pages: the root slots, and the pages of the bitmap, of
-    /// the change lists and of the delta directory.
-    fn own_pages(&self) -> AddrSet {
-        let lists = self.chain.iter().chain(&self.changes).chain(&self.dir);
-        [0, 1].iter().chain(lists).copied().collect()
+            || addr < 2
+            || self.dpages.contains_key(&addr)
+            || self.own.contains(&addr)
     }
 
     /// Take a page read from the device into memory, after checking it against what its parent says about it.
@@ -815,8 +824,9 @@ impl<D: Device> Core<D> {
         }
         // The read may have started before the tree gave this page up (a range delete, or a change that moved it):
         // what arrives is then a version nothing names any more. It must not enter memory under an address that a
-        // page of the tree may come back to. The caller runs its step again and asks for what it needs now.
-        if self.given_up(addr) {
+        // page of the tree may come back to, or that the store has taken for itself since. The caller runs its step
+        // again and asks for what it needs now.
+        if self.no_tree_page(addr) {
             return Ok(());
         }
         let p = buf.as_ref();
@@ -1311,8 +1321,6 @@ impl<D: Device> Core<D> {
     /// alone, unread. An interior page must be in memory to name its children, and so must the way to a page that may
     /// be of the living tree: `Some(want)` asks for the first one that is not, and the rest waits.
     pub fn reap(&mut self) -> Option<Want> {
-        // made once, for the first page not in memory: a large device has thousands of them
-        let mut own = None;
         while let Some((child, level)) = self.dead.pop() {
             match self.map.get(&child.addr) {
                 Some(&f) if self.frame(f).buf.is_some() => {
@@ -1340,10 +1348,7 @@ impl<D: Device> Core<D> {
                     self.drop_page(f);
                 }
                 // a damaged page named it: there is nothing to give up
-                None if child.addr == self.root.addr
-                    || self.given_up(child.addr)
-                    || self.dpages.contains_key(&child.addr)
-                    || own.get_or_insert_with(|| self.own_pages()).contains(&child.addr) => {}
+                None if child.addr == self.root.addr || self.no_tree_page(child.addr) => {}
                 None if level == 0 => drop(self.retired.insert(child.addr)),
                 _ => {
                     self.dead.push((child, level));
@@ -1980,8 +1985,9 @@ impl<D: Device> Core<D> {
                 break;
             };
             let addr = base.at.addr;
-            // a version the tree gave up needs no folding: its chain dies with it
-            let alive = self.chain_len(base) > 0 && !self.retired.contains(&addr);
+            // A version the tree gave up needs no folding: its chain dies with it. After a restart the chain of a
+            // version that is gone can come back, because the store uses its address again.
+            let alive = self.chain_len(base) > 0 && !self.no_tree_page(addr);
             if alive && self.alloc.free() > self.ckpt_reserve() + 256 {
                 let f = match self.map.get(&addr) {
                     Some(&f) if self.frame(f).buf.is_some() => f,
@@ -2065,9 +2071,13 @@ impl<D: Device> Core<D> {
         let dir_due = !plan.is_empty() || self.dir_dirty;
         if dir_due {
             // the directory: every delta page with its checksum and checkpoint, as a chain of pages
-            self.retired.extend(std::mem::take(&mut self.dir));
+            for addr in std::mem::take(&mut self.dir) {
+                self.own.remove(&addr);
+                self.retired.insert(addr);
+            }
             let pages = (self.dpages.len() * DIR_ENTRY).div_ceil(self.dir_page_bytes());
             self.dir = (0..pages).map(|_| self.alloc_addr()).collect();
+            self.own.extend(&self.dir);
             self.dir_dirty = false;
         }
         (plan, dir_due)
@@ -2365,17 +2375,20 @@ impl<D: Device> Core<D> {
                     "a list fits the pages counted for it"
                 );
                 self.changes_head = next;
+                self.own.extend(&pages);
                 self.changes.extend(pages);
             } else {
                 // the old bitmap and its lists are free once this checkpoint is durable
                 let old: Vec<u64> = self.chain.drain(..).chain(self.changes.drain(..)).collect();
                 for &addr in &old {
                     ck.bitmap.clear(&self.saved, addr);
+                    self.own.remove(&addr);
                 }
                 ck.retired.extend(old);
                 self.chain = (0..whole).map(|_| self.alloc_addr()).collect();
                 for &addr in &self.chain {
                     ck.bitmap.set(&self.saved, addr);
+                    self.own.insert(addr);
                 }
                 let bits = ck.bitmap.to_bytes(&self.saved);
                 // last page first: each page names the next one and its checksum
@@ -2474,6 +2487,11 @@ impl<D: Device> Core<D> {
                 return Err(Error::Corrupt(format!("page {addr} is used twice")).into());
             }
             used.set(addr);
+        }
+        // the set of the store's own pages holds its lists, and no more: no address is in two lists
+        let mut lists = self.chain.iter().chain(&self.changes).chain(&self.dir);
+        if lists.clone().count() != self.own.len() || !lists.all(|addr| self.own.contains(addr)) {
+            return Err(Error::Corrupt("the set of the store's own pages does not match its lists".into()).into());
         }
         if self.leaked == 0 && (!self.dead.is_empty() || used != self.alloc_without_hint()) {
             let bad = format!(

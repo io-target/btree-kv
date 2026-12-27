@@ -815,7 +815,7 @@ impl<D: Device + Clone> Tree<D> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::io::sim::{Rng, SimDevice, block_on};
+    use crate::io::sim::{Rng, SimDevice, block_on, poll_once};
     use crate::tree::page;
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -1957,6 +1957,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_entry_that_names_a_page_of_the_store_itself_is_an_error_without_a_read() {
+        for kind in 0..5 {
+            let (mut t, model) = loaded();
+            // a small change: a delta page, its directory and a change list
+            let (first, _) = model.iter().next().unwrap();
+            t.put(first, b"v").unwrap();
+            t.flush();
+            let (from, to) = {
+                let mut core = t.0.core.borrow_mut();
+                let ((bitmap, lists), (deltas, dir)) = (core.bitmap_pages(), core.delta_pages());
+                let addr = [0, bitmap[0], lists[0], deltas[0], dir[0]][kind];
+                let above = core.clean_pages(1)[0].0;
+                let p = core.page_mut(above);
+                page::set_child(p, 1, ChildRef { addr, crc: 7 });
+                (page::key(p, 1).into_owned(), page::key(p, 2).into_owned())
+            };
+            let reads = t.0.io_counts().0;
+            let bad = block_on(t.0.get(&from));
+            assert!(matches!(bad, Err(Error::Corrupt(_))), "kind {kind}: {bad:?}");
+            assert_eq!(t.0.io_counts().0, reads, "kind {kind}: nothing is read");
+            // nor does a range delete give the page up; the leaf that lost its name leaks, and the check says so
+            block_on(t.0.del_range(&below(&from), &to)).unwrap();
+            t.0.evict_clean();
+            let bad = t.check();
+            assert!(
+                matches!(&bad, Err(Error::Corrupt(why)) if why.contains("accounted for")),
+                "kind {kind}: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_at_a_page_of_the_store_itself_is_not_folded() {
+        let cfg = Config {
+            delta_cap: 64 << 10,
+            ..CFG
+        };
+        let (mut t, model) = filled(3000, &mut Rng::new(36));
+        let mut t = t.reopen_with(cfg);
+        let (first, _) = model.iter().next().unwrap();
+        t.put(first, b"v").unwrap();
+        {
+            // over the mark at which chains are folded
+            let mut core = t.0.core.borrow_mut();
+            let addr = core.bitmap_pages().0[0];
+            core.chain_on(ChildRef { addr, crc: 7 }, 1, vec![0; 60 << 10]);
+        }
+        let reads = t.0.io_counts().0;
+        t.flush();
+        assert_eq!(t.0.io_counts().0, reads);
+        assert_eq!(t.0.fold_skipped(), 0);
+    }
+
+    #[test]
     fn a_page_that_cannot_be_read_does_not_keep_dead_pages_in_memory() {
         let (mut t, model) = loaded();
         let (left, at, from, to) = {
@@ -2421,6 +2475,68 @@ pub(crate) mod tests {
         t.apply(&b).unwrap();
         assert_eq!(t.height(), 1);
         assert_eq!(t.check(), Ok(second as usize));
+    }
+
+    #[test]
+    fn a_page_of_the_bitmap_that_is_not_written_yet_is_no_leaf() {
+        let mut t = tree();
+        for n in 0..100 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let mut t = t.reopen();
+        // the leaf of this key moves at every checkpoint: where it was, an old version stays on the device
+        let k = key(50, 8);
+        let mut old = Vec::new();
+        for v in 0..6 {
+            t.get(&k);
+            old.push(t.0.core.borrow().clean_pages(0)[0].1);
+            t.put(&k, &[v; 300]).unwrap();
+            t.0.core.borrow_mut().write_whole();
+            t.flush();
+        }
+        // the next checkpoint writes the bitmap whole, and its first page goes to the address of this version
+        let old = old[3];
+        t.put(&key(0, 8), &[9; 300]).unwrap();
+        {
+            let mut core = t.0.core.borrow_mut();
+            let root = core.root_page_mut();
+            let i = (1..page::nslots(root)).rfind(|&i| *page::key(root, i) <= *k).unwrap();
+            page::set_child(root, i, old);
+        }
+        t.0.evict_clean();
+        let tree = &t.0;
+        {
+            // the checkpoint, up to where the bitmap has its addresses and its writes are in flight
+            let mut checkpoint = std::pin::pin!(tree.checkpoint(&[]));
+            while !tree.core.borrow().bitmap_pages().0.contains(&old.addr) {
+                assert!(
+                    poll_once(checkpoint.as_mut()).is_none(),
+                    "the bitmap goes to the old leaf"
+                );
+            }
+            let bad = block_on(tree.get(&k));
+            assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+            // nor does the old leaf come in for a read that began before the checkpoint took the address
+            let block = tree.core.borrow().block_of(old.addr);
+            let (r, buf) = block_on(tree.dev.read_at(block, tree.dev.alloc(PSZ)));
+            r.unwrap();
+            let want = Want {
+                child: old,
+                level: 0,
+                scan: false,
+            };
+            tree.core.borrow_mut().install(want, buf).unwrap();
+            assert_eq!(tree.core.borrow().state_of(old.addr), PageState::Absent);
+            block_on(checkpoint).unwrap();
+        }
+        // that address stays a page of the bitmap: the next whole bitmap gives it up, once
+        let bad = block_on(tree.put(&k, b"v"));
+        assert!(matches!(bad, Err(Error::Corrupt(_))), "{bad:?}");
+        for v in 0..4 {
+            t.put(&key(0, 8), &[v; 300]).unwrap();
+            t.flush();
+        }
+        assert_ne!(t.0.core.borrow().bitmap_pages().0[0], old.addr);
     }
 
     #[test]
@@ -3894,6 +4010,44 @@ pub(crate) mod tests {
             "the end of the checkpoint frees this address"
         );
         block_on(tree.checkpoint_end(b"")).unwrap();
+        assert!(block_on(tree.check()).is_ok());
+    }
+
+    #[test]
+    fn a_page_that_arrives_after_the_store_took_its_address_is_not_installed() {
+        // a small device: its addresses are soon used again
+        let mut t = on(Rc::new(SimDevice::new(4096, 128, 0)));
+        for n in 0..100 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let t = t.reopen();
+        let tree = &t.0;
+        let k = key(50, 8);
+        let want = loop {
+            let Err(Stop::Want(want)) = tree.core.borrow().find(&k) else {
+                panic!("the leaf is in memory");
+            };
+            if want.level == 0 {
+                break want;
+            }
+            block_on(tree.make_available(want)).unwrap();
+        };
+        let addr = want.child.addr;
+        // its read is "in flight" while a range delete drops the leaf, a checkpoint frees it and a later one takes it
+        let block = tree.core.borrow().block_of(addr);
+        let (r, buf) = block_on(tree.dev.read_at(block, tree.dev.alloc(PSZ)));
+        r.unwrap();
+        block_on(tree.del_range(&key(20, 8), &key(80, 8))).unwrap();
+        let taken = (0..100).any(|v| {
+            block_on(tree.put(&key(0, 8), &[v; 300])).unwrap();
+            block_on(tree.checkpoint(b"")).unwrap();
+            let core = tree.core.borrow();
+            let ((bitmap, lists), (deltas, dir)) = (core.bitmap_pages(), core.delta_pages());
+            [bitmap, lists, deltas, dir].concat().contains(&addr)
+        });
+        assert!(taken, "the store uses the address for itself");
+        tree.core.borrow_mut().install(want, buf).unwrap();
+        assert_eq!(tree.core.borrow().state_of(addr), PageState::Absent);
         assert!(block_on(tree.check()).is_ok());
     }
 }
