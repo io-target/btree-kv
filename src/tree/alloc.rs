@@ -349,9 +349,13 @@ impl Changes {
     }
 
     /// The whole bitmap as bytes, for the device.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::changes_to_bytes_pre(*self, *base) ensures proof::changes_to_bytes_post(*self, *base, r)))]
     pub fn to_bytes(&self, base: &Bitmap) -> Vec<u8> {
         let mut bytes = base.to_bytes();
+        #[cfg_attr(verus_only, verus_spec(words => invariant proof::changes_to_bytes_inv(*self, *base, bytes, words.seq(), words.index())))]
         for (&i, &w) in self.words.iter() {
+            #[cfg(feature = "verify")]
+            proof!(proof::writing_a_word(*self, *base, bytes, words.seq(), words.index()));
             put_u64(&mut bytes, i * 8, w);
         }
         bytes

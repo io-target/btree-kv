@@ -7,7 +7,7 @@
 //! [`Changes`] has the same model, through its base: `pages_of`, with `changes_inv`. Its `set` and `clear` do to that
 //! set what those of the map do to `in_use`, and `apply` makes it the `in_use` of the base.
 //!
-//! Not proven yet: what `runs` and `to_bytes` of [`Changes`] give, and every function without a contract.
+//! Not proven yet: what `runs` gives, and every function without a contract.
 
 use vstd::prelude::*;
 
@@ -384,6 +384,30 @@ pub open(super) spec fn changes_clear_pre(c: Changes, base: Bitmap, addr: u64) -
 
 pub open(super) spec fn changes_clear_post(old: Changes, new: Changes, base: Bitmap, addr: u64) -> bool {
     changes_inv(new, base) && pages_of(new, base) == pages_of(old, base).remove(addr as int)
+}
+
+pub open(super) spec fn changes_to_bytes_pre(c: Changes, base: Bitmap) -> bool {
+    changes_inv(c, base) && byte_len_pre(base)
+}
+
+/// The bytes that `Bitmap::to_bytes` gives for the bitmap that `c` is on `base`.
+pub open(super) spec fn changes_to_bytes_post(c: Changes, base: Bitmap, r: Vec<u8>) -> bool {
+    r.len() == base.words.len() * 8 && words_in(r@) =~= words_of(c, base)
+}
+
+/// In the loop of `Changes::to_bytes`, after `n` words: these read as the ones of `c`, the others still as the ones of
+/// the base.
+pub open(super) spec fn changes_to_bytes_inv(c: Changes, base: Bitmap, bytes: Vec<u8>, seq: Seq<(&usize, &u64)>, n: int) -> bool {
+    &&& changes_inv(c, base)
+    &&& in_order(c, seq)
+    &&& 0 <= n <= seq.len()
+    &&& bytes.len() == base.words.len() * 8
+    &&& forall|j: int|
+        0 <= j < base.words.len() ==> #[trigger] word_in(bytes@, j) == if exists|k: int| 0 <= k < n && *(#[trigger] seq[k]).0 == j {
+            words_of(c, base)[j]
+        } else {
+            base.words[j]
+        }
 }
 
 /// The words of `c` as the loop of `apply` meets them: each word of `c` is in `seq`, and nothing else is.
@@ -1209,6 +1233,58 @@ fn bytes_give_the_map_back(m: &Bitmap)
     assert(back matches Some(b) && b.pages == m.pages && b.words@ == m.words@ && in_use(b) == in_use(*m));
     let same = back.unwrap() == *m;
     assert(same);
+}
+
+/// `more` is `bytes` with other bytes in the 8 bytes of word `i` only, which now read as `w`.
+pub open(super) spec fn wrote_word(bytes: Seq<u8>, more: Seq<u8>, i: int, w: u64) -> bool {
+    &&& more.len() == bytes.len()
+    &&& forall|k: int| 0 <= k < i * 8 || i * 8 + 8 <= k < bytes.len() ==> #[trigger] more[k] == bytes[k]
+    &&& word_in(more, i) == w
+}
+
+/// One turn of the loop of `Changes::to_bytes`: the 8 bytes of the word are there, and with the word written the
+/// loop goes on.
+pub(super) proof fn writing_a_word(c: Changes, base: Bitmap, bytes: Vec<u8>, seq: Seq<(&usize, &u64)>, n: int)
+    requires
+        changes_to_bytes_inv(c, base, bytes, seq, n),
+        n < seq.len(),
+    ensures
+        *seq[n].0 * 8 + 8 <= bytes.len(),
+        forall|more: Vec<u8>, next: int|
+            wrote_word(bytes@, more@, *seq[n].0 as int, *seq[n].1) && next == n + 1 ==> #[trigger] changes_to_bytes_inv(
+                c,
+                base,
+                more,
+                seq,
+                next,
+            ),
+{
+    let (i, w) = (*seq[n].0, *seq[n].1);
+    assert(c.words@.contains_key(i) && words_of(c, base)[i as int] == w);
+    assert forall|more: Vec<u8>, next: int| wrote_word(bytes@, more@, i as int, w) && next == n + 1 implies #[trigger] changes_to_bytes_inv(
+        c,
+        base,
+        more,
+        seq,
+        next,
+    ) by {
+        assert forall|j: int| 0 <= j < base.words.len() implies #[trigger] word_in(more@, j) == if exists|k: int|
+            0 <= k < next && *(#[trigger] seq[k]).0 == j {
+            words_of(c, base)[j]
+        } else {
+            base.words[j]
+        } by {
+            if j == i {
+                assert(*seq[n].0 == j);
+            } else {
+                assert(word_in(more@, j) == word_in(bytes@, j));
+                if exists|k: int| 0 <= k < next && *(#[trigger] seq[k]).0 == j {
+                    let k = choose|k: int| 0 <= k < next && *(#[trigger] seq[k]).0 == j;
+                    assert(k < n);
+                }
+            }
+        }
+    }
 }
 
 } // verus!
