@@ -59,6 +59,8 @@ pub struct Tree<D: Device> {
     flushing: Cell<bool>,
     /// True after a device write failed: the tree in memory and the device may no longer agree.
     poisoned: Cell<bool>,
+    /// True if `open` found only one valid root slot.
+    lone_slot: bool,
     /// Notified when a page arrived, a write ended or a flush ended.
     changed: Event,
     /// Pages read from and written to the device.
@@ -142,6 +144,7 @@ impl<D: Device + Clone> Tree<D> {
             loading: RefCell::default(),
             flushing: Cell::new(false),
             poisoned: Cell::new(false),
+            lone_slot: false,
             changed: Event::default(),
             reads: Cell::new(0),
             writes: Cell::new(0),
@@ -172,8 +175,10 @@ impl<D: Device + Clone> Tree<D> {
         };
         // the valid root slot with the greater number is the latest checkpoint
         let mut slot: Option<Slot> = None;
+        let mut lone_slot = false;
         for addr in 0..2 {
             let found = Slot::decode(read(addr).await?.as_ref());
+            lone_slot |= found.is_none();
             if let Some(found) = found
                 && slot.as_ref().is_none_or(|s| found.seq > s.seq)
             {
@@ -263,10 +268,11 @@ impl<D: Device + Clone> Tree<D> {
                 .collect();
             deltas.push((at, checkpoint, entries));
         }
-        Ok(Tree::with(
-            dev.clone(),
-            Core::load(dev, cfg, slot, alloc, (chain, changes), dir, deltas)?,
-        ))
+        let core = Core::load(dev.clone(), cfg, slot, alloc, (chain, changes), dir, deltas)?;
+        Ok(Tree {
+            lone_slot,
+            ..Tree::with(dev, core)
+        })
     }
 
     fn usable(&self) -> Result<()> {
@@ -735,6 +741,12 @@ impl<D: Device + Clone> Tree<D> {
     /// The caller's bytes of the latest checkpoint.
     pub fn meta(&self) -> Vec<u8> {
         self.core.borrow().meta().to_vec()
+    }
+
+    /// True if [`Tree::open`] found one of the two root slots not valid: a crash tore it, or it is damaged. If it was
+    /// the newer one, this tree is not that of the latest checkpoint.
+    pub fn lone_slot(&self) -> bool {
+        self.lone_slot
     }
 
     /// Pages of the device that are free.

@@ -75,7 +75,7 @@ impl Tape {
         self.event(format!("\"release\", {}, {}, {used}", pos.block, pos.lsn));
     }
 
-    /// The power went, and `wal` was opened from `start` on what is on `media`.
+    /// The power went, and `wal` was opened from `start` on what is on `media`. No crash leaves a unit after the end.
     pub fn opened<D: Device>(&self, media: &SimDevice, start: Position, wal: &Wal<D>) {
         let kept: Vec<_> = self
             .unsafe_blocks
@@ -85,6 +85,7 @@ impl Tape {
             .map(|(block, _)| block.to_string())
             .collect();
         self.last_write.set(None);
+        assert_eq!(block_on(wal.later_unit()), Ok(None));
         let head = wal.st.borrow().head;
         self.event(format!(
             "\"open\", {{{}}}, {}, {}, {}, {}, {}",

@@ -25,6 +25,7 @@
 \* - The numbers in a header that go past the unit or the ring: a header is read here only where it was written. The
 \*   code checks them, and has a proof for that.
 \* - Bad reads, and a device that breaks its word on `sync`: trusted.
+\* - `Wal::later_unit`, which looks for damage: it only reads, and changes no order.
 \* - Errors, and callers that wait while a unit is written: they stop or delay a call, and change no order.
 \* - A crash during `Wal::create`, and another log id on the same device.
 \* - That a call ever returns: only the order is checked.

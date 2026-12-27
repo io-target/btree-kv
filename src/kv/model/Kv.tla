@@ -20,6 +20,8 @@
 \* - The checksum chain of the units: replay compares the LSN only. It takes more units than the code does.
 \*   src/wal/model/Wal.tla is a model of these, and of units of several blocks, the pad and the torn unit.
 \* - Bad reads and a device that breaks its word on `sync`: trusted.
+\* - Damage. `Store::open` looks for units after the end of the replay when a root slot is not valid: it only reads,
+\*   and after a crash it finds none.
 \* - Errors, the poisoned store, a batch that never fits, the limit of dirty pages: they stop or delay a call, and
 \*   change no order.
 \* - `apply_unlogged` and the checkpoint hook: changes without a log record, which the rules do not speak about.

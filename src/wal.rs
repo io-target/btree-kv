@@ -606,6 +606,56 @@ impl<D: Device> Wal<D> {
         Err(differ())
     }
 
+    /// Look for a unit of this log that is later than the end of the replay. Call it right after [`Wal::open`].
+    /// Returns the LSN such a unit starts at.
+    ///
+    /// Units are written one after the other, so a crash leaves none behind the place where the log ends. If there is
+    /// one, the replay did not reach the end: a part of the log was released and written over.
+    ///
+    /// The chain cannot tell here what is a unit. So the ring must hold no unit of an older log with this id, and in
+    /// a unit that was partly written over or that a crash tore, a value with the bytes of a whole unit is taken for
+    /// one.
+    pub async fn later_unit(&self) -> Result<Option<Lsn>> {
+        // The replay went once round the ring, and the unit it left out reaches over the start. A later unit would have
+        // written over one that was just read.
+        if self.no_room.get() {
+            return Ok(None);
+        }
+        let head = self.st.borrow().head;
+        let (free, mut next) = (self.free_blocks(), 0);
+        while next < free {
+            let block = (head.block + next) % self.shape.blocks;
+            next += 1;
+            let mut buf = self.read(block, self.shape.bs).await?;
+            let b = buf.as_ref();
+            // what the header says of itself: only its place in the chain is not known here
+            let at = Position {
+                block,
+                lsn: u64_at(b, 16),
+                prev_crc: u32_at(b, 32),
+            };
+            let Some(blocks) = self.shape.check_header(self.id, b, at) else {
+                continue;
+            };
+            let pad = u32_at(b, 36) & PAD != 0;
+            if blocks > 1 && !pad {
+                buf = self.read(block, blocks as usize * self.shape.bs).await?;
+            }
+            let Some(unit) = self.shape.check_unit(self.id, buf.as_ref(), at, blocks) else {
+                continue;
+            };
+            // `last`: an old pad unit can start at the LSN of the head and hold nothing
+            if unit.last >= head.lsn {
+                return Ok(Some(at.lsn));
+            }
+            if !pad {
+                // not into its records: a value can look like a unit
+                next += blocks - 1;
+            }
+        }
+        Ok(None)
+    }
+
     /// Read `len` bytes from `block` on.
     async fn read(&self, block: u64, len: usize) -> Result<D::Buf> {
         let (r, buf) = self.dev.read_at(block, self.dev.alloc(len)).await;

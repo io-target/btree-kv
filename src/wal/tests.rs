@@ -382,6 +382,71 @@ fn the_ring_wraps_and_released_space_is_used_again() {
 }
 
 #[test]
+fn a_unit_after_the_end_of_the_replay_is_found() {
+    // 60 blocks a unit: four and a pad unit fill the ring. The unit of record 5 goes over that of record 1.
+    const LEN: usize = 60 * 512 - HDR - 4;
+    let d = dev(256, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    let mut starts = vec![Position::START];
+    for n in 1..=5 {
+        wal.append(rec(n, LEN)).unwrap();
+        block_on(wal.durable(n)).unwrap();
+        starts.push(wal.position_after(n));
+        wal.release(starts[n as usize]);
+    }
+    let later = |start| {
+        let mut got = Vec::new();
+        let wal = block_on(Wal::open(d.clone(), ID, start, |lsn, _| got.push(lsn))).unwrap();
+        (got, block_on(wal.later_unit()).unwrap())
+    };
+    assert_eq!(later(starts[0]), (vec![], Some(5)), "its place was written over");
+    assert_eq!(later(starts[1]), (vec![2, 3, 4, 5], None));
+    // a log that ends early, whatever the reason
+    d.flip_byte(starts[2].block + 1, 0);
+    assert_eq!(later(starts[1]), (vec![2], Some(4)));
+}
+
+/// Units that are older than the end of the log, or are none.
+#[test]
+fn what_is_no_later_unit_is_not_taken_for_one() {
+    const LEN: usize = 60 * 512 - HDR - 4;
+    let d = dev(256, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    // a value with the bytes of a whole unit at the start of a block
+    let unit = |lsn, bytes: &mut [u8], records: &[Vec<u8>]| {
+        let at = Position { lsn, ..Position::START };
+        let last = lsn.wrapping_add(records.len() as u64).wrapping_sub(1);
+        encode(ID, bytes, &Unit { at, blocks: 1, last }, 0, records);
+    };
+    let mut value = rec(1, LEN);
+    unit(1 << 40, &mut value[512 - HDR - 4..][..512], &[rec(7, 8)]);
+    for (n, r) in (1..).zip([value, rec(2, LEN), rec(3, LEN), rec(4, LEN)]) {
+        wal.append(r).unwrap();
+        block_on(wal.durable(n)).unwrap();
+        wal.release(wal.position_after(n));
+    }
+    let start = wal.position_after(4);
+    // the pad unit at the end of the ring is durable, and the power takes the unit after it
+    let (_, old) = block_on(d.read_at(0, d.alloc(60 * 512)));
+    wal.append(rec(5, LEN)).unwrap();
+    block_on(wal.durable(5)).unwrap();
+    block_on(d.write_at(0, old)).0.unwrap();
+    // LSNs that no log has
+    let mut bad = vec![0; 1024];
+    unit(u64::MAX, &mut bad[..512], &[rec(1, 8), rec(2, 8)]);
+    unit(0, &mut bad[512..], &[]);
+    block_on(d.write_at(250, bad)).0.unwrap();
+
+    let (wal, got) = replay(&d, start);
+    assert!(got.is_empty());
+    let next = wal.position_after(4);
+    assert_eq!((next.block, next.lsn), (0, 5), "after the pad unit");
+    let (wal, _) = replay(&d, next);
+    assert_eq!(wal.free_blocks(), 256, "the pad unit is in the free part");
+    assert_eq!(block_on(wal.later_unit()), Ok(None));
+}
+
+#[test]
 fn a_full_ring_refuses_and_a_release_makes_room() {
     let d = dev(256, 1);
     let wal = block_on(Wal::create(d, ID)).unwrap();
