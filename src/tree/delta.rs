@@ -87,30 +87,34 @@ fn next_change<'a>(b: &mut &'a [u8]) -> Option<Change<'a>> {
 /// the other way moves every entry of the page. An error means the changes are damaged or do not fit: the page is
 /// then in an unknown state and must not be used.
 pub(crate) fn apply(p: &mut [u8], changes: &[u8]) -> Result<(), &'static str> {
-    for insert in [false, true] {
-        let mut rest = changes;
-        while !rest.is_empty() {
-            let (key, val) = next_change(&mut rest).ok_or("damaged changes")?;
-            if key.len() > page::max_key(p.len()) {
-                return Err("a key is too long");
-            }
-            if val.is_some_and(|val| key.len() + val.len() > page::max_entry(p.len())) {
-                return Err("an entry is too long");
-            }
-            match (insert, page::search(p, key), val) {
-                (false, Ok(i), Some(val)) if page::set_value(p, i, val) => {}
-                (false, Ok(i), _) => page::remove(p, i),
-                (true, Err(i), Some(val)) => {
-                    if !page::insert_leaf(p, i, key, val) {
-                        return Err("the changes do not fit the page");
-                    }
+    pass(p, changes, false)?;
+    pass(p, changes, true)
+}
+
+/// One pass of [`apply`] over the changes: the removals, or with `insert` the inserts.
+fn pass(p: &mut [u8], changes: &[u8], insert: bool) -> Result<(), &'static str> {
+    let mut rest = changes;
+    while !rest.is_empty() {
+        let (key, val) = next_change(&mut rest).ok_or("damaged changes")?;
+        if key.len() > page::max_key(p.len()) {
+            return Err("a key is too long");
+        }
+        if val.is_some_and(|val| key.len() + val.len() > page::max_entry(p.len())) {
+            return Err("an entry is too long");
+        }
+        match (insert, page::search(p, key), val) {
+            (false, Ok(i), Some(val)) if page::set_value(p, i, val) => {}
+            (false, Ok(i), _) => page::remove(p, i),
+            (true, Err(i), Some(val)) => {
+                if !page::insert_leaf(p, i, key, val) {
+                    return Err("the changes do not fit the page");
                 }
-                // written in place by the first pass
-                (true, Ok(i), Some(val)) if page::value(p, i) == val => {}
-                // a key that is put twice in one list: the entry is damaged
-                (true, Ok(_), Some(_)) => return Err("a key is changed twice"),
-                _ => {}
             }
+            // written in place by the first pass
+            (true, Ok(i), Some(val)) if page::value(p, i) == val => {}
+            // a key that is put twice in one list: the entry is damaged
+            (true, Ok(_), Some(_)) => return Err("a key is changed twice"),
+            _ => {}
         }
     }
     Ok(())
