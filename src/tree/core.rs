@@ -151,6 +151,13 @@ struct Hop {
     index: usize,
 }
 
+/// The keys a page may hold, as the pages above it say: at or above `low`, and below `high`. `None`: no bound.
+#[derive(Clone, Copy, Default)]
+struct Range<'a> {
+    low: Option<&'a [u8]>,
+    high: Option<&'a [u8]>,
+}
+
 /// A page of a checkpoint, by its address at the freeze, and where its parent names it (`None`: it is the root).
 #[derive(Clone, Copy, Debug)]
 struct Frozen {
@@ -945,40 +952,54 @@ impl<D: Device> Core<D> {
     /// Check that `leaf`, which `self.path` leads to, and each page on the way lie in the range their parent gives
     /// them.
     fn check_range(&self, leaf: u32) -> Result<()> {
-        let bad = |f| {
-            Error::Corrupt(format!(
-                "page {}: not in the range its parent gives it",
-                self.frame(f).addr
-            ))
-        };
-        let (mut low, mut high): (Option<&[u8]>, Option<&[u8]>) = (None, None);
+        let mut range = Range::default();
         for &Hop { frame, index } in &self.path {
-            let p = self.buf(frame);
-            let n = page::nslots(p);
-            // entry 0 also takes the keys below its own key, so its separator may lie below the range
-            if n > 1
-                && (low.is_some_and(|low| page::suffix(p, 1) <= low)
-                    || high.is_some_and(|high| page::suffix(p, n - 1) >= high))
-            {
-                return Err(bad(frame));
-            }
-            if index > 0 {
-                low = Some(page::suffix(p, index));
-            }
-            if index + 1 < n {
-                high = Some(page::suffix(p, index + 1));
-            }
+            range = self.narrow(range, frame, index)?;
         }
-        let p = self.buf(leaf);
+        self.check_leaf(range, leaf)
+    }
+
+    /// The range that entry `index` of the interior page in frame `f` gives its child. An error if that page is not
+    /// in `range`, its own.
+    fn narrow<'a>(&'a self, range: Range<'a>, f: u32, index: usize) -> Result<Range<'a>> {
+        let Range { mut low, mut high } = range;
+        let p = self.buf(f);
+        let n = page::nslots(p);
+        // entry 0 also takes the keys below its own key, so its separator may lie below the range
+        if n > 1
+            && (low.is_some_and(|low| page::suffix(p, 1) <= low)
+                || high.is_some_and(|high| page::suffix(p, n - 1) >= high))
+        {
+            return Err(self.out_of_range(f));
+        }
+        if index > 0 {
+            low = Some(page::suffix(p, index));
+        }
+        if index + 1 < n {
+            high = Some(page::suffix(p, index + 1));
+        }
+        Ok(Range { low, high })
+    }
+
+    /// Check that the keys of the leaf in frame `f` lie in `range`.
+    fn check_leaf(&self, Range { low, high }: Range<'_>, f: u32) -> Result<()> {
+        let p = self.buf(f);
         let n = page::nslots(p);
         // an empty leaf would be in every range, so two parents could name it
         if (n == 0 && self.height > 1)
             || low.is_some_and(|low| !matches!(page::search(p, low), Ok(0) | Err(0)))
             || high.is_some_and(|high| page::search(p, high) != Err(n))
         {
-            return Err(bad(leaf));
+            return Err(self.out_of_range(f));
         }
         Ok(())
+    }
+
+    fn out_of_range(&self, f: u32) -> Error {
+        Error::Corrupt(format!(
+            "page {}: not in the range its parent gives it",
+            self.frame(f).addr
+        ))
     }
 
     /// Make every page on the path, and `leaf`, changeable, root first. See [`Core::touch`].
