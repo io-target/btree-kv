@@ -740,3 +740,31 @@ fn units_that_take_more_blocks_than_the_ring_end_the_replay() {
     let wal = block_on(Wal::open(bad, ID, Position::START, |_, _| got += 1)).unwrap();
     assert_eq!((got, wal.free_blocks()), (128, 0));
 }
+
+#[test]
+fn a_release_stops_at_its_position() {
+    let wal = block_on(Wal::create(dev(256, 1), ID)).unwrap();
+    for n in 1..=4 {
+        wal.append(rec(n, 1000)).unwrap();
+        block_on(wal.durable(n)).unwrap();
+    }
+    assert_eq!(wal.free_blocks(), 256 - 4 * 3);
+    wal.release(wal.position_after(2));
+    assert_eq!(wal.free_blocks(), 256 - 2 * 3, "the units of records 3 and 4 stay");
+}
+
+#[test]
+fn records_that_do_not_fill_their_unit_are_not_a_unit() {
+    let wal = block_on(Wal::create(dev(256, 1), ID)).unwrap();
+    let at = Position::START;
+    let mut b = vec![0; 512];
+    let unit = Unit { at, blocks: 1, last: 1 };
+    encode(ID, &mut b, &unit, 0, &[rec(1, 100)]);
+    // the length of the record, under a checksum that fits
+    for (len, whole) in [(100, true), (99, false), (101, false), (u32::MAX, false)] {
+        put_u32(&mut b, HDR, len);
+        let crc = crc32c(0, &b[4..HDR + 104]);
+        put_u32(&mut b, 0, crc);
+        assert_eq!(wal.shape.check_unit(ID, &b, at, 1).is_some(), whole, "{len}");
+    }
+}
