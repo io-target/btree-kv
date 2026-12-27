@@ -441,9 +441,21 @@ before it enters memory:
 A page that fails gives `Error::Corrupt` for the call that needed it.
 Other pages keep working.
 
-A child reference to an address that is not in use (free, or given up as
-in section 8.3) is `Corrupt` before anything is read. Within a step the
-tree and the pages in use agree, so only damage explains it.
+A child reference to an address where no page of the tree is, is
+`Corrupt` before anything is read. Within a step the tree and the pages
+in use agree, so only damage explains it. `install` keeps a page from
+such an address out too: its read may have begun while a page of the
+tree was still there.
+
+| The address | Why a read cannot be trusted |
+|---|---|
+| Not in use: free, or given up as in section 8.3 | A page of the tree may come back to it |
+| A root slot | It never holds a page of the tree |
+| A delta page, or a page of the bitmap, the change lists or the delta directory | The store takes the address first and writes the page later. Until then the device holds what was there before, maybe an old leaf with a good checksum |
+
+`Core` keeps the pages of the bitmap, the lists and the directory in one
+set beside the lists themselves, because every page read from the device
+is looked up there, and a large device has thousands of bitmap pages.
 
 A dirty page has no checksum to compare yet, so a damaged entry can name
 one that belongs to another entry. Two checks look for this:
@@ -1470,8 +1482,9 @@ old address, that stale copy could share an address with a live page, and
 evicting it removed the live page from the lookup table.
 
 `install` now refuses a page whose address is free, retired, or in the
-list of pages that the running checkpoint will free. The caller runs its
-step again and asks for what it needs now.
+list of pages that the running checkpoint will free, or that the store
+now uses for a page of its own (section 6.2). The caller runs its step
+again and asks for what it needs now.
 
 ### 21.4 Tests
 
