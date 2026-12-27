@@ -68,6 +68,7 @@ against the source.
  src/uring.rs                  UringDevice, AlignedBuf, Options, Durability (feature `uring`)
  tests/budget.rs               allocation counts, with a counting global allocator
  tests/layers.rs               fails if a layer names one above it
+ tests/proved.rs               fails if a function of a module that is proved whole has no Verus contract
  tests/uring.rs                the store on a real file, through io_uring
  examples/                     the benchmark: bench on the simulated device, bench_uring on a drive
  bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the crate)

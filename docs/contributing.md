@@ -39,6 +39,18 @@ If the right Verus or its Rust is missing, it says what to install; see
 [`design.md`](design.md) section 42. CI runs the proofs in a job of
 their own.
 
+A module is *proved whole* when every function that ships in it has a
+contract line. `tests/proved.rs` lists the files of such modules in
+`WHOLE`, and fails with the name of a function that has none. Test code
+under `#[cfg(test)]` is not counted. To add a file:
+
+1. Give each of its functions a contract line,
+   `#[cfg_attr(feature = "verify", verus_spec(...))]`.
+2. Run `scripts/verus.sh`: the test sees that a contract is there, only
+   Verus proves it.
+3. Add the path of the file to `WHOLE`. A submodule in a file of its own
+   needs its own entry.
+
 A change to a TLA+ model (`src/*/model/`), or to the order in which `kv`
 writes the tree and the log, must also pass `scripts/tla.sh`. It checks
 each model with TLC, then runs the crash tests of `kv` and checks that the
@@ -73,6 +85,7 @@ should fail; if none does, add the test.
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
 | **No `unsafe` in the engine** | Only the `uring` module and the counting allocator of `tests/budget.rs` may use it | `lib.rs` forbids it without the feature `uring`, and so does each example and integration test but `budget.rs`; the lints in `Cargo.toml` deny it everywhere else |
 | **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `tests/layers.rs` |
+| **A module proved whole stays whole** | A new function in a file that `tests/proved.rs` lists comes with its contract line | `tests/proved.rs` |
 | **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature; `vstd` behind the internal feature `verify` | Review |
 
 ### A common mistake
