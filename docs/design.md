@@ -2294,9 +2294,16 @@ After a split at the key's place the key lies between the two pages and
 may go to either. `Core::put_in` sends it to the page with more room; if
 that is the right page, the separator is the key itself.
 
+The room is counted with the prefix the page has once the key is in it
+(`page::free_space_for`). A left page with a long prefix may look nearly
+empty, and be too full when the key cuts that prefix. The right page always
+has room: it holds at most half of the bytes, counted with the prefix of the
+page before the split, which the key shares.
+
 Tests: one run, and three runs side by side, give leaves that are over
 80% full; random order still gives the density of a split in the middle;
-the page test checks each case of the table.
+the page test checks each case of the table. Small trees with
+runs of long shared prefixes and entries near the limit equal a model.
 
 ### 32.2 A value of the same length is written in place
 
