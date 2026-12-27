@@ -265,6 +265,36 @@ fn a_pad_unit_at_the_place_of_a_torn_unit_stays() {
 }
 
 #[test]
+fn a_release_during_the_clear_of_a_torn_unit_leaves_the_pad_unit_its_place() {
+    const LEN: usize = 60 * 512 - HDR - 4;
+    let d = dev(256, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    for n in 1..=4 {
+        wal.append(rec(n, LEN)).unwrap();
+        block_on(wal.durable(n)).unwrap();
+        wal.release(wal.position_after(n));
+    }
+    let start = wal.position_after(4);
+    wal.append(rec(5, 1200)).unwrap();
+    block_on(wal.durable(5)).unwrap();
+    d.flip_byte(start.block + 2, 0);
+
+    let (wal, got) = replay(&d, start);
+    assert!(got.is_empty(), "the unit is torn");
+    wal.append(rec(6, LEN)).unwrap();
+    let mut write = std::pin::pin!(wal.durable(5));
+    assert!(
+        crate::io::sim::poll_once(write.as_mut()).is_none(),
+        "the clear is being written"
+    );
+    let pos = wal.position_after(4);
+    assert_eq!(pos.block, 0, "the place after the pad unit");
+    wal.release(pos);
+    block_on(write).unwrap();
+    assert_eq!(replay(&d, pos).1, vec![(5, rec(6, LEN))]);
+}
+
+#[test]
 fn the_ring_wraps_and_released_space_is_used_again() {
     let d = dev(300, 1);
     let mut wal = block_on(Wal::create(d.clone(), ID)).unwrap();
