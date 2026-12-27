@@ -1722,7 +1722,8 @@ impl<D: Device> Core<D> {
     }
 
     /// Decide, for the dirty page in frame `f` and the dirty pages below it, whether the checkpoint writes it.
-    /// Returns `true` if it does.
+    /// Returns `true` if it does, or if this entry is not the one that the page's own keys lead to: then the page can
+    /// still settle later in the same walk, through that one.
     ///
     /// A page that is not written goes back to its base: its old address, which is still on the device. A leaf does
     /// that when its changes fit a delta entry, which is added to `entries`. An interior page does it when it has no
@@ -1743,6 +1744,13 @@ impl<D: Device> Core<D> {
             return true;
         };
         if frame.whole || child_written {
+            return true;
+        }
+        // Only the entry this walk came through is corrected. If it is a damaged one, the good entry would be left with
+        // an address that is free: the page waits for the entry that its own keys lead to.
+        let p = self.buf(f);
+        let way = self.parent_of((self.root, self.height - 1), &first_key(p), page::level(p));
+        if way.ok() != Some(parent) {
             return true;
         }
         let mut changes = Vec::new();

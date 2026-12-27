@@ -1847,6 +1847,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_page_that_two_entries_name_settles_and_no_key_is_missing_without_an_error() {
+        // the page that two entries name, as the level and the page of its good entry, which is entry 1; and the
+        // page and the entry that is damaged, before the good one or behind it
+        for (level, good, bad) in [
+            (1, 0, (0, 0)),
+            (1, 0, (0, 2)),
+            (1, 1, (0, 1)),
+            (1, 1, (2, 1)),
+            (2, 0, (0, 0)),
+            (2, 0, (0, 2)),
+        ] {
+            let (mut t, model) = loaded();
+            let above = t.0.core.borrow().clean_pages(level);
+            let leaves = t.0.core.borrow().clean_pages(1);
+            // one key changes, and another one of its leaf is read; the pages beside it are dirty too, so that the
+            // checkpoint goes through their entries
+            let first = page::key(t.0.core.borrow_mut().page_mut(above[good].0), 1).into_owned();
+            let (changed, other) = (&first, model.range(first.clone()..).nth(1).unwrap().0);
+            for p in &leaves[..3] {
+                let k = page::key(t.0.core.borrow_mut().page_mut(p.0), 4).into_owned();
+                t.put(&k, &model[&k]).unwrap();
+            }
+            t.put(changed, &model[changed]).unwrap();
+            {
+                // it names an address that was free, and that the page got since
+                let mut core = t.0.core.borrow_mut();
+                let named = page::child(core.page_mut(above[good].0), 1);
+                page::set_child(core.page_mut(above[bad.0].0), bad.1, named);
+            }
+            t.flush();
+            for t in [&t, &open(t.dev())] {
+                for k in [changed, other] {
+                    assert_eq!(block_on(t.0.get(k)).as_ref().map(Option::as_ref), Ok(Some(&model[k])));
+                }
+                for (k, v) in &model {
+                    match block_on(t.0.get(k)) {
+                        Ok(got) => assert_eq!(got.as_ref(), Some(v), "{level} {good} {bad:?}"),
+                        Err(e) => assert!(matches!(e, Error::Corrupt(_)), "{e:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_dead_leaf_entry_that_names_a_page_of_no_tree_does_not_give_it_up() {
         for slot in [true, false] {
             let (mut t, model) = loaded();
