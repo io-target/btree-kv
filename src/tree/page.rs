@@ -746,7 +746,10 @@ pub fn split(left: &mut [u8], right: &mut [u8], at: usize) {
 }
 
 /// Give the page the longest prefix its keys share, and put all its free space into the gap.
+#[cfg_attr(feature = "verify", verus_spec(requires proof::whole_page(old(p)@) ensures proof::tidy_post(old(p)@, final(p)@)))]
 fn tidy(p: &mut [u8]) {
+    #[cfg(feature = "verify")]
+    proof!(proof::tidy_fits(p@));
     match nslots(p) {
         0 => clear(p),
         _ => rebuild(p, best_prefix(p, None)),

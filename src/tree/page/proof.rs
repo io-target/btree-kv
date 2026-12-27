@@ -1617,7 +1617,7 @@ pub proof fn packed_as_is(p: Seq<u8>, n: int)
 }
 
 // The contracts as a caller uses them. `open_entry` moves the entries of a page together: that keeps the page valid,
-// each entry in its place and the map. `remove` and `split` clear a page: a leaf is then valid and has no entry. If
+// each entry in its place and the map. `remove` and `tidy` clear a page: a leaf is then valid and has no entry. If
 // one of the two loses its contract, or says less, Verus refuses this or `rebuild_takes_any_prefix`.
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
 fn writers_keep_their_contracts(p: &mut [u8], i: usize)
@@ -1645,7 +1645,7 @@ fn writers_keep_their_contracts(p: &mut [u8], i: usize)
     assert(rest_of_header_stays(old(p)@, p@));
 }
 
-// `insert_leaf` and `split` give `rebuild` another prefix than the page has: all of its contract holds for any `q`.
+// `insert_leaf` and `tidy` give `rebuild` another prefix than the page has: all of its contract holds for any `q`.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn rebuild_takes_any_prefix(p: &mut [u8], q: usize)
     requires
@@ -1735,13 +1735,13 @@ pub proof fn used_with_fits(p: Seq<u8>, q: usize)
     assert(n * (old - q) == n * old - n * q) by (nonlinear_arith);
 }
 
-/// The contract of `best_prefix`: a prefix that the page may get, and that `extra` starts with. Not that it is the
-/// longest.
+/// The contract of `best_prefix`: a prefix that the page may get, and that `extra` starts with. Without `extra`, and
+/// with two entries or more, it is no shorter than the one the page has. Not that it is the longest.
 pub open(super) spec fn best_prefix_post(p: Seq<u8>, extra: Option<&[u8]>, q: usize) -> bool {
     &&& may_be_prefix(p, q)
     &&& match extra {
         Some(k) => begins(k@, prefix_for(p, q as int)),
-        None => true,
+        None => nslots_of(p) >= 2 ==> q >= prefix_len_of(p),
     }
 }
 
@@ -2983,6 +2983,34 @@ fn remove_takes_any_page(p: &mut [u8], i: usize)
         view_of(final(p)@) == view_of(old(p)@).remove(key_of(old(p)@, i as int)),
 {
     super::remove(p, i);
+}
+
+/// The contract of `tidy`: the page is whole and has no holes, and each entry keeps its index, its key and the bytes
+/// after it.
+pub open(super) spec fn tidy_post(old: Seq<u8>, new: Seq<u8>) -> bool {
+    &&& whole_page(new) && holes_of(new) == 0
+    &&& new.len() == old.len() && kind_of(new) == kind_of(old) && level_of(new) == level_of(old)
+    &&& rest_of_header_stays(old, new)
+    &&& same_entries(old, new)
+    &&& view_of(new) == view_of(old)
+}
+
+/// The hint in `tidy`: the page has room for itself with the prefix that `best_prefix` gives. With two entries or
+/// more that prefix is no shorter than the old one, so no entry grows; one entry grows by what the prefix loses.
+pub(super) proof fn tidy_fits(p: Seq<u8>)
+    requires
+        whole_page(p),
+    ensures
+        forall|q: usize| #[trigger] best_prefix_post(p, None, q) && nslots_of(p) > 0 ==> rebuild_pre(p, q),
+{
+    let (n, old) = (nslots_of(p), prefix_len_of(p));
+    assert forall|q: usize| #[trigger] best_prefix_post(p, None, q) && n > 0 implies rebuild_pre(p, q) by {
+        packed_sum(p, n, q as int);
+        assert(q + n * (old - q) <= old) by (nonlinear_arith)
+            requires
+                n == 1 || n >= 2 && q >= old,
+        ;
+    }
 }
 
 /// The contract of `validate`.
