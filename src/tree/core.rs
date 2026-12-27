@@ -22,6 +22,7 @@ use crate::tree::{Config, Error, Result};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Chains are folded, the longest first, when they hold more than this many percent of the cap.
 const FOLD_AT: usize = 75;
@@ -99,6 +100,15 @@ struct Chain {
     /// The changes of each entry, and the delta page that holds it.
     entries: Vec<(Vec<u8>, u64)>,
     bytes: usize,
+}
+
+/// A subtree that a range delete unlinked.
+#[derive(Debug)]
+struct Dead {
+    child: ChildRef,
+    level: u8,
+    /// The start and the end of that range delete.
+    range: Arc<(Vec<u8>, Vec<u8>)>,
 }
 
 /// A delta page on the device.
@@ -266,7 +276,7 @@ pub(crate) struct Core<D: Device> {
     /// Bytes of delta entries built in the freeze that is running.
     pending: usize,
     /// Subtrees a range delete unlinked: their pages are still in use until [`Core::reap`] has gone through them.
-    dead: Vec<(ChildRef, u8)>,
+    dead: Vec<Dead>,
     /// Pages of the living tree that [`Core::reap`] asked for and that could not be read. It does not ask again.
     unreadable: AddrSet,
     /// Dead subtrees that could not be read: their pages stay in use until a repair.
@@ -1211,6 +1221,7 @@ impl<D: Device> Core<D> {
         // no later operation of the batch uses such a key. Empty pages are unlinked only in `finish`. So no key is
         // routed to a page that was not prepared.
         let (mut done, mut n) = (0, 0);
+        let waiting = self.dead.len();
         for op in ops {
             match op {
                 Op::Put { key, val } => {
@@ -1236,9 +1247,13 @@ impl<D: Device> Core<D> {
             }
         }
         (self.plan, self.plan_leaf) = (plan, plan_leaf);
+        // Free what can be freed without reading. Before `finish`: the way to a dead key still ends at a page on the edge
+        // of the range, and not at an entry before it, which can be damaged and name the dead page. So a page that
+        // waits does not hold up the others. What earlier batches left waits for `Tree::reap`: to look at all of it in
+        // each batch would be slow.
+        let new = self.dead.split_off(waiting);
+        self.reap_all(new, true);
         self.finish();
-        // free what can be freed without reading
-        self.reap();
         Ok(())
     }
 
@@ -1323,13 +1338,14 @@ impl<D: Device> Core<D> {
         let leaf = self.locate(b).expect("prepared");
         self.touch_path(leaf);
         let root = self.map[&self.root.addr];
-        self.del_range_in(root, a, b, true, true);
+        self.del_range_in(root, &Arc::new((a.to_vec(), b.to_vec())), true, true);
     }
 
-    /// Remove the keys of the range from the subtree in frame `f`. `low`: the page is on the way to `a`, so it may
-    /// hold keys below the range; otherwise all its keys are at or above `a`. `high`: the same for `b` and the keys
-    /// at or above the range.
-    fn del_range_in(&mut self, f: u32, a: &[u8], b: &[u8], low: bool, high: bool) {
+    /// Remove the keys of the range, `a` to `b`, from the subtree in frame `f`. `low`: the page is on the way to `a`, so
+    /// it may hold keys below the range; otherwise all its keys are at or above `a`. `high`: the same for `b` and the
+    /// keys at or above the range.
+    fn del_range_in(&mut self, f: u32, range: &Arc<(Vec<u8>, Vec<u8>)>, low: bool, high: bool) {
+        let (a, b) = (range.0.as_slice(), range.1.as_slice());
         let p = self.buf(f);
         let n = page::nslots(p);
         if page::is_leaf(p) {
@@ -1368,13 +1384,18 @@ impl<D: Device> Core<D> {
             for c in (first..last).rev() {
                 let child = page::child(self.buf(f), c);
                 if !kept.contains(&child.addr) {
-                    self.dead.push((child, level - 1));
+                    self.dead.push(Dead {
+                        child,
+                        level: level - 1,
+                        range: range.clone(),
+                    });
                 } else if let Ok(of) = self.resident(child, level - 1)
                     && self.own_entry(of) == Some((f, c))
                 {
                     // A damaged entry that stays names it too, and must not keep it: its range can grow over the page
                     // when the leaves beside the range get empty, and no read would find the damage then.
-                    self.give_up(of);
+                    let children = self.give_up(of, range);
+                    self.dead.extend(children);
                     // the batch can use the frame again
                     self.emptied.retain(|e| e.1 != of);
                 }
@@ -1384,33 +1405,47 @@ impl<D: Device> Core<D> {
         }
         if let Some(i) = i {
             let left = self.map[&page::child(self.buf(f), i).addr];
-            self.del_range_in(left, a, b, true, j == Some(i));
+            self.del_range_in(left, range, true, j == Some(i));
         }
         if let Some(j) = j
             && i != Some(j)
         {
             // after the removal it is the first child that was not removed
             let right = self.map[&page::child(self.buf(f), first).addr];
-            self.del_range_in(right, a, b, false, true);
+            self.del_range_in(right, range, false, true);
         }
     }
 
-    /// Drop the dead page in frame `f`; its children are dead too.
-    fn give_up(&mut self, f: u32) {
+    /// Drop the page in frame `f`, which died in the delete of `range`. Returns its children: they are dead too.
+    fn give_up(&mut self, f: u32, range: &Arc<(Vec<u8>, Vec<u8>)>) -> Vec<Dead> {
         let p = self.buf(f);
         let level = page::level(p);
-        if level > 0 {
-            let children: Vec<_> = (0..page::nslots(p)).map(|i| (page::child(p, i), level - 1)).collect();
-            self.dead.extend(children);
-        }
+        let n = if level > 0 { page::nslots(p) } else { 0 };
+        let dead = |i| Dead {
+            child: page::child(p, i),
+            level: level - 1,
+            range: range.clone(),
+        };
+        let children = (0..n).map(dead).collect();
         self.drop_page(f);
+        children
     }
 
     /// Go through the dead subtrees and give up their pages. A leaf that is not in memory is given up by its address
     /// alone, unread. An interior page must be in memory to name its children, and so must the way to a page that may
     /// be of the living tree: `Some(want)` asks for the first one that is not, and the rest waits.
     pub fn reap(&mut self) -> Option<Want> {
-        while let Some((child, level)) = self.dead.pop() {
+        let dead = std::mem::take(&mut self.dead);
+        self.reap_all(dead, false)
+    }
+
+    /// [`Core::reap`] for the subtrees `dead`. What is left of them goes back into the list. `past`: go on past a page
+    /// that waits, else stop there.
+    fn reap_all(&mut self, mut dead: Vec<Dead>, past: bool) -> Option<Want> {
+        let (mut waits, mut first) = (Vec::new(), None);
+        while (past || first.is_none())
+            && let Some(Dead { child, level, range }) = dead.pop()
+        {
             match self.map.get(&child.addr) {
                 Some(&f) if self.frame(f).buf.is_some() => {
                     // A page of another level is not the one the dead parent named: it is a page of the tree, and
@@ -1420,24 +1455,45 @@ impl<D: Device> Core<D> {
                         continue;
                     }
                     let p = self.buf(f);
+                    let n = page::nslots(p);
+                    // A page of the tree with a key in the range is on the way to one of its ends, or got the key later:
+                    // it is dirty until the next freeze, and that waits for the dead pages. So a clean page with such a
+                    // key is the one that died, also if the tree names it: then a damaged entry does. The last key
+                    // tells, as the first one of an interior page may lie below its range. So its only one does not.
+                    let died = !self.frame(f).dirty
+                        && child.addr != self.root.addr
+                        && n > usize::from(level > 0)
+                        && (range.0.as_slice() < &*page::key(p, n - 1) && &*page::key(p, n - 1) < range.1.as_slice());
+                    // a leaf that this batch emptied is still in the tree: the last key it lost leads to it
+                    let key = match n {
+                        0 => self.emptied.iter().rfind(|e| e.1 == f).map(|e| e.0.as_slice().into()),
+                        _ => None,
+                    };
+                    let key = key.unwrap_or_else(|| first_key(p));
                     // nor is a page that the tree still names: a damaged page named it a second time
-                    match self.is_live(child.addr, level, &first_key(p)) {
+                    let live = if died {
+                        Ok(false)
+                    } else {
+                        self.is_live(child.addr, level, &key)
+                    };
+                    match live {
                         Ok(true) => continue,
                         Err(Stop::Want(way)) if !self.unreadable.contains(&way.child.addr) => {
-                            self.dead.push((child, level));
-                            return Some(way);
+                            waits.push(Dead { child, level, range });
+                            first.get_or_insert(way);
+                            continue;
                         }
                         // on a damaged way it cannot be reached either
                         Ok(false) | Err(_) => {}
                     }
-                    self.give_up(f);
+                    dead.extend(self.give_up(f, &range));
                 }
                 // a damaged page named it: there is nothing to give up
                 None if child.addr == self.root.addr || self.no_tree_page(child.addr) => {}
                 None if level == 0 => drop(self.retired.insert(child.addr)),
                 _ => {
-                    self.dead.push((child, level));
-                    return Some(Want {
+                    waits.push(Dead { child, level, range });
+                    first.get_or_insert(Want {
                         child,
                         level,
                         scan: false,
@@ -1445,8 +1501,18 @@ impl<D: Device> Core<D> {
                 }
             }
         }
-        self.unreadable.clear();
-        None
+        // in the order they had
+        dead.extend(waits.into_iter().rev());
+        if self.dead.is_empty() {
+            // always so in `reap`, which comes here for each page it reads: copy nothing
+            self.dead = dead;
+        } else {
+            self.dead.append(&mut dead);
+        }
+        if self.dead.is_empty() {
+            self.unreadable.clear();
+        }
+        first
     }
 
     /// True if a range delete left subtrees that [`Core::reap`] has not given up yet.
@@ -1458,7 +1524,7 @@ impl<D: Device> Core<D> {
     /// below it: a leak that only a repair can undo. Its address is not given up, because a damaged entry can name a
     /// live page.
     pub fn forget_dead(&mut self, addr: u64) {
-        if let Some(i) = self.dead.iter().position(|(child, _)| child.addr == addr) {
+        if let Some(i) = self.dead.iter().position(|dead| dead.child.addr == addr) {
             self.dead.swap_remove(i);
             self.leaked += 1;
         }
@@ -1467,7 +1533,7 @@ impl<D: Device> Core<D> {
     /// The page `want` names, which [`Core::reap`] asked for, could not be read. Returns `true` if it is a page of the
     /// living tree, on the way to a page that may be dead: then `reap` goes on without it.
     pub fn is_way_lost(&mut self, want: Want) -> bool {
-        let lost = !self.dead.contains(&(want.child, want.level));
+        let lost = !self.dead.iter().any(|d| (d.child, d.level) == (want.child, want.level));
         if lost {
             self.unreadable.insert(want.child.addr);
         }
@@ -1612,7 +1678,8 @@ impl<D: Device> Core<D> {
 
     /// Structural clean-up after a change: unlink the leaves a delete left empty.
     ///
-    /// It runs after the change and not inside it, so that the way to a key does not move while a change is applied.
+    /// It runs after the change and not inside it, so that the way to a key does not move while a change is applied. It
+    /// runs after [`Core::reap`] too: else a damaged entry that names a dead page could lead it there.
     fn finish(&mut self) {
         while let Some((key, of)) = self.emptied.pop() {
             // Another key of the same leaf may have unlinked it already. This key then leads to another leaf, which the
@@ -2355,9 +2422,9 @@ impl<D: Device> Core<D> {
             return;
         }
         for d in 0..self.dead.len() {
-            let top = self.dead[d];
+            let top = (self.dead[d].child, self.dead[d].level);
             if top.0.addr == named.addr {
-                self.dead[d].0 = named;
+                self.dead[d].child = named;
             } else if top.1 > level {
                 // a page that changed after the freeze and then died: the checkpoint has only its copy
                 self.name_below(top, key, level, named);
