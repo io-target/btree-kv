@@ -29,7 +29,7 @@ use std::cmp::Ordering;
 use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
-mod proof;
+pub(super) mod proof;
 
 /// Bytes of the header.
 #[cfg_attr(feature = "verify", verus_spec)]

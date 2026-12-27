@@ -6,6 +6,7 @@
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
+//! `leaf_changes` says those contracts of the writers of a leaf for a proof outside `page`, in the words of the map.
 
 use vstd::prelude::*;
 
@@ -3505,6 +3506,68 @@ fn readers_keep_their_contracts(p: &[u8], k: &[u8], i: usize, out: &mut Vec<u8>)
             assert(at > 0 ==> below(key_of(p@, at - 1), k@));
             assert(at < n ==> below(k@, key_of(p@, at as int)));
         },
+    }
+}
+
+/// The map has each of the first `n` entries.
+proof fn view_has(p: Seq<u8>, n: int, i: int)
+    requires
+        entries_ok(p, nslots_of(p)),
+        0 <= i < n <= nslots_of(p),
+    ensures
+        view_to(p, n).contains_pair(key_of(p, i), rest_of(p, i)),
+    decreases n,
+{
+    if i < n - 1 {
+        view_has(p, n - 1, i);
+        keys_differ(p, n - 1, i);
+    }
+}
+
+/// `new` is a valid leaf of the size of `old`.
+pub open spec fn leaf_still(old: Seq<u8>, new: Seq<u8>) -> bool {
+    valid_page(new) && is_leaf_of(new) && new.len() == old.len()
+}
+
+/// A valid leaf as a proof outside this module sees it, which cannot read the contracts of the writers: that of
+/// `delta::apply`. `search` says whether the map has the key `k`. An entry that it found may be read, written and
+/// removed, a key that it did not find may be inserted, and each writer leaves a valid leaf of the same size and
+/// changes the map as its name says. `new` is the page after the writer; `false` from a writer means no change.
+pub proof fn leaf_changes(p: &[u8], new: Seq<u8>, k: Seq<u8>, i: usize, v: Seq<u8>)
+    requires
+        valid_page(p@),
+        is_leaf_of(p@),
+    ensures
+        max_entry_pre(p.len()),
+        place(p@, k, i as int, true) ==> {
+            &&& value_pre(p, i) && set_value_pre(p@, i) && remove_pre(p@, i)
+            &&& view_of(p@).contains_pair(k, value_of(p@, i as int))
+            &&& set_value_post(p@, new, i, v, false) ==> new == p@
+            &&& set_value_post(p@, new, i, v, true) ==> leaf_still(p@, new) && view_of(new) == view_of(p@).insert(k, v)
+            &&& remove_post(p@, new, i) ==> leaf_still(p@, new) && view_of(new) == view_of(p@).remove(k)
+        },
+        place(p@, k, i as int, false) ==> {
+            &&& !view_of(p@).contains_key(k)
+            &&& k.len() <= max_key_of(p.len() as int) && v.len() <= u16::MAX ==> insert_leaf_pre(p@, i, k, v)
+            &&& insert_leaf_post(p@, new, i, k, v, false) ==> new == p@
+            &&& insert_leaf_post(p@, new, i, k, v, true) ==> leaf_still(p@, new) && view_of(new) == view_of(p@).insert(
+                k,
+                v,
+            )
+        },
+{
+    let n = nslots_of(p@);
+    if place(p@, k, i as int, true) {
+        assert(entry_ok(p@, i as int));
+        view_has(p@, n, i as int);
+        rest_is_value_or_child(p@, i as int);
+    }
+    if place(p@, k, i as int, false) {
+        if view_of(p@).contains_key(k) {
+            let j = view_keys(p@, n, k);
+            order_equal(key_of(p@, j), k);
+            order_flips(key_of(p@, j), k);
+        }
     }
 }
 
