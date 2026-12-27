@@ -111,7 +111,7 @@ struct Unit {
 type Pad<B> = (u64, B);
 
 /// Records that will go out as one unit.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Group {
     first: Lsn,
     records: Vec<Vec<u8>>,
@@ -290,15 +290,18 @@ impl State {
     fn append(&mut self, shape: &Shape, record: Vec<u8>) -> Lsn {
         let len = 4 + record.len();
         let lsn = self.next_lsn;
-        if self.groups.back().is_none_or(|g| g.bytes + len > shape.max_unit) {
+        let n = self.groups.len();
+        if n > 0 && self.groups[n - 1].bytes + len <= shape.max_unit {
+            let group = &mut self.groups[n - 1];
+            group.bytes += len;
+            group.records.push(record);
+        } else {
             self.groups.push_back(Group {
                 first: lsn,
-                ..Group::default()
+                records: vec![record],
+                bytes: len,
             });
         }
-        let group = self.groups.back_mut().unwrap();
-        group.bytes += len;
-        group.records.push(record);
         self.next_lsn += 1;
         lsn
     }
@@ -312,7 +315,7 @@ impl State {
             .expect("a record above the durable LSN is waiting");
         self.writing = true;
         let blocks = shape.unit_blocks(group.bytes);
-        (group, blocks, self.head.block + blocks > shape.blocks)
+        (group, blocks, blocks > shape.blocks - self.head.block)
     }
 
     /// Put a pad unit at the head: it takes the rest of the ring. `b` is its first block, the only one written.
@@ -346,14 +349,22 @@ impl State {
 
     /// Where the unit that holds record `lsn + 1` starts, or the head if that record is not in the ring yet.
     fn position_after(&self, lsn: Lsn) -> Position {
-        self.units.iter().find(|u| u.last > lsn).map_or(self.head, |u| u.at)
+        for u in self.units.iter() {
+            if u.last > lsn {
+                return u.at;
+            }
+        }
+        self.head
     }
 
     /// Give the units before `pos` back to the ring.
     fn release(&mut self, pos: Position) {
-        while self.units.front().is_some_and(|u| u.at != pos) {
-            let unit = self.units.pop_front().expect("it was looked at");
-            self.used -= unit.blocks;
+        for _ in 0..self.units.len() {
+            if self.units[0].at == pos {
+                break;
+            }
+            self.used -= self.units[0].blocks;
+            self.units.pop_front();
         }
     }
 }
