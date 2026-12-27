@@ -233,7 +233,7 @@ here on, in place of a new version for each change:
 
 | Use | What happens |
 |---|---|
-| `Store::create` | Written **last**: block 1 and `sync`, then block 0 and `sync`. A device is a store only once everything else is in place. By then two checkpoints exist: the tree's own first one (slot B, `seq` 1, no meta) and the store's (slot A, `seq` 2, meta "nothing to replay") |
+| `Store::create` | Both blocks are written with zeroes first, with a `sync`: a crash leaves the older store whole, or no store. Written **last**: block 1 and `sync`, then block 0 and `sync`. A device is a store only once everything else is in place. By then two checkpoints exist: the tree's own first one (slot B, `seq` 1, no meta) and the store's (slot A, `seq` 2, meta "nothing to replay") |
 | `Store::open` | `sync`, so that a power loss cannot take away what it reads. Then block 0 is read. If its magic or checksum is wrong, or it cannot be read, block 1 is taken instead. Then: version 2, no unknown bit in `ro_compat` or `incompat`, `checksum_type` 1; `id`, `block_size`, `page_size` and `log_blocks` equal to the caller's `Config` and device; the log and the tree inside the device, after block 1, not over each other. Else `NotAStore`. (`BadConfig` if a page is not a whole number of blocks; `Io` if block 0 cannot be read and block 1 is not a superblock) |
 | Block 0 is damaged | The store opens from block 1. Block 0 is not written again |
 | Block 0 is whole but of another version or feature | Refused. The copy is for damage, not for a second opinion |
@@ -334,8 +334,9 @@ There is no checksum and no magic: the unit's checksum covers it.
 | One commit, in the log | `append` takes the record; `durable` writes one unit with it, then `sync`. If a pad unit goes before it, that is written first, with a `sync` of its own. The first write after a replay that ended at a torn unit first clears the header of that unit, also with a `sync` |
 | 40 commits at once | Records that arrive while a unit is being written go out together in the next unit: group commit |
 | Checkpoint done | `release(position)`: units before it are free. Nothing is written |
-| `Store::create` | Block 0 of the ring is written with zeroes and `sync`, before the tree and the superblock. A unit of an earlier store with the same id can then never be read as the first one; every later unit must carry the checksum of the one before |
+| `Store::create` | Block 0 of the ring is written with zeroes and `sync`, after an older superblock and before the tree. A unit of an earlier store with the same id can then never be read as the first one; every later unit must carry the checksum of the one before. Then the rest of the ring is written with zeroes, so that such a unit is not taken for a lost one (the row "Restart with a root slot that is not valid") |
 | Restart | Read the unit at the stored position; check magic, id, `first lsn`, `prev crc`, checksum; deliver its records; go to the next unit; stop at the first mismatch, or fail if a second read shows that the first was bad |
+| Restart with a root slot that is not valid | The same, then the rest of the ring is read. A whole unit there with this log id and a later LSN: the start was written over, and open fails with `Corrupt` |
 | Crash in the middle of a unit write | Its checksum fails. Replay ends at the unit before: a prefix of what was appended |
 | Recovery | Each record with an LSN above the checkpoint's is decoded as a batch and applied through the same `apply` as a live commit |
 | A caller's allocator | Its "blocks taken, blocks freed" travel as the payload of the batch and come back at replay |
@@ -464,6 +465,7 @@ replay.
 | Crash before the slot write | The other slot is the newest valid one: the previous checkpoint, whole |
 | Crash during the slot write | A torn slot fails its checksum; the other slot wins |
 | Open | Read pages 0 and 1, take the valid one with the greater `seq`, then follow its three chains (bitmap, change lists, delta directory) and read every delta page. The root page is read when it is first needed. The slot does not say which page it belongs to, and `seq & 1` is not checked |
+| Open with one slot not valid | The other slot is used. A torn slot released no log, so the replay is whole. If the newest slot was damaged later, its log may be written over from the older start on: open looks for that (section 4.4) and fails with `Corrupt` |
 | The newest valid slot names a damaged bitmap, change list or directory | Open fails with `Corrupt`. It does not fall back to the other slot |
 
 ### 5.2 Tree page
@@ -1003,5 +1005,5 @@ It is `BT` now, like the start of every other magic. Those first stores
 are not read: a tree page with the old magic is `Corrupt`.
 
 A new store id at every format keeps a log of an earlier store on the
-same device from being replayed. `Store::create` also clears block 0 of
-the ring, so a format with the same id is safe too.
+same device from being replayed. `Store::create` also clears the ring, so
+a format with the same id is safe too.
