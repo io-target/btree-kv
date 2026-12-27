@@ -233,6 +233,18 @@ impl State {
         }
     }
 
+    /// Add a unit that the replay found at the head, with its checksum. False: the ring has no room for it.
+    fn replayed(&mut self, shape: &Shape, unit: Unit, crc: u32) -> bool {
+        if unit.blocks > shape.blocks - self.used {
+            return false;
+        }
+        self.head = shape.after(&unit, crc);
+        self.next_lsn = self.head.lsn;
+        self.durable = unit.last;
+        self.push(unit);
+        true
+    }
+
     /// Add a unit at the end of the ring.
     fn push(&mut self, unit: Unit) {
         self.used += unit.blocks;
@@ -489,13 +501,14 @@ impl<D: Device> Wal<D> {
     /// The slices lie in the buffer that was read. New records are appended after the last one found.
     pub async fn open(dev: D, id: u64, start: Position, mut f: impl FnMut(Lsn, &[u8])) -> Result<Self> {
         let wal = Wal::with(dev, id, start)?;
-        let mut at = start;
         // a ring of n blocks holds at most n units
         for _ in 0..wal.shape.blocks {
+            let at = wal.st.borrow().head;
             let Some((unit, buf)) = wal.read_unit(at).await? else {
                 break;
             };
-            if unit.blocks > wal.free_blocks() {
+            let b = buf.as_ref();
+            if !wal.st.borrow_mut().replayed(&wal.shape, unit, u32_at(b, 0)) {
                 // Only the first block of a pad is written. So if replay starts at units that were released, the last
                 // pad can reach over them. No unit behind it is durable: that one goes to block 0, in the place of one
                 // that was just read. The log ends here, and this unit is cleared as a torn one is.
@@ -503,21 +516,12 @@ impl<D: Device> Wal<D> {
                 wal.no_room.set(true);
                 break;
             }
-            let b = buf.as_ref();
             let mut rest = &b[HDR..HDR + u32_at(b, 28) as usize];
             for lsn in at.lsn..=unit.last {
                 let len = u32_at(rest, 0) as usize;
                 f(lsn, &rest[4..4 + len]);
                 rest = &rest[4 + len..];
             }
-            at = wal.shape.after(&unit, u32_at(b, 0));
-            wal.st.borrow_mut().push(unit);
-        }
-        {
-            let mut st = wal.st.borrow_mut();
-            st.head = at;
-            st.next_lsn = at.lsn;
-            st.durable = at.lsn - 1;
         }
         Ok(wal)
     }
