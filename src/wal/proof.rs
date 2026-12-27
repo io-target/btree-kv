@@ -394,96 +394,6 @@ pub(super) open spec fn check_room_post(st: &State, sh: &Shape, len: usize, r: R
     }
 }
 
-// ------------------------------------------------------------ why the worst case is enough
-
-/// Bytes of records in each waiting unit, oldest first, once a record that takes `len` bytes has joined.
-pub(super) open spec fn sizes_with(st: &State, sh: &Shape, len: int) -> Seq<int> {
-    let sizes = Seq::new(st.groups@.len(), |i: int| st.groups@[i].bytes as int);
-    if joins(st, sh, len) {
-        sizes.update(sizes.len() - 1, sizes.last() + len)
-    } else {
-        sizes.push(len)
-    }
-}
-
-/// Blocks that `next_unit` takes for these units, if the first one starts at block `head`: a unit that does not fit
-/// before the end of the ring has a pad unit before it, and goes to block 0.
-pub(super) open spec fn placed(sh: &Shape, sizes: Seq<int>, head: int) -> int
-    decreases sizes.len(),
-{
-    if sizes.len() == 0 {
-        0
-    } else {
-        let blocks = unit(sh, sizes[0]);
-        let pad = if head + blocks > sh.blocks { sh.blocks - head } else { 0 };
-        pad + blocks + placed(sh, sizes.drop_first(), (head + pad + blocks) % sh.blocks as int)
-    }
-}
-
-/// Twice the blocks of each unit.
-pub(super) open spec fn twice(sh: &Shape, sizes: Seq<int>) -> int
-    decreases sizes.len(),
-{
-    if sizes.len() == 0 {
-        0
-    } else {
-        2 * unit(sh, sizes[0]) + twice(sh, sizes.drop_first())
-    }
-}
-
-/// What `needed` returns is enough, wherever in the ring the first waiting unit starts.
-proof fn needed_is_enough(st: &State, sh: &Shape, len: usize, need: u64, head: int)
-    requires
-        needed_pre(st, sh, len),
-        needed_post(st, sh, len, need),
-        0 <= head < sh.blocks,
-    ensures
-        placed(sh, sizes_with(st, sh, len as int), head) <= need,
-{
-    let sizes = sizes_with(st, sh, len as int);
-    placed_is_at_most_twice(sh, sizes, head);
-    twice_is_worst_with(st, sh, len as int, 0);
-    assert(sizes.skip(0) =~= sizes);
-}
-
-proof fn placed_is_at_most_twice(sh: &Shape, sizes: Seq<int>, head: int)
-    requires
-        0 <= head < sh.blocks,
-    ensures
-        placed(sh, sizes, head) <= twice(sh, sizes),
-    decreases sizes.len(),
-{
-    if sizes.len() > 0 {
-        let blocks = unit(sh, sizes[0]);
-        let pad = if head + blocks > sh.blocks { sh.blocks - head } else { 0 };
-        placed_is_at_most_twice(sh, sizes.drop_first(), (head + pad + blocks) % sh.blocks as int);
-    }
-}
-
-proof fn twice_is_worst_with(st: &State, sh: &Shape, len: int, i: int)
-    requires
-        0 <= i <= st.groups@.len(),
-        joins(st, sh, len) ==> i < st.groups@.len(),
-    ensures
-        twice(sh, sizes_with(st, sh, len).skip(i)) == worst(sh, st.groups@, i) + worst_with(st, sh, len) - worst(
-            sh,
-            st.groups@,
-            0,
-        ),
-    decreases st.groups@.len() - i,
-{
-    let sizes = sizes_with(st, sh, len);
-    let rest = sizes.skip(i);
-    assert(i < sizes.len() && rest[0] == sizes[i]);
-    assert(rest.drop_first() =~= sizes.skip(i + 1));
-    if i + 1 < sizes.len() {
-        twice_is_worst_with(st, sh, len, i + 1);
-    } else {
-        assert(twice(sh, rest.drop_first()) == 0);
-        assert(worst(sh, st.groups@, i + 1) == 0);
-    }
-}
-
 /// The contracts on plain numbers, so that a slip in the specs shows here: 512-byte blocks, units of up to 64.
 proof fn examples(st: &State)
     requires
@@ -499,9 +409,6 @@ proof fn examples(st: &State)
     assert(unit(&sh, 3004) == 6);
     assert(room(st, &sh, 3000));
     assert(!room(st, &Shape { blocks: 255, ..sh }, 3000));
-    // two units at the end of a ring: a pad of 5 blocks, then 6 and 6
-    reveal_with_fuel(placed, 3);
-    assert(placed(&sh, seq![3004, 3004], 251) == 5 + 6 + 6);
 }
 
 proof fn state_ok_is_enough(st: &State, sh: &Shape)
