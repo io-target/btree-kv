@@ -1084,6 +1084,7 @@ leaves such a page alone where it can tell without a read of that page:
 
 | The dead entry names | What happens |
 |---|---|
+| The root of the tree, not in memory | It stays: the tree knows its address |
 | An address that is not in use, a root slot, or a page of the bitmap, the change lists or the deltas | Nothing: it is no page to give up |
 | A page that an entry which stays in the same parent names too | It does not join the dead list |
 | A page in memory of another level, or one that the tree, followed to the first key of the page, still names | It stays. Pages missing on that way are read first; if one cannot be read, the page is given up: nothing can reach it while that page is unreadable |
