@@ -877,6 +877,50 @@ fn a_store_with_a_damaged_superblock_opens_from_the_copy() {
     assert!(matches!(none, Err(Error::NotAStore(_))), "both damaged");
 }
 
+/// The older root slot starts the replay at units that were released, and the last unit, never acknowledged, reaches
+/// over that start. The first open has no room for it. A checkpoint makes room, and writes nothing to the log.
+#[test]
+fn a_batch_that_one_open_had_no_room_for_does_not_come_back_in_the_next() {
+    let cfg = Config { log_blocks: 256, ..CFG };
+    let d = dev(23);
+    let log = Layout::of(d.geometry(), cfg).unwrap().log.0;
+    let slot = Layout::of(d.geometry(), cfg).unwrap().tree.0;
+    let read = |block| {
+        let (r, b) = block_on(d.read_at(block, d.alloc(512)));
+        r.unwrap();
+        b
+    };
+    let s = block_on(Store::create(d.clone(), cfg)).unwrap();
+    let commit = |payload, last| {
+        let mut b = s.batch(&vec![1; payload]);
+        b.put(b"k", &[last]);
+        block_on(s.commit(b)).unwrap();
+    };
+    // units of 16 blocks: replay starts at block 240 for the one checkpoint, and at 224 for the next
+    for _ in 0..2 {
+        for _ in 0..15 {
+            commit(8000, 1);
+        }
+        block_on(s.checkpoint()).unwrap();
+    }
+    // One of 17 blocks. A crash lost the last block, which holds one byte, and the old byte there is the same.
+    let old = read(log + 240);
+    let bytes = 40 + u32_at(&read(log + 224 - 16), 28) as usize;
+    commit(8000 + 16 * 512 + 1 - bytes, old[0]);
+    assert_eq!(read(log + 240)[..2], [old[0], 0], "the last block holds one byte");
+    block_on(d.write_at(log + 240, old)).0.unwrap();
+    drop(s);
+    // the newest root slot is damaged
+    d.flip_byte(slot, 50);
+
+    let open = || block_on(Store::open(d.clone(), cfg, |_, _| {})).unwrap();
+    let s = open();
+    assert_eq!((s.checkpointed_lsn(), s.last_lsn()), (15, 30));
+    block_on(s.checkpoint()).unwrap();
+    drop(s);
+    assert_eq!(open().last_lsn(), 30);
+}
+
 #[test]
 fn a_feature_bit_decides_whether_a_store_opens() {
     let d = dev(22);

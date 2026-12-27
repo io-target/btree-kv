@@ -24,7 +24,8 @@
 \*   change no order.
 \* - `apply_unlogged` and the checkpoint hook: changes without a log record, which the rules do not speak about.
 \* - `Store::create`: the model starts after it.
-\* - A crash during `Store::open`: it writes nothing, so it is one step with the crash before it.
+\* - A crash during `Store::open`: it is one step with the crash before it. Its only write clears a unit that the ring
+\*   has no room for. There is none here: a unit takes one block, and there is no pad unit.
 \* - That a call ever returns: only the order is checked.
 \*
 \* TLC checks this model, not the code. When the order in the code changes, change it here too. trace/KvTrace.tla

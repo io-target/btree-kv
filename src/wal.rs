@@ -335,8 +335,11 @@ pub struct Wal<D: Device> {
     id: u64,
     shape: Shape,
     st: RefCell<State>,
-    /// The block of a torn unit where the replay ended, until the first write clears it.
+    /// The block of a torn unit, or of one that the ring has no room for, where the replay ended, until it
+    /// is cleared: by the first write, or by [`Wal::clear_left_out`].
     torn: Cell<Option<u64>>,
+    /// The ring has no room for the unit at `torn`.
+    no_room: Cell<bool>,
     changed: Event,
 }
 
@@ -435,6 +438,7 @@ impl<D: Device> Wal<D> {
                 written: 0,
             }),
             torn: Cell::new(None),
+            no_room: Cell::new(false),
             changed: Event::default(),
         })
     }
@@ -457,6 +461,21 @@ impl<D: Device> Wal<D> {
         self.dev.sync().await
     }
 
+    /// If the ring had no room for the unit where the replay ended, clear it and make that durable.
+    ///
+    /// That unit is whole. Without this, the caller can release units with no write to the log, and the next replay
+    /// has the room and gives records that this one left out. [`Wal::open`] itself writes nothing, so the caller does
+    /// this once it has accepted the log. A torn unit is left to the first write: it is no unit in the next replay
+    /// either, and if it was only read wrong, that one can still find it.
+    pub async fn clear_left_out(&self) -> crate::io::Result<()> {
+        if self.no_room.get()
+            && let Some(block) = self.torn.take()
+        {
+            self.clear(block).await?;
+        }
+        Ok(())
+    }
+
     /// Open the log `id` and replay it from `start`: `f` gets every record from there on, in order, with its LSN.
     /// The slices lie in the buffer that was read. New records are appended after the last one found.
     pub async fn open(dev: D, id: u64, start: Position, mut f: impl FnMut(Lsn, &[u8])) -> Result<Self> {
@@ -467,6 +486,14 @@ impl<D: Device> Wal<D> {
             let Some((unit, buf)) = wal.read_unit(at).await? else {
                 break;
             };
+            if unit.blocks > wal.free_blocks() {
+                // Only the first block of a pad is written. So if replay starts at units that were released, the last
+                // pad can reach over them. No unit behind it is durable: that one goes to block 0, in the place of one
+                // that was just read. The log ends here, and this unit is cleared as a torn one is.
+                wal.torn.set(Some(at.block));
+                wal.no_room.set(true);
+                break;
+            }
             let b = buf.as_ref();
             let mut rest = &b[HDR..HDR + u32_at(b, 28) as usize];
             for lsn in at.lsn..=unit.last {

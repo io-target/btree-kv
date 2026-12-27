@@ -660,3 +660,83 @@ fn a_unit_whose_lsns_do_not_fit_ends_the_replay() {
     block_on(d.write_at(0, b)).0.unwrap();
     assert_eq!(replay(&d, at).1, vec![]);
 }
+
+#[test]
+fn a_pad_over_the_start_of_the_replay_ends_it() {
+    let d = dev(256, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    let mut n = 0;
+    let mut add = |len| {
+        n += 1;
+        wal.append(rec(n, len)).unwrap();
+        block_on(wal.durable(n)).unwrap();
+        wal.position_after(n)
+    };
+    // 15 units of 16 blocks: the replay will start at block 240
+    let mut start = Position::START;
+    for _ in 0..15 {
+        start = add(8000);
+        wal.release(start);
+    }
+    assert_eq!(start.block, 240);
+    // they go round to block 224, and the units before are released too
+    let mut head = start;
+    for _ in 0..15 {
+        head = add(8000);
+        wal.release(head);
+    }
+    assert_eq!(head.block, 224);
+    // the crash comes after the pad and before the unit behind it
+    let pad = Unit {
+        at: head,
+        blocks: 32,
+        last: head.lsn - 1,
+    };
+    let mut b = d.alloc(512);
+    encode(ID, &mut b, &pad, PAD, &[]);
+    block_on(d.write_at(head.block, b)).0.unwrap();
+    // as after a fall back to the older root slot
+    let (wal, got) = replay(&d, start);
+    assert_eq!(got.len(), 15);
+    assert_eq!(wal.free_blocks(), 16);
+    assert_eq!(wal.torn.get(), Some(224), "the first write clears the pad");
+    // the log goes on from there
+    wal.release(wal.position_after(30));
+    assert_eq!(wal.append(rec(31, 20_000)), Ok(31));
+    block_on(wal.durable(31)).unwrap();
+    assert_eq!(replay(&d, head).1, vec![(31, rec(31, 20_000))]);
+}
+
+#[test]
+fn units_that_take_more_blocks_than_the_ring_end_the_replay() {
+    let d = dev(256, 1);
+    // the device makes up a good unit of two blocks for each place: it is read twice, first its header
+    let next = Cell::new(Position::START);
+    let bad = BadReads::new(&d, |n, b: &mut [u8]| {
+        let at = next.get();
+        let mut unit = vec![0; 1024];
+        let crc = encode(
+            ID,
+            &mut unit,
+            &Unit {
+                at,
+                blocks: 2,
+                last: at.lsn,
+            },
+            0,
+            &[rec(at.lsn, 600)],
+        );
+        b.copy_from_slice(&unit[..b.len()]);
+        if n % 2 == 0 {
+            let block = (at.block + 2) % 256;
+            next.set(Position {
+                block,
+                lsn: at.lsn + 1,
+                prev_crc: crc,
+            });
+        }
+    });
+    let mut got = 0;
+    let wal = block_on(Wal::open(bad, ID, Position::START, |_, _| got += 1)).unwrap();
+    assert_eq!((got, wal.free_blocks()), (128, 0));
+}
