@@ -1123,7 +1123,10 @@ impl<D: Device> Core<D> {
     /// Two phases. *Prepare* checks every operation, that there is space, and that every page on the way to every key
     /// is in memory and in its place; if anything is wrong or missing, nothing has changed. *Apply* then makes all
     /// the changes in one step and cannot fail.
-    pub fn apply(&mut self, ops: Ops<'_>) -> Try<()> {
+    ///
+    /// `damaged`: pages that an earlier try of this batch asked for and that are damaged on the device. A range delete
+    /// does not ask again for one that two entries name.
+    pub fn apply(&mut self, ops: Ops<'_>, damaged: &[ChildRef]) -> Try<()> {
         let inside = |ranges: &[(&[u8], &[u8])], key: &[u8]| ranges.iter().any(|&(a, b)| a <= key && key < b);
         let mut count = 0u64;
         // the range deletes of the batch, in order
@@ -1181,9 +1184,7 @@ impl<D: Device> Core<D> {
                 Op::Del { key } => note(self, key),
                 Op::DelRange { start, end } if start < end => {
                     done += 1;
-                    self.locate_in_range(start)
-                        .and_then(|_| self.locate_in_range(end))
-                        .map(drop)
+                    self.prepare_del_range(start, end, damaged)
                 }
                 Op::DelRange { .. } => Ok(()),
             };
@@ -1243,6 +1244,75 @@ impl<D: Device> Core<D> {
 
     // ------------------------------------------------------------ range delete
 
+    /// Check the two paths to `a` and `b`, and that each page [`Core::del_range_in`] must look into is in memory.
+    fn prepare_del_range(&mut self, a: &[u8], b: &[u8], damaged: &[ChildRef]) -> Try<()> {
+        self.locate_in_range(a)?;
+        let low = self.path.clone();
+        self.locate_in_range(b)?;
+        for (depth, (l, h)) in low.iter().zip(&self.path).enumerate() {
+            let level = self.height - 1 - depth as u8;
+            if l.frame == h.frame {
+                self.want_shared(l.frame, level, l.index + 1..h.index, damaged)?;
+            } else {
+                let n = page::nslots(self.buf(l.frame));
+                self.want_shared(l.frame, level, l.index + 1..n, damaged)?;
+                self.want_shared(h.frame, level, 0..h.index, damaged)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask for the pages that both an entry in `gone` and another one of the interior page in frame `f` name. One of
+    /// the two entries is damaged, and only the keys of the page tell which. A sound tree has no such page.
+    fn want_shared(&self, f: u32, level: u8, gone: std::ops::Range<usize>, damaged: &[ChildRef]) -> Try<()> {
+        let p = self.buf(f);
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let stay = (0..page::nslots(p))
+            .filter(|c| !gone.contains(c))
+            .map(|c| page::child(p, c));
+        let kept: AddrSet = stay.clone().map(|c| c.addr).collect();
+        for child in gone
+            .clone()
+            .map(|c| page::child(p, c))
+            .filter(|c| kept.contains(&c.addr))
+        {
+            // Not in memory, and the two entries name different versions: no read can take the page on the device for
+            // both, so the damage is found without a look at it. A read through the damaged entry would be an error.
+            if self.state_of(child.addr) == PageState::Absent && !stay.clone().any(|c| c == child) {
+                continue;
+            }
+            // Damaged on the device: a read through the entry that stays is an error too. The batch must not fail for
+            // it: with the page in memory it passes, and a replay may not have it there.
+            if damaged.contains(&child) {
+                continue;
+            }
+            // any other error: the page is not the one this entry names, so it stays
+            if let Err(Stop::Want(want)) = self.resident(child, level - 1) {
+                return Err(want.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The entry that the keys of the page in frame `of` lead to from the root, and the frame of its page. `None`: the
+    /// way there is not in memory or damaged, or no key of the page can tell.
+    fn own_entry(&self, of: u32) -> Option<(u32, usize)> {
+        let p = self.buf(of);
+        // the last key: the first one of an interior page may lie below its range
+        let key = match page::nslots(p) {
+            // the newest note: after an older one, a split may have moved that key to another leaf
+            0 => Cow::Borrowed(self.emptied.iter().rfind(|e| e.1 == of)?.0.as_slice()),
+            // The only separator of an interior page may lie outside its range, and no check finds that. The page may be
+            // on the way to a key of the batch.
+            1 if !page::is_leaf(p) => return None,
+            n => page::key(p, n - 1),
+        };
+        self.parent_of((self.root, self.height - 1), &key, page::level(p))
+            .ok()?
+    }
+
     /// Remove every key from `a` to `b` (excluded). Only the two paths to `a` and `b` are used: a subtree that lies
     /// wholly between them is unlinked without being read.
     fn del_range(&mut self, a: &[u8], b: &[u8]) {
@@ -1297,10 +1367,18 @@ impl<D: Device> Core<D> {
             self.frame_mut(f).whole = true;
             for c in (first..last).rev() {
                 let child = page::child(self.buf(f), c);
-                // in a damaged page an entry that stays can name the same page: then it is not dead
                 if !kept.contains(&child.addr) {
                     self.dead.push((child, level - 1));
+                } else if let Ok(of) = self.resident(child, level - 1)
+                    && self.own_entry(of) == Some((f, c))
+                {
+                    // A damaged entry that stays names it too, and must not keep it: its range can grow over the page
+                    // when the leaves beside the range get empty, and no read would find the damage then.
+                    self.give_up(of);
+                    // the batch can use the frame again
+                    self.emptied.retain(|e| e.1 != of);
                 }
+                // else this entry is a damaged one: the page belongs to another entry, maybe of another parent
                 page::remove(self.buf_mut(f), c);
             }
         }
@@ -1315,6 +1393,17 @@ impl<D: Device> Core<D> {
             let right = self.map[&page::child(self.buf(f), first).addr];
             self.del_range_in(right, a, b, false, true);
         }
+    }
+
+    /// Drop the dead page in frame `f`; its children are dead too.
+    fn give_up(&mut self, f: u32) {
+        let p = self.buf(f);
+        let level = page::level(p);
+        if level > 0 {
+            let children: Vec<_> = (0..page::nslots(p)).map(|i| (page::child(p, i), level - 1)).collect();
+            self.dead.extend(children);
+        }
+        self.drop_page(f);
     }
 
     /// Go through the dead subtrees and give up their pages. A leaf that is not in memory is given up by its address
@@ -1341,11 +1430,7 @@ impl<D: Device> Core<D> {
                         // on a damaged way it cannot be reached either
                         Ok(false) | Err(_) => {}
                     }
-                    if level > 0 {
-                        let children: Vec<_> = (0..page::nslots(p)).map(|i| (page::child(p, i), level - 1)).collect();
-                        self.dead.extend(children);
-                    }
-                    self.drop_page(f);
+                    self.give_up(f);
                 }
                 // a damaged page named it: there is nothing to give up
                 None if child.addr == self.root.addr || self.no_tree_page(child.addr) => {}
@@ -1535,7 +1620,7 @@ impl<D: Device> Core<D> {
             // nothing to do.
             let Ok(leaf) = self.locate(&key) else { continue };
             // Nor if it leads to another leaf, even an empty one: a wrong parent can name that one here, and only its
-            // own key leads to its true entry. No frame is used again before the last leaf is unlinked.
+            // own key leads to its true entry. No frame in the list is used again before.
             if leaf != of {
                 continue;
             }
