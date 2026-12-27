@@ -3277,6 +3277,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_range_delete_of_the_good_entry_of_a_page_with_one_entry_takes_the_page_away() {
+        // The page is entry 4 of the root, and the damaged entry 2 names it too. `ones`: how many pages have one
+        // entry, from that page down; below the last of them comes a leaf (150 keys) or another interior page.
+        for (keys, ones) in [(150, 1), (700, 1), (700, 2)] {
+            // The pages that are not in memory: none, the first or the last of those pages, the page below, or all.
+            // "damaged": the page below, and it is damaged on the device. Then the page of entry 4 stays.
+            for state in ["dirty", "emptied", "clean", "first", "last", "below", "all", "damaged"] {
+                let at = format!("{keys} {ones} {state}");
+                let mut t = tree();
+                for n in 0..keys {
+                    t.put(&key(n, 500), &[0; 300]).unwrap();
+                }
+                let mut t = t.reopen();
+                assert_eq!(t.check(), Ok(keys as usize));
+                let sep: Vec<_> = {
+                    let mut core = t.0.core.borrow_mut();
+                    let root = core.root_page_mut();
+                    assert!(page::nslots(root) > 5, "{at}");
+                    (0..6).map(|i| page::key(root, i).into_owned()).collect()
+                };
+                // that page, and what its first entries lead to
+                let way = |t: &T| {
+                    let mut core = t.0.core.borrow_mut();
+                    let mut way = vec![page::child(core.root_page_mut(), 4)];
+                    for _ in 0..ones {
+                        let f = core.frame_at(way[way.len() - 1].addr);
+                        way.push(page::child(core.page_mut(f), 0));
+                    }
+                    way
+                };
+                // only the first entry of each page of `ones` stays
+                let second = {
+                    let above = way(&t)[ones - 1].addr;
+                    let mut core = t.0.core.borrow_mut();
+                    let f = core.frame_at(above);
+                    page::key(core.page_mut(f), 1).into_owned()
+                };
+                block_on(t.0.del_range(&second, &sep[5])).unwrap();
+                if !["dirty", "emptied"].contains(&state) {
+                    t.flush();
+                }
+                let way = way(&t);
+                {
+                    let mut core = t.0.core.borrow_mut();
+                    for child in &way[..ones] {
+                        let f = core.frame_at(child.addr);
+                        assert_eq!(page::nslots(core.page_mut(f)), 1, "{at}");
+                    }
+                    page::set_child(core.root_page_mut(), 2, way[0]);
+                    let evicted = match state {
+                        "first" => &way[..1],
+                        "last" => &way[ones - 1..ones],
+                        "below" | "damaged" => &way[ones..],
+                        "all" => &way[..],
+                        _ => &[],
+                    };
+                    for child in evicted {
+                        let f = core.frame_at(child.addr);
+                        core.evict(f);
+                    }
+                }
+                if state == "damaged" {
+                    t.dev().flip_byte(way[ones].addr * (PSZ as u64 / 4096), 100);
+                }
+                let mut b = Batch::new();
+                if state == "emptied" {
+                    for k in (0..keys).map(|n| key(n, 500)).filter(|k| sep[4] <= *k && *k < second) {
+                        b.del(&k);
+                    }
+                }
+                b.del_range(&sep[3], &sep[5]);
+                t.apply(&b).unwrap();
+                // the keys of entry 2 are lost, and those of the range now lead to it too
+                for n in 0..keys {
+                    let k = key(n, 500);
+                    let got = block_on(t.0.get(&k));
+                    if sep[2] <= k && k < sep[5] {
+                        assert!(matches!(got, Err(Error::Corrupt(_))), "{at} {n}: {got:?}");
+                    } else {
+                        assert_eq!(got, Ok(Some(vec![0; 300])), "{at} {n}");
+                    }
+                }
+                let stays = t.0.core.borrow().state_of(way[0].addr) != PageState::Absent;
+                assert_eq!(stays, state == "damaged", "{at}");
+            }
+        }
+    }
+
+    #[test]
     fn a_put_into_a_leaf_with_an_entry_over_the_limit_is_an_error() {
         // a split between these two leaves no room for an entry of 950 bytes below the first
         let entries = [(key(4, 8), vec![0; 3200]), (key(6, 8), vec![0; 700])];
