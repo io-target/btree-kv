@@ -42,7 +42,7 @@ const HDR: usize = 40;
 const PAD: u32 = 1;
 /// Most blocks of one unit.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
-const MAX_UNIT_BLOCKS: u32 = 64;
+pub const MAX_UNIT_BLOCKS: u32 = 64;
 
 /// The number of a record: 1 for the first record ever appended, then counting up.
 pub type Lsn = u64;
@@ -501,6 +501,11 @@ impl<D: Device> Wal<D> {
             no_room: Cell::new(false),
             changed: Event::default(),
         })
+    }
+
+    /// Whether [`Wal::create`] would take `dev`. Writes nothing.
+    pub fn check_create(dev: D) -> Result<()> {
+        Shape::of(dev.geometry()).map(drop)
     }
 
     /// A new, empty log on `dev`. `id` tells this log from any older log on the same device: units with another id

@@ -317,6 +317,61 @@ fn a_store_created_again_with_the_same_id_has_nothing_of_the_old_one() {
     assert_eq!((s.last_lsn(), block_on(s.get(b"old"))), (0, Ok(None)));
 }
 
+fn assert_ring_is_clear(d: &Dev) {
+    let (at, blocks) = Layout::of(d.geometry(), CFG).unwrap().log;
+    for block in at..at + blocks {
+        let (r, b) = block_on(d.read_at(block, d.alloc(512)));
+        r.unwrap();
+        assert!(b.iter().all(|&x| x == 0), "block {block}");
+    }
+}
+
+#[test]
+fn a_store_created_again_has_no_unit_of_the_old_log_in_its_ring() {
+    let d = dev(1);
+    let s = create(&d);
+    for n in 1..=20 {
+        let mut b = s.batch(&[]);
+        b.put(b"old", &[1; 600]);
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+    }
+    drop(s);
+    drop(create(&d));
+    assert_ring_is_clear(&d);
+}
+
+#[test]
+fn a_create_that_a_crash_ends_leaves_the_old_store_a_new_one_or_none() {
+    let mut none = 0;
+    // the log of the old store starts at the first block of the ring, or after a checkpoint
+    for (nth, checkpoint) in (1..200).flat_map(|nth| [(nth, 0), (nth, 20)]) {
+        let d = dev(nth);
+        let s = create(&d);
+        for n in 1..=40 {
+            let mut b = s.batch(&[]);
+            b.put(&key(n), &[1; 600]);
+            assert_eq!(block_on(s.commit(b)), Ok(n));
+            if n == checkpoint {
+                block_on(s.checkpoint()).unwrap();
+            }
+        }
+        drop(s);
+        d.crash_at_write(nth);
+        if block_on(Store::create(d.clone(), CFG)).is_ok() {
+            break;
+        }
+        let d = Rc::new(d.restart());
+        match block_on(Store::open(d.clone(), CFG, |_, _| {})) {
+            // only the superblock in block 0 was missing: the copy is there, so all the rest is
+            Ok(s) if s.last_lsn() == 0 => assert_ring_is_clear(&d),
+            Ok(s) => assert_eq!((s.last_lsn(), block_on(s.check())), (40, Ok(40)), "write {nth}"),
+            Err(Error::NotAStore(_)) => none += 1,
+            Err(e) => panic!("write {nth}: {e}"),
+        }
+    }
+    assert!(none > 10, "{none}");
+}
+
 #[test]
 fn a_log_that_a_smaller_cache_cannot_replay_is_a_bad_configuration() {
     let d = dev(1);
@@ -506,7 +561,7 @@ fn create_refuses_a_device_that_transfers_no_blocks() {
 }
 
 #[test]
-fn a_create_that_the_tree_refuses_keeps_the_log_of_the_old_store() {
+fn a_create_that_is_refused_keeps_the_old_store() {
     let mut d = dev(1);
     let s = create(&d);
     let mut b = s.batch(&[]);
@@ -524,7 +579,15 @@ fn a_create_that_the_tree_refuses_keeps_the_log_of_the_old_store() {
         log_blocks: (1 << 17) - SB_BLOCKS - 7 * 8,
         ..CFG
     };
-    for (cfg, max_transfer) in [(small_cache, 256), (large_page, 256), (large_log, 256), (CFG, 4)] {
+    let small_log = Config { log_blocks: 100, ..CFG };
+    let refused = [
+        (small_cache, 256),
+        (large_page, 256),
+        (large_log, 256),
+        (small_log, 256),
+        (CFG, 4),
+    ];
+    for (cfg, max_transfer) in refused {
         Rc::get_mut(&mut d).unwrap().sim.geo.max_transfer = max_transfer;
         let r = block_on(Store::create(d.clone(), cfg));
         assert!(matches!(r, Err(Error::BadConfig(_) | Error::NoSpace)), "{:?}", r.err());
