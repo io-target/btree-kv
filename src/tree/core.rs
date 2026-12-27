@@ -1236,9 +1236,10 @@ impl<D: Device> Core<D> {
             }
         }
         (self.plan, self.plan_leaf) = (plan, plan_leaf);
-        self.finish();
-        // free what can be freed without reading
+        // Free what can be freed without reading. Before `finish`: the way to a dead key still ends at a page on the edge
+        // of the range, and not at an entry before it, which can be damaged and name the dead page.
         self.reap();
+        self.finish();
         Ok(())
     }
 
@@ -1420,8 +1421,14 @@ impl<D: Device> Core<D> {
                         continue;
                     }
                     let p = self.buf(f);
+                    // a leaf that this batch emptied is still in the tree: the last key it lost leads to it
+                    let key = match page::nslots(p) {
+                        0 => self.emptied.iter().rfind(|e| e.1 == f).map(|e| e.0.as_slice().into()),
+                        _ => None,
+                    };
+                    let key = key.unwrap_or_else(|| first_key(p));
                     // nor is a page that the tree still names: a damaged page named it a second time
-                    match self.is_live(child.addr, level, &first_key(p)) {
+                    match self.is_live(child.addr, level, &key) {
                         Ok(true) => continue,
                         Err(Stop::Want(way)) if !self.unreadable.contains(&way.child.addr) => {
                             self.dead.push((child, level));
@@ -1612,7 +1619,8 @@ impl<D: Device> Core<D> {
 
     /// Structural clean-up after a change: unlink the leaves a delete left empty.
     ///
-    /// It runs after the change and not inside it, so that the way to a key does not move while a change is applied.
+    /// It runs after the change and not inside it, so that the way to a key does not move while a change is applied. It
+    /// runs after [`Core::reap`] too: else a damaged entry that names a dead page could lead it there.
     fn finish(&mut self) {
         while let Some((key, of)) = self.emptied.pop() {
             // Another key of the same leaf may have unlinked it already. This key then leads to another leaf, which the

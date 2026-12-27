@@ -1797,6 +1797,100 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_damaged_entry_does_not_keep_the_page_of_a_dead_entry_in_the_next_parent() {
+        // the last entry but one of the first page of `level` is damaged: it names the page of entry 1 of the second
+        // one; the range goes from the last entry of the first page to the end of the second one, or to the third one
+        for (level, to_next) in [(1, false), (1, true), (2, false), (2, true)] {
+            for state in ["clean", "dirty", "emptied"] {
+                let at = format!("{level} {to_next} {state}");
+                let mut t = tree();
+                for n in 0..700 {
+                    t.put(&key(n, 500), &[0; 300]).unwrap();
+                }
+                let mut t = t.reopen();
+                assert_eq!((t.height(), t.check()), (4, Ok(700)));
+                let above = t.0.core.borrow().clean_pages(level);
+                let (first, second) = (above[0].0, above[1].0);
+                let sep = |f, i| page::key(t.0.core.borrow_mut().page_mut(f), i).into_owned();
+                let n = page::nslots(t.0.core.borrow_mut().page_mut(first));
+                let (lost, from, good) = (sep(first, n - 2), sep(first, n - 1), sep(second, 1));
+                let (next, mut to) = (sep(second, 2), above[2].2.clone());
+                if !to_next {
+                    // just after the last key before the third page
+                    let last = (0..700).map(|n| key(n, 500)).rfind(|k| *k < to).unwrap();
+                    to = [last, vec![0]].concat();
+                }
+                if ["dirty", "emptied"].contains(&state) {
+                    t.put(&good, &[0; 300]).unwrap();
+                }
+                {
+                    let mut core = t.0.core.borrow_mut();
+                    let named = page::child(core.page_mut(second), 1);
+                    page::set_child(core.page_mut(first), n - 2, named);
+                }
+                let mut b = Batch::new();
+                if state == "emptied" {
+                    for k in (0..700).map(|n| key(n, 500)).filter(|k| good <= *k && *k < next) {
+                        b.del(&k);
+                    }
+                }
+                b.del_range(&from, &to);
+                t.apply(&b).unwrap();
+                // what the range emptied now leads to the damaged entry
+                let check = |when| {
+                    for n in 0..700 {
+                        let k = key(n, 500);
+                        let got = block_on(t.0.get(&k));
+                        if lost <= k && k < to {
+                            assert!(matches!(got, Err(Error::Corrupt(_))), "{at} {when} {n}: {got:?}");
+                        } else {
+                            assert_eq!(got, Ok(Some(vec![0; 300])), "{at} {when} {n}");
+                        }
+                    }
+                };
+                check("at once");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dead_entry_that_names_a_leaf_the_batch_empties_does_not_take_it_away() {
+        let (t, model) = loaded();
+        let (leaves, above) = {
+            let core = t.0.core.borrow();
+            (core.clean_pages(0), core.clean_pages(1)[1].0)
+        };
+        // the batch empties the second leaf, which gets a new address by that
+        let keys = leaves[1].2.clone()..leaves[2].2.clone();
+        let mut b = Batch::new();
+        for (k, _) in model.range(keys.clone()) {
+            b.del(k);
+        }
+        let addr = {
+            let (twin, _) = loaded();
+            block_on(twin.0.put(&keys.start, b"")).unwrap();
+            let after = twin.0.core.borrow().loaded_leaves();
+            after
+                .into_iter()
+                .find(|a| leaves.iter().all(|l| l.1.addr != *a))
+                .unwrap()
+        };
+        // entry 2 of the second page above the leaves names that address, and lies wholly inside the range
+        let (from, to) = {
+            let mut core = t.0.core.borrow_mut();
+            let p = core.page_mut(above);
+            page::set_child(p, 2, ChildRef { addr, crc: 0 });
+            (page::key(p, 1).into_owned(), page::key(p, 3).into_owned())
+        };
+        b.del_range(&from, &to);
+        block_on(t.0.apply(&b)).unwrap();
+        for (k, v) in &model {
+            let gone = keys.contains(k) || (&from..&to).contains(&k);
+            assert_eq!(block_on(t.0.get(k)), Ok((!gone).then(|| v.clone())));
+        }
+    }
+
+    #[test]
     fn a_dead_entry_that_names_a_live_page_of_another_level_does_not_take_it_away() {
         let (mut t, model) = loaded();
         let (from, to) = {
@@ -2055,20 +2149,32 @@ pub(crate) mod tests {
 
     #[test]
     fn a_dead_page_that_the_checkpoint_writes_does_not_leak() {
-        // Not in memory: a dead page (1), or the page left of the range (0), which the way to the dead keys leads to.
-        // The range delete stops there, and page 2 waits. `again`: page 2 changed after the freeze, so the checkpoint
-        // writes a copy of it, and the pages below it die with the page in memory.
+        // Not in memory: a dead page (1), or the page left of the range (0), which the way to the first key of the page
+        // `below_2`, a child of page 2, leads to. The range delete leaves a page that waits. `again`: `below_2` changed
+        // after the freeze, so the checkpoint writes a copy of it, and the pages below it die with the page in memory.
         for (evicted, again) in [(1, false), (1, true), (0, false), (0, true)] {
             let mut t = tree();
-            for n in 0..700 {
+            for n in 0..3000 {
                 t.put(&key(n, 500), b"v").unwrap();
             }
             let mut t = t.reopen();
-            assert_eq!(t.height(), 4);
-            assert_eq!(t.check(), Ok(700));
-            let above = t.0.core.borrow().clean_pages(2);
+            assert_eq!(t.height(), 5);
+            assert_eq!(t.check(), Ok(3000));
+            let (above, pages) = {
+                let core = t.0.core.borrow();
+                (core.clean_pages(3), core.clean_pages(2))
+            };
             assert!(above.len() > 3);
             let from = if evicted == 1 { key(8, 500) } else { above[1].2.clone() };
+            let below_2 = pages.iter().position(|p| p.2 == above[2].2).unwrap();
+            {
+                // entry 0 also takes the keys below its own key, and that key may lie below the range of the page
+                let mut core = t.0.core.borrow_mut();
+                let p = core.page_mut(pages[below_2].0);
+                let first = page::child(p, 0);
+                page::remove(p, 0);
+                assert!(page::insert_child(p, 0, &key(1, 500), first));
+            }
             t.put(&above[2].2, b"dirty").unwrap();
             {
                 let mut core = t.0.core.borrow_mut();
@@ -2077,14 +2183,14 @@ pub(crate) mod tests {
             }
             let mut b = Batch::new();
             if again {
-                b.put(&below(&above[3].2), b"later");
+                b.put(&below(&pages[below_2 + 1].2), b"later");
             }
             let mut del = Batch::new();
             del.del_range(&from, &above[3].2);
             let change = || {
                 block_on(t.0.apply(&b)).unwrap();
                 block_on(t.0.apply(&del)).unwrap();
-                assert!(t.0.core.borrow().has_dead(), "page 2 waits");
+                assert!(t.0.core.borrow().has_dead(), "a page waits");
             };
             block_on(t.0.checkpoint_begin(change)).unwrap();
             t.0.evict_clean();
