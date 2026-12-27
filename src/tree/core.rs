@@ -601,6 +601,12 @@ impl<D: Device> Core<D> {
         pages
     }
 
+    /// The frame of the page at `addr`, which must be in memory.
+    #[cfg(test)]
+    pub fn frame_at(&self, addr: u64) -> u32 {
+        self.map[&addr]
+    }
+
     /// The page in frame `f`, to damage it.
     #[cfg(test)]
     pub fn page_mut(&mut self, f: u32) -> &mut [u8] {
@@ -1303,32 +1309,42 @@ impl<D: Device> Core<D> {
             }
             // Damaged on the device: a read through the entry that stays is an error too. The batch must not fail for
             // it: with the page in memory it passes, and a replay may not have it there.
-            if damaged.contains(&child) {
-                continue;
-            }
-            // any other error: the page is not the one this entry names, so it stays
-            if let Err(Stop::Want(want)) = self.resident(child, level - 1) {
+            // Any other error: the page is not the one this entry names, so it stays.
+            if let Err(Stop::Want(want)) = self.telling_page(child, level - 1)
+                && !damaged.contains(&want.child)
+            {
                 return Err(want.into());
             }
         }
         Ok(())
     }
 
-    /// The entry that the keys of the page in frame `of` lead to from the root, and the frame of its page. `None`: the
+    /// The first page with a key that tells where the page `child` names belongs: that page, or one below it. The only
+    /// separator of an interior page may lie outside its range, and no check finds that: with it, a page on the way to a
+    /// key of the batch could be given up.
+    fn telling_page(&self, mut child: ChildRef, mut level: u8) -> Try<u32> {
+        loop {
+            let f = self.resident(child, level)?;
+            let p = self.buf(f);
+            if level == 0 || page::nslots(p) != 1 {
+                return Ok(f);
+            }
+            (child, level) = (page::child(p, 0), level - 1);
+        }
+    }
+
+    /// The entry that the keys of the page `child` names lead to from the root, and the frame of its page. `None`: the
     /// way there is not in memory or damaged, or no key of the page can tell.
-    fn own_entry(&self, of: u32) -> Option<(u32, usize)> {
+    fn own_entry(&self, child: ChildRef, level: u8) -> Option<(u32, usize)> {
+        let of = self.telling_page(child, level).ok()?;
         let p = self.buf(of);
         // the last key: the first one of an interior page may lie below its range
         let key = match page::nslots(p) {
             // the newest note: after an older one, a split may have moved that key to another leaf
             0 => Cow::Borrowed(self.emptied.iter().rfind(|e| e.1 == of)?.0.as_slice()),
-            // The only separator of an interior page may lie outside its range, and no check finds that. The page may be
-            // on the way to a key of the batch.
-            1 if !page::is_leaf(p) => return None,
             n => page::key(p, n - 1),
         };
-        self.parent_of((self.root, self.height - 1), &key, page::level(p))
-            .ok()?
+        self.parent_of((self.root, self.height - 1), &key, level).ok()?
     }
 
     /// Remove every key from `a` to `b` (excluded). Only the two paths to `a` and `b` are used: a subtree that lies
@@ -1393,7 +1409,7 @@ impl<D: Device> Core<D> {
                         range: range.clone(),
                     });
                 } else if let Ok(of) = self.resident(child, level - 1)
-                    && self.own_entry(of) == Some((f, c))
+                    && self.own_entry(child, level - 1) == Some((f, c))
                 {
                     // A damaged entry that stays names it too, and must not keep it: its range can grow over the page
                     // when the leaves beside the range get empty, and no read would find the damage then.
