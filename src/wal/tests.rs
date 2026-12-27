@@ -167,7 +167,7 @@ impl Device for Cached {
 /// happen: at the first or the second sync, and any of the writes since the last sync are kept, each whole or
 /// not at all.
 #[test]
-fn a_record_that_is_gone_after_a_crash_does_not_come_back_after_the_next_one() {
+fn a_crash_does_not_bring_back_a_record_that_the_crash_before_lost() {
     const LEN: usize = 60 * 512 - HDR - 4;
     for case in 0..64 {
         let d = dev(256, 1);
@@ -213,7 +213,7 @@ fn a_record_that_is_gone_after_a_crash_does_not_come_back_after_the_next_one() {
 /// last block of the unit. The second one, at the first or the second sync, keeps only the last block of the latest
 /// write if that has three: it holds the same bytes in both units.
 #[test]
-fn a_torn_unit_is_not_made_whole_by_the_next_unit_at_its_place() {
+fn a_crash_does_not_make_a_torn_unit_whole_with_the_next_unit_at_its_place() {
     for second in 0..2 {
         let d = dev(1024, 1);
         drop(block_on(Wal::create(d.clone(), ID)).unwrap());
