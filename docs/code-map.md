@@ -43,7 +43,7 @@ against the source.
  src/wal/tests.rs
  src/tree.rs                   re-exports
  src/tree/page.rs              the slotted page
- src/tree/page/proof.rs        what Verus proves about `validate`, the read accessors, `rebuild` and `clear` (feature `verify`)
+ src/tree/page/proof.rs        what Verus proves about `validate`, the read accessors, `rebuild`, `clear` and the inserts (feature `verify`)
  src/tree/core.rs              Core: every step that does not wait
  src/tree/core/scan.rs         Cursor, one scan step, predecessor
  src/tree/tree.rs              Tree: the async layer
