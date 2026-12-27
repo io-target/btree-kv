@@ -959,6 +959,20 @@ impl<D: Device> Core<D> {
         self.check_leaf(range, leaf)
     }
 
+    /// Check that each page on the way to `key` lies in the range its parent gives it. Not a part of
+    /// [`Core::find_leaf`], because few reads need it.
+    fn check_way(&self, key: &[u8]) -> Try<()> {
+        let mut range = Range::default();
+        let mut f = self.resident(self.root, self.height - 1)?;
+        for level in (1..self.height).rev() {
+            let p = self.buf(f);
+            let index = page::route(p, key);
+            range = self.narrow(range, f, index)?;
+            f = self.resident(page::child(p, index), level - 1)?;
+        }
+        Ok(self.check_leaf(range, f)?)
+    }
+
     /// The range that entry `index` of the interior page in frame `f` gives its child. An error if that page is not
     /// in `range`, its own.
     fn narrow<'a>(&'a self, range: Range<'a>, f: u32, index: usize) -> Result<Range<'a>> {
@@ -1061,8 +1075,13 @@ impl<D: Device> Core<D> {
     /// Where the entry of `key` is. `None`: there is no such key.
     pub fn find(&self, key: &[u8]) -> Try<Option<Pos>> {
         let frame = self.find_leaf(key)?;
-        let found = page::search(self.buf(frame), key).ok();
-        Ok(found.map(|index| Pos { frame, index }))
+        match page::search(self.buf(frame), key) {
+            Ok(index) => Ok(Some(Pos { frame, index })),
+            // a key between two keys of the leaf belongs to that leaf
+            Err(i) if i > 0 && i < page::nslots(self.buf(frame)) => Ok(None),
+            // at its end, the leaf can be one of another place, which a damaged page names here
+            Err(_) => self.check_way(key).map(|()| None),
+        }
     }
 
     /// The key at `pos`, written to `out`: its leaf may store the first bytes of its keys only once.
