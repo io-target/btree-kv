@@ -85,7 +85,7 @@ fn put_u32(p: &mut [u8], at: usize, v: u32) {
 }
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(p), at, 8) ensures proof::put_u64_post(old(p), final(p), at, v)))]
-fn put_u64(p: &mut [u8], at: usize, v: u64) {
+pub(super) fn put_u64(p: &mut [u8], at: usize, v: u64) {
     p[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 

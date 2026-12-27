@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::tree::meta::u64_at;
+use crate::tree::meta::{put_u64, u64_at};
 
 #[cfg(feature = "verify")]
 use vstd::prelude::*;
@@ -32,7 +32,9 @@ pub(crate) struct Bitmap {
 
 /// Two maps are equal when they hold the same pages. Where the next search starts, and what changed since when, is
 /// not part of that.
+#[cfg_attr(feature = "verify", verus_verify)]
 impl PartialEq for Bitmap {
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::eq_post(*self, *other, r)))]
     fn eq(&self, other: &Bitmap) -> bool {
         self.pages == other.pages && self.words == other.words
     }
@@ -91,8 +93,10 @@ impl Bitmap {
 // `new` has an `impl` of its own: Verus needs an attribute on the block for a function without `self`
 impl Bitmap {
     /// Note that word `i` changed.
-    #[cfg_attr(feature = "verify", verus_spec(requires proof::mark_pre(*old(self), i) ensures proof::mark_post(*old(self), *final(self))))]
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::mark_pre(*old(self), i) ensures proof::mark_post(*old(self), *final(self), i)))]
     fn mark(&mut self, i: usize) {
+        #[cfg(feature = "verify")]
+        proof!(proof::marking(*self, i));
         let (mark, bit) = (&mut self.marks[i / 64], 1 << (i % 64));
         if *mark & bit == 0 {
             *mark |= bit;
@@ -102,16 +106,23 @@ impl Bitmap {
 
     /// The words that changed since the last call (or since the map was made), as they are now. A word that
     /// changed and changed back is among them.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(*old(self)) ensures proof::take_changed_post(*old(self), *final(self), r)))]
     pub fn take_changed(&mut self) -> Changes {
         let mut words = BTreeMap::new();
+        #[cfg_attr(verus_only, verus_spec(it => invariant proof::take_changed_inv(*old(self), *self, words, it.index())))]
         for &i in &self.changed {
+            #[cfg(feature = "verify")]
+            proof!(proof::unmarking(*old(self), *self, words, it.index()));
             self.marks[i / 64] &= !(1 << (i % 64));
             words.insert(i, self.words[i]);
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::took(*old(self), *self, words));
         self.changed.clear();
         Changes { words }
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::pages_post(*self, r)))]
     pub fn pages(&self) -> u64 {
         self.pages
     }
@@ -209,13 +220,16 @@ impl Bitmap {
     }
 
     /// Length of [`Bitmap::to_bytes`], without building it.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::byte_len_pre(*self) ensures proof::byte_len_post(*self, r)))]
     pub fn byte_len(&self) -> usize {
         self.words.len() * 8
     }
 
     /// The bits as bytes, for the device.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::byte_len_pre(*self) ensures proof::to_bytes_post(*self, r)))]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.byte_len());
+        #[cfg_attr(verus_only, verus_spec(it => invariant proof::to_bytes_inv(*self, bytes, it.index())))]
         for w in &self.words {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
@@ -227,7 +241,7 @@ impl Bitmap {
 #[cfg_attr(feature = "verify", verus_verify)]
 impl Bitmap {
     /// The map that [`Bitmap::to_bytes`] wrote. `None`: the bytes do not fit `pages`.
-    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::from_bytes_post(pages, r)))]
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::from_bytes_post(bytes, pages, r)))]
     pub fn from_bytes(bytes: &[u8], pages: u64) -> Option<Bitmap> {
         if bytes.len() as u64 != pages.div_ceil(64) * 8 {
             return None;
@@ -240,6 +254,8 @@ impl Bitmap {
         #[cfg_attr(verus_only, verus_spec(invariant proof::from_bytes_inv(bytes, words, pages, used, i, len)))]
         for i in 0..len {
             let word = u64_at(bytes, i * 8);
+            #[cfg(feature = "verify")]
+            proof!(proof::reading_a_word(bytes@, words@, pages));
             // no bit past the last page
             if i as u64 == pages / 64 && word >> (pages % 64) != 0 {
                 return None;
@@ -261,12 +277,19 @@ impl Bitmap {
 }
 
 /// The runs of the bits set in `words`: pairs of a word's index and its bits, in the order of the index.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::runs_of_pre(words) ensures proof::runs_of_post(words, r)))]
 fn runs_of(words: &[(u64, u64)]) -> Vec<u64> {
     let mut runs = Vec::new();
     // the run that is open: its first page and its length
     let (mut start, mut len) = (0, 0);
+    #[cfg_attr(verus_only, verus_spec(it => invariant proof::so_far(words@, runs@, start, len, it.index(), 0)))]
     for &(i, mut x) in words {
+        #[cfg(feature = "verify")]
+        proof!(proof::a_word_begins(words@, runs@, start, len, it.index()));
+        #[cfg_attr(verus_only, verus_spec(invariant proof::in_a_word(words@, runs@, start, len, it.index(), i, x) decreases x))]
         while x != 0 {
+            #[cfg(feature = "verify")]
+            proof!(proof::a_bit_is_next(words@, runs@, start, len, it.index(), x));
             let addr = i * 64 + u64::from(x.trailing_zeros());
             x &= x - 1;
             if len > 0 && addr == start + len && len < MAX_RUN {
@@ -279,6 +302,8 @@ fn runs_of(words: &[(u64, u64)]) -> Vec<u64> {
             }
         }
     }
+    #[cfg(feature = "verify")]
+    proof!(proof::the_last_run(words@, runs@, start, len));
     if len > 0 {
         runs.push(run(start, len));
     }
@@ -324,16 +349,29 @@ impl Changes {
     }
 
     /// Where this bitmap differs from its base: runs of pages, each as [`run`] packs it.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::runs_pre(*self, *base) ensures proof::runs_post(*self, *base, r)))]
     pub fn runs(&self, base: &Bitmap) -> Vec<u64> {
-        let words = self.words.iter();
-        runs_of(&words.map(|(&i, &w)| (i as u64, w ^ base.words[i])).collect::<Vec<_>>())
+        let mut words = Vec::with_capacity(self.words.len());
+        #[cfg_attr(verus_only, verus_spec(it => invariant proof::runs_inv(*self, *base, words@, it.seq(), it.index())))]
+        for (&i, &w) in self.words.iter() {
+            #[cfg(feature = "verify")]
+            proof!(proof::a_changed_word(*self, *base, words@, it.seq(), it.index()));
+            words.push((i as u64, w ^ base.words[i]));
+        }
+        #[cfg(feature = "verify")]
+        proof!(proof::changed_bits(*self, *base, words@));
+        runs_of(&words)
     }
 
     /// The whole bitmap as bytes, for the device.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::changes_to_bytes_pre(*self, *base) ensures proof::changes_to_bytes_post(*self, *base, r)))]
     pub fn to_bytes(&self, base: &Bitmap) -> Vec<u8> {
         let mut bytes = base.to_bytes();
-        for (&i, w) in &self.words {
-            bytes[i * 8..][..8].copy_from_slice(&w.to_le_bytes());
+        #[cfg_attr(verus_only, verus_spec(words => invariant proof::changes_to_bytes_inv(*self, *base, bytes, words.seq(), words.index())))]
+        for (&i, &w) in self.words.iter() {
+            #[cfg(feature = "verify")]
+            proof!(proof::writing_a_word(*self, *base, bytes, words.seq(), words.index()));
+            put_u64(&mut bytes, i * 8, w);
         }
         bytes
     }
