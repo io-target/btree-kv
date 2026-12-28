@@ -51,6 +51,14 @@ that has none. Test code under `#[cfg(test)]` is not counted. To add a file:
 3. Add the path of the file to `WHOLE`. A submodule in a file of its own
    needs its own entry.
 
+`scripts/coverage.sh` writes `target/coverage.html`, a page that shows
+for each file which functions have a contract, which do not, and what the
+proofs trust. It reads the source only, in about a second, so it needs
+neither Verus nor Java. It shows that a contract is there, not that the
+proofs pass. An `async fn` is shown as one that Verus cannot read today.
+For any other function that it cannot read, add an entry with the reason
+to `UNREADABLE` in `tests/contracts/mod.rs`.
+
 A change to a TLA+ model (`src/*/model/`), to the order in which `kv`
 writes the tree and the log, or to the order of the writes and syncs of
 `wal`, must also pass `scripts/tla.sh`. It checks each model with TLC, then

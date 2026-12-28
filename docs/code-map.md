@@ -74,14 +74,16 @@ against the source.
  tests/budget.rs               allocation counts, with a counting global allocator
  tests/layers.rs               fails if a layer names one above it
  tests/proved.rs               fails if a function of a module that is proved whole has no Verus contract
- tests/contracts/mod.rs        finds the functions of a file and their contracts, for proved.rs; the list of whole modules
+ tests/contracts/mod.rs        finds the functions of a file and their contracts, for proved.rs and coverage.rs; the list of whole modules
  tests/uring.rs                the store on a real file, through io_uring
  examples/                     the benchmark: bench on the simulated device, bench_uring on a drive
+ examples/coverage.rs          writes the page of what the proofs cover (not in the package)
  bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the crate)
  docs/                         plan, design, and these guides
  scripts/verus.sh              runs the Verus proofs with the release that scripts/verus.env names
  scripts/tla.sh                checks the TLA+ models, and the traces of the crash tests, with the TLC that
                                scripts/tla.env names
+ scripts/coverage.sh           runs examples/coverage.rs, which writes target/coverage.html
  .github/workflows/ci.yml      fmt, clippy, test, with and without all features; a publish dry run; the Verus proof; the TLA+ models
 ```
 

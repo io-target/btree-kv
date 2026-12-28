@@ -1,0 +1,6 @@
+#!/bin/bash
+# Writes target/coverage.html: where the Verus contracts are in the source, and what the proofs trust. It only reads
+# files: it runs no proof, and needs only cargo.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec cargo run --quiet --example coverage

@@ -22,6 +22,7 @@ cargo test --workspace --all-features
 cargo publish --dry-run                     # packages the crate and builds it from the package; uploads nothing
 scripts/verus.sh            # the Verus proofs; checks the Verus release and its Rust first, installs nothing
 scripts/tla.sh              # the TLA+ models, with TLC, and the traces of the crash tests of `kv` and `wal` against them; checks Java, the pinned tla2tools.jar and cargo first, installs nothing
+scripts/coverage.sh         # writes target/coverage.html: where the contracts are, and what is trusted; reads the source only, needs neither Verus nor Java
 cargo test a_crash_tears        # one test, by a part of its name
 cargo run --release --example bench
 cargo run --release --features uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
