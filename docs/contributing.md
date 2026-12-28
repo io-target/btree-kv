@@ -57,7 +57,9 @@ proofs trust. It reads the source only, in about a second, so it needs
 neither Verus nor Java. It shows that a contract is there, not that the
 proofs pass. An `async fn` is shown as one that Verus cannot read today.
 For any other function that it cannot read, add an entry with the reason
-to `UNREADABLE` in `tests/contracts/mod.rs`.
+to `UNREADABLE` in `tests/contracts/mod.rs`. For each TLA+ model the page
+has its rules, its planted mistakes, and the tests of the layer that are
+replayed against it, and those that are not.
 
 A change to a TLA+ model (`src/*/model/`), to the order in which `kv`
 writes the tree and the log, or to the order of the writes and syncs of

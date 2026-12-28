@@ -1,5 +1,5 @@
-//! Writes `target/coverage.html`: where the Verus contracts are in the source, and what the proofs trust. Run it with
-//! `scripts/coverage.sh`.
+//! Writes `target/coverage.html`: where the Verus contracts are in the source, what the TLA+ models check, which tests
+//! are replayed against them, and what the proofs trust. Run it with `scripts/coverage.sh`.
 //!
 //! It only reads files of the repository, so it needs neither Verus nor Java. What a function and a contract line are,
 //! it takes from the parser of the gate, `tests/proved.rs`.
@@ -54,6 +54,7 @@ struct Source {
 /// The whole page, from the files below `root`.
 fn page(root: &Path) -> Result<String, String> {
     let mut functions_view = String::new();
+    let mut models_view = String::new();
     let mut trusted_view = String::new();
     let mut total = [0; 4];
     for layer in LAYERS {
@@ -78,6 +79,8 @@ fn page(root: &Path) -> Result<String, String> {
             *total += n;
         }
         functions_view += &format!("<h3>{layer}</h3><p>{}</p>{}{rows}", in_words(sum), bar(sum));
+
+        models_view += &models_of_layer(layer, &models(root, layer)?, &sources);
 
         trusted_view += &format!("<h3>{layer}</h3>");
         let trusted = format!("src/{layer}/trusted.rs");
@@ -109,6 +112,9 @@ fn page(root: &Path) -> Result<String, String> {
          <h2>Functions</h2><p>{}</p>{}<p class=\"legend\">{legend}</p>\
          <p>A file is <b>whole</b> if the gate, <code>tests/proved.rs</code>, keeps a contract on each of its \
          functions. Test code is not counted. Open a row for its functions.</p>\n{functions_view}\n\
+         <h2>Models</h2><p>The TLA+ models. A planted mistake is a change that breaks the model, and that TLC must \
+         report. A traced test is a crash test whose runs <code>scripts/tla.sh</code> replays against the model of its \
+         layer.</p>\n{models_view}\n\
          <h2>Trusted</h2><p>What the proofs rest on and Verus does not check: the trusted file of each layer, and \
          each function marked <code>external</code> or <code>external_body</code>, in proof files too. An \
          <code>assume</code> or <code>admit</code> inside a proof, and a trait or type that a proof file declares to \
@@ -144,6 +150,134 @@ fn rust_files(root: &Path, dir: &str, out: &mut Vec<Source>) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// A TLA+ model, as `scripts/tla.sh` reads it.
+struct Model {
+    /// Its `.cfg`, from the root of the repository.
+    cfg: String,
+    rules: Vec<String>,
+    /// For each planted mistake, the rule that must report it.
+    mistakes: Vec<String>,
+    /// For each changed trace, the event at which it must be refused.
+    changed_traces: Vec<String>,
+}
+
+fn models(root: &Path, layer: &str) -> Result<Vec<Model>, String> {
+    let dir = format!("src/{layer}/model");
+    if !root.join(&dir).is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for name in names_in(root, &dir)? {
+        let Some(model) = name.strip_suffix(".cfg") else {
+            continue;
+        };
+        // `scripts/tla.sh` takes a model with no planted mistakes, too
+        let mistakes = format!("{dir}/{model}.mistakes");
+        let mistakes = if root.join(&mistakes).exists() {
+            mistakes_of(&read(root, &mistakes)?)
+        } else {
+            Vec::new()
+        };
+        out.push(Model {
+            rules: rules_of(&read(root, &format!("{dir}/{name}"))?),
+            mistakes,
+            changed_traces: mistakes_of(&read(root, &format!("{dir}/trace/{model}Trace.mistakes"))?),
+            cfg: format!("{dir}/{name}"),
+        });
+    }
+    Ok(out)
+}
+
+/// The invariants and properties that a `.cfg` file names.
+fn rules_of(cfg: &str) -> Vec<String> {
+    let mut rules = Vec::new();
+    let mut in_rules = false;
+    for word in cfg
+        .lines()
+        .flat_map(|l| l.split("\\*").next().unwrap().split_whitespace())
+    {
+        // a keyword of TLC, such as CHECK_DEADLOCK; a rule has a small letter
+        if word.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+            in_rules = matches!(word, "INVARIANT" | "INVARIANTS" | "PROPERTY" | "PROPERTIES");
+        } else if in_rules {
+            rules.push(word.to_string());
+        }
+    }
+    rules
+}
+
+/// The first field of each line of a `.mistakes` file that plants a mistake. A line with `in` only names a test.
+fn mistakes_of(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(first, _)| *first != "in")
+        .map(|(first, _)| first.to_string())
+        .collect()
+}
+
+/// The names of the functions under `#[test]`.
+fn tests_of(text: &str) -> Vec<&str> {
+    let mut tests = Vec::new();
+    let mut lines = text.lines().map(str::trim);
+    while lines.any(|line| line == "#[test]") {
+        let name = lines.find_map(|line| line.strip_prefix("fn ")?.split('(').next());
+        tests.extend(name);
+    }
+    tests
+}
+
+/// Whether `scripts/tla.sh` replays this test of a layer that has a model.
+fn is_traced(path: &str, layer: &str, test: &str) -> bool {
+    path == format!("src/{layer}/tests.rs") && test.starts_with("a_crash_")
+}
+
+/// The part of the model view for one layer: its models, and its tests that are not replayed against one.
+fn models_of_layer(layer: &str, models: &[Model], sources: &[Source]) -> String {
+    let mut out = format!("<h3>{layer}</h3>");
+    if models.is_empty() {
+        out += "<p>No model.</p>";
+    }
+    for m in models {
+        let rules: String = m
+            .rules
+            .iter()
+            .map(|rule| {
+                let n = m.mistakes.iter().filter(|r| *r == rule).count();
+                format!("<li><code>{}</code>, planted mistakes: {n}</li>", esc(rule))
+            })
+            .collect();
+        out += &format!(
+            "<p><code>{}</code>: {} rules, {} planted mistakes, {} changed traces that must be refused</p><ul>{rules}</ul>",
+            esc(&m.cfg),
+            m.rules.len(),
+            m.mistakes.len(),
+            m.changed_traces.len(),
+        );
+    }
+    let (mut all, mut traced, mut lists) = (0, String::new(), String::new());
+    let mut traced_count = 0;
+    for s in sources {
+        let mut others = String::new();
+        for test in tests_of(&s.text) {
+            all += 1;
+            if !models.is_empty() && is_traced(&s.path, layer, test) {
+                traced_count += 1;
+                traced += &format!("<li><code>{}</code></li>", esc(test));
+            } else {
+                others += &format!("<li><code>{}</code></li>", esc(test));
+            }
+        }
+        if !others.is_empty() {
+            lists += &format!("<p>Not traced, in <code>{}</code></p><ul>{others}</ul>", esc(&s.path));
+        }
+    }
+    if !traced.is_empty() {
+        lists = format!("<p>Traced</p><ul>{traced}</ul>{lists}");
+    }
+    out + &format!("<details><summary>{traced_count} of {all} tests are traced</summary>{lists}</details>")
 }
 
 fn names_in(root: &Path, dir: &str) -> Result<Vec<String>, String> {
@@ -318,6 +452,52 @@ mod tests {
         assert!(at("cannot read today") < at("<code>waits</code>:3"));
     }
 
+    #[test]
+    fn the_models_are_read_as_tla_sh_reads_them() {
+        let cfg = "SPECIFICATION Spec\nCONSTANTS\n    Ring = 2 \\* INVARIANT No\nINVARIANTS One Two\nPROPERTY Three\n\
+                   CHECK_DEADLOCK FALSE\n";
+        assert_eq!(rules_of(cfg), ["One", "Two", "Three"]);
+        // the last line has no newline
+        let mistakes = "# what it is\nOne\ts/a/b/\n# another\nOne\ts/c/d/\nTwo\ts/e/f/";
+        assert_eq!(mistakes_of(mistakes), ["One", "One", "Two"]);
+        let changed = "# the test\nin\ta_crash_x\n# what it did\nret\ts/a/b/\n";
+        assert_eq!(mistakes_of(changed), ["ret"]);
+    }
+
+    #[test]
+    fn a_layer_shows_its_traced_tests_and_the_others() {
+        let source = |path: &str| Source {
+            path: path.into(),
+            text: "fn helper() {}\n#[test]\nfn a_crash_x() {}\n    #[test]\n    #[should_panic]\n    fn b() {}\n\
+                   fn a_crash_helper() {}\n"
+                .into(),
+        };
+        let sources = [source("src/kv.rs"), source("src/kv/tests.rs")];
+        assert_eq!(tests_of(&sources[0].text), ["a_crash_x", "b"]);
+        let model = Model {
+            cfg: "src/kv/model/Kv.cfg".into(),
+            rules: vec!["One".into(), "Two".into()],
+            mistakes: vec!["One".into(), "One".into()],
+            changed_traces: vec!["ret".into()],
+        };
+        let html = models_of_layer("kv", &[model], &sources);
+        for part in [
+            "2 rules, 2 planted mistakes, 1 changed traces",
+            "<code>One</code>, planted mistakes: 2",
+            "<code>Two</code>, planted mistakes: 0",
+            "1 of 4 tests are traced",
+            "<p>Traced</p><ul><li><code>a_crash_x</code></li></ul>",
+            "in <code>src/kv/tests.rs</code></p><ul><li><code>b</code></li></ul>",
+        ] {
+            assert!(html.contains(part), "{part}: {html}");
+        }
+        let html = models_of_layer("tree", &[], &[source("src/tree/tests.rs")]);
+        assert!(
+            html.contains("No model") && html.contains("0 of 2 tests are traced"),
+            "{html}"
+        );
+    }
+
     /// The whole run, on the repository as it is.
     #[test]
     fn the_page_of_the_repository_is_made() {
@@ -326,6 +506,7 @@ mod tests {
             "<body>\n<p class=\"note\">This page shows where a contract is present",
             "<code>src/tree/alloc.rs</code>",
             "<h3>uring</h3>",
+            "<code>VisibleBeforeDurable</code>",
             "Seq&lt;u8&gt;", // from a trusted file
         ] {
             assert!(page.contains(part), "{part}");
