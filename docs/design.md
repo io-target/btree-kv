@@ -166,6 +166,7 @@ This file describes what is built. It grows with each commit.
 - [55. Verus: a list of changes applied to a leaf, by `delta::apply`](#55-verus-a-list-of-changes-applied-to-a-leaf-by-deltaapply)
 - [56. TLA+: a model of the log ring](#56-tla-a-model-of-the-log-ring)
 - [57. Verus: the bitmap, proved whole](#57-verus-the-bitmap-proved-whole)
+- [58. Verus: the type that holds the tree's steps](#58-verus-the-type-that-holds-the-trees-steps)
 
 ## 1. `io`: the device and the clock
 
@@ -3475,8 +3476,7 @@ have a proof; sections 42.1 and 42.2 are about `Config::check` and
 | Always | No overflow, no panic |
 
 Which error comes back is not proved; the unit tests in `device.rs`
-check it. `Slice::new` itself is not proved, because Verus cannot read the
-trait `Device` (it has `async fn`s). Its two lines call `check_region`
+check it. `Slice::new` itself is not proved. Its two lines call `check_region`
 and build the slice. `read_at` and `write_at` of a slice are not proved
 either.
 
@@ -3546,7 +3546,7 @@ Test: a wrong range in the body, `0..=100` or `1..=101`, is refused with
 
 `Layout::of` decides where the log and the tree of a new store lie. A
 wrong answer would put one over the other. It takes a `Geometry`, not the
-device, because Verus cannot read the trait `Device`.
+device, so it needs nothing of the trait `Device`.
 
 | Proved | |
 |---|---|
@@ -3630,7 +3630,7 @@ of `bytes`".
 | The contracts, the format as spec functions, the invariant of the loop | `src/tree/batch/proof.rs` |
 
 The invariant is an attribute on the loop, and stable Rust takes no macro
-attribute there. So that line, and the one nightly feature it needs in
+attribute there. So that line, and the nightly feature it needs in
 `lib.rs`, sit behind `cfg(verus_only)`, which `cargo verus` sets. A build
 with `--all-features` does not see them.
 
@@ -4806,3 +4806,65 @@ Test: a wrong body and a weaker contract are refused.
 | The contract of `from_bytes` says nothing about `None` | `assertion failed`, in `bytes_give_the_map_back` |
 | The contract of `runs` does not say that each run has only pages that differ | `assertion failed`, in `runs_turn_the_base_into_the_bitmap` |
 | `runs` does not ask for the limit of 2^48 pages | `assertion failed`, in `changed_bits` |
+
+## 58. Verus: the type that holds the tree's steps
+
+`Core<D: Device>` in `src/tree/core.rs` holds every step of the tree that
+does not wait. Verus can put a contract on a method only if it knows the
+type of `self`, and the traits and types in it. Now it does, and three small
+functions have the first contracts.
+
+| Function | Proved |
+|---|---|
+| `frame(f)` | It gives the frame in place `f`, and does not panic |
+| `buf(f)` | Neither `expect` in it fails, nor the index. Nothing about the bytes, or about the `as_ref` of the buffer type |
+| `check_entry(key, val)` | `Ok` exactly if the key has at most `psz / 8` bytes, and key and value together at most `psz / 4 - 32`. Otherwise `KeyTooLong` or `EntryTooLarge`, the key first, with the length and the limit that it passed |
+
+What Verus had to be told:
+
+| Of | Said |
+|---|---|
+| `IoBuf`, `Device` | That they exist, with `Buf`, `geometry`, `alloc` and `alloc_for_read`. The `async fn`s are left out |
+| `AsRef`, `AsMut` | The same. `std` gives them a bound that stable Rust cannot name, so `lib.rs` turns on a second nightly feature, `sized_hierarchy`, behind `cfg(verus_only)` |
+| `Core` | One attribute on the type |
+| `Frame`, `Base` | Their fields |
+| The other types in a field of `Core` | Only that they exist. No contract can speak of their fields. A proof that needs one opens the type first |
+
+| Part | Where |
+|---|---|
+| The type and the functions, as they ship, with one attribute line each | `src/tree/core.rs` |
+| The contracts, and the types in the fields | `src/tree/core/proof.rs` |
+| The traits | `src/io/device/proof.rs` |
+| Trusted | `as_ref`, `as_mut`, `geometry`, `alloc` and `alloc_for_read` return for every input, whatever type a caller brings: Verus takes that of a declared member without a contract. Nothing is said of their results |
+
+**Two impls that Verus does not see.** Verus panics on the impls that
+forward `Device` for `&D` and for `Rc<D>`
+([verus-lang/verus#3455](https://github.com/verus-lang/verus/issues/3455)).
+In `src/io/device.rs` they sit behind `cfg(not(verus_only))`. Every other
+build has them, and no body differs. When Verus is fixed, the `cfg` goes
+away. Until then `cargo verus` warns that the macro `forward_device` is not
+used.
+
+What the caller must keep. Verus does not check it, because no caller has a
+contract yet:
+
+| Asked | Why it holds |
+|---|---|
+| `frame`, `buf`: frame `f` holds a page | The index or the `expect` in `frame` stops the program otherwise |
+| `buf`: its buffer is not out for a device write | An `expect` in `buf` stops the program otherwise |
+| `check_entry`: a page has at least `MIN_PAGE` bytes | `Core::with` calls `blocks_per_page`, which refuses a smaller one |
+| `check_entry`: the two lengths add up to a `usize` | No slice of bytes is longer than `isize::MAX`. Verus does not know it |
+
+Not proved: every other function of `core.rs`, and what `buf` returns. The
+second needs a trusted contract for `as_ref` of every buffer type.
+
+Test: a wrong contract and a wrong body are refused.
+
+| Mistake | Verus says |
+|---|---|
+| `max_entry_of`, in the contract of `check_entry`, has `psz / 4 - 31` | `postcondition not satisfied` |
+| `check_entry` refuses an entry of exactly the limit | `postcondition not satisfied` |
+| `frame` gives another frame | `postcondition not satisfied` |
+| The contract of `frame` does not ask that the frame holds a page | `precondition not satisfied`, at its `expect` |
+| The contract of `buf` does not ask for the buffer | `precondition not satisfied`, at its `expect` |
+| `buf` loses its attribute line | `cannot use function`, in the proof file |
