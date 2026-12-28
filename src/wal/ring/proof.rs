@@ -15,9 +15,18 @@ verus! {
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExError(Error);
 
-#[verifier::external_type_specification]
-#[expect(dead_code, reason = "only Verus reads it")]
-pub struct ExPosition(Position);
+/// What `==` says of two positions: all three fields are the same. Verus checks the derived `eq` against it.
+/// Stable Rust, which only checks that this file compiles, has no `vstd::std_specs`.
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::PartialEqSpecImpl for Position {
+    open spec fn obeys_eq_spec() -> bool {
+        true
+    }
+
+    open spec fn eq_spec(&self, other: &Position) -> bool {
+        *self == *other
+    }
+}
 
 #[verifier::external_type_specification]
 #[expect(dead_code, reason = "only Verus reads it")]
