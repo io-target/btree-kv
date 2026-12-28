@@ -3814,8 +3814,8 @@ block is whatever the device has. The proof covers `check_header`,
 | On `Some(n)`, the bytes | The header states at most `max_unit` bytes of records, and the header and those bytes fit into `n` blocks |
 | `Some` exactly when | The magic, the log id, the LSN and the checksum of the unit before are the expected ones, and the two rows above can be kept; a pad unit also has no records |
 
-Section 48 proves that the header of a written unit is accepted. `read_unit` and `open`
-are not under Verus, because they hold the generic device.
+`read_unit` and `open` are not under Verus, because they hold the generic
+device.
 
 `Shape::check_unit` then checks the whole unit: its checksum, and that the
 records fill it. The proof covers every content of the buffer:
@@ -3823,12 +3823,14 @@ records fill it. The proof covers every content of the buffer:
 | Proved of `check_unit` | |
 |---|---|
 | Always | No panic, no index out of bounds, no overflow, and the loop over the records ends |
-| On `Some(unit)` | The header is the expected one and covers these blocks. The unit starts at `at`, lies inside the ring, and counts its records from `at.lsn` on |
-| On `Some(unit)`, the next one | There is an LSN after its last one, as `Shape::after` needs. A unit whose LSNs do not fit a `u64` is refused |
+| `Some` exactly when | The unit is whole: the header is the expected one and covers these blocks, the checksum is the one of the header and the records, the records that the header counts fill the bytes that it states, and their LSNs fit a `u64` |
+| On `Some(unit)` | The unit starts at `at`, lies inside the ring, and counts its records from `at.lsn` on |
+| On `Some(unit)`, the next one | There is an LSN after its last one, as `Shape::after` needs |
 
-Not proved: that every whole unit is accepted, and that a unit which is
-returned has the right checksum and is filled by its records. `open` relies
-on the last one when it cuts the records out; the tests of `wal` cover it.
+Records fill a run of bytes if each is four bytes of length and then that many
+bytes, one behind the other, and the last ends where the run ends. `open`
+relies on this when it cuts the records out. Section 48 proves that a unit
+that `encode` wrote is whole.
 
 `read_unit` reads a unit of more than one block, unless it is a pad, a
 second time, as a whole, and takes the number of bytes from that second
@@ -3837,19 +3839,26 @@ unit only if it covers the same `n` blocks. So the proof holds for both
 reads, and the number of bytes fits the buffer before it is used (#42).
 
 The contracts and the lemma are in `src/wal/ring/proof.rs`, as in section
-44. `check_unit` has one line in its body that calls the lemma.
-The proof trusts what sections 42 and 44 list for the operations used,
-`vstd`'s contracts for `from_le_bytes`, `checked_add` and `checked_sub`, and
-what `check_header_pre` and `check_unit_pre` ask of the caller:
+44. `check_unit` has two lines in its body: one calls the lemma, one names
+the invariant of its loop.
+The proof trusts what sections 42 and 44 list for the operations used, and
+`vstd`'s contracts for `from_le_bytes`, `checked_add`, `checked_sub` and a
+`for` over a range. It also relies on what `check_header_pre` and
+`check_unit_pre` ask of the caller. The last row is what `open` does with the
+unit it gets:
 
 | Asked of the caller | Why it holds |
 |---|---|
 | `shape_ok`: blocks of 512 bytes or more, so that a block holds the header, and at most 64 of them in a unit | `Shape::of` makes it so, which is proved (section 44) |
 | `b` is a whole block, and for `check_unit` all the blocks of the unit, unless it is a pad | `read_unit` allocates them, and relies on the device to give back a buffer of that length |
 | `at.block < blocks` | The first position comes from the root slot, that is, from the device. `read_unit` reads the block at `at.block` first, and a device refuses a block past its end |
+| `open` cuts the records out of the buffer that `check_unit` took, as many as the unit counts | `read_unit` returns the unit together with that buffer. The contract of `check_unit` says that the records fill it, so no cut goes past the end |
 
-Test: a wrong body is refused. Without `blocks <= to_end`, or without the
-check against `max_unit`, Verus says `postcondition not satisfied`.
+Test: a wrong body is refused with `postcondition not satisfied`: a
+`check_header` without `blocks <= to_end`, or without the check against
+`max_unit`; a `check_unit` that does not compare the checksum, does not ask
+that `rest` is empty at the end, takes `<=` for `<` where it compares the
+length of a record, or refuses everything.
 
 ## 46. TLA+: a model of commit, checkpoint, crash and replay
 
@@ -4028,16 +4037,18 @@ they ship.
 | `encode_bits` | `decode_bits` | `Some`, with the bits and the next page, if the page is named by its address and the checksum that `encode_bits` returned | `a_chain_page_round_trips`, there too |
 | `Layout::of`, `superblock` | `superblock_whole`, `read_superblock` | The same layout | `a_superblock_round_trips` in `src/kv/proof.rs` |
 | `encode_meta` | `decode_meta` | The same LSN and replay position | `a_meta_round_trips`, there too |
-| `wal::encode` | `Shape::check_header` | The block count of the unit, for a pad unit and for a unit of records | `a_pad_header_passes`, `a_unit_header_passes` in `src/wal/ring/proof.rs` |
+| `wal::encode` | `Shape::check_unit` | `Some`, with the same position, blocks and number of records, for a pad unit and for a unit of records | `a_pad_round_trips`, `a_unit_round_trips` in `src/wal/ring/proof.rs` |
 | `put`, `del`, `del_range` | `decode`, `Ops::next` | The payload, the operations the batch had before, then these three in order | `put_del_del_range_come_back` in `src/tree/batch/proof.rs` |
 
 An encoder writes each number with `put_u32` or `put_u64`, the other side
 of `u32_at` and `u64_at`. With all the slice copies in the body of
 `Slot::encode`, Verus gives up (`resource limit exceeded`).
 
-Not proved: the records in a log unit, neither their length fields nor
-their bytes, so not that `check_unit` accepts a unit that `encode` wrote;
-the async code that carries the bytes to the device and back.
+The contract of `wal::encode` also says where each record of a log unit lies,
+with its length and its bytes.
+
+Not proved: that `Wal::open` hands out these same records, because Verus does
+not read it; the async code that carries the bytes to the device and back.
 
 What it trusts, besides what the sections above list:
 
@@ -4067,6 +4078,8 @@ there the proof of section 44 checks its two callers, `put_pad` and
 | | The bytes and the number of the records fit a `u32` | A group has at most `max_unit` bytes. That is less than 64 blocks, and a block is no larger than a page, at most 32 KiB |
 | | For the round trip: `at.block < blocks` | `Position::START` has block 0, `Shape::after` takes the block modulo `blocks`, and `read_unit` could read the block at a position from the root slot |
 | | For the round trip: a unit of records ends before the ring does, and a pad unit takes the rest of the ring | `State::next_group` says if the unit does not fit, and `next_unit` then writes a pad unit of `blocks - at.block` blocks first, with `State::put_pad` |
+| | For the round trip: `b` has all blocks of a unit of records | `next_unit` allocates them, and relies on the device to give a buffer of that length |
+| | For the round trip: `at.lsn` is 1 or more, and there is an LSN after the last record | Section 44: `state_ok` has the first, and an LSN is left for each record |
 | `with_payload`, `put`, `del`, `del_range` | Each slice is shorter than 4 GiB | They do not check it, and a longer one has its length cut. But it makes the whole batch 4 GiB or larger, and `Batch::ops`, the only way to the operations, refuses such a batch with `BatchTooLarge`. So no commit, unlogged apply or checkpoint reads it |
 | `put`, `del`, `del_range`, for the round trip | The batch was a payload and whole operations before | `with_payload` and the three keep it so, which is proved. `clear` leaves the payload and no operation, which is proved too. The fields are private |
 | `Batch::ops` | A batch within its limit is a payload and whole operations | The two rows above: `with_payload`, `put`, `del`, `del_range` and `clear` keep it so, unless a length was cut, and then the batch is over its limit |
@@ -4074,7 +4087,8 @@ there the proof of section 44 checks its two callers, `put_pad` and
 Test: a wrong body is refused with `postcondition not satisfied`: the
 change list chain and the delta directory swapped in `Slot::encode`, the
 length of the value before that of the key in `put`, or `at` for
-`at - HDR` in `wal::encode`.
+`at - HDR` in `wal::encode`. A `wal::encode` that writes 0 for the length of a
+record, or does not copy its bytes, is refused with `invariant not satisfied`.
 
 ## 49. Verus: a proof of `validate`
 
