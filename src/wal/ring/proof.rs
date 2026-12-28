@@ -144,6 +144,19 @@ pub(in crate::wal) open spec fn taken(records: Seq<Vec<u8>>, i: int) -> nat
     }
 }
 
+/// Where record `i` starts in a unit: behind the header and the records before it.
+pub(in crate::wal) open spec fn place(records: Seq<Vec<u8>>, i: int) -> int {
+    super::HDR + taken(records, 0) - taken(records, i)
+}
+
+/// Record `i` is in `b` at its place: its length in four bytes, then its bytes.
+pub(in crate::wal) open spec fn lies(b: &[u8], records: Seq<Vec<u8>>, i: int) -> bool {
+    let at = place(records, i);
+    &&& super::HDR <= at
+    &&& u32_in(b, at) == records[i].len()
+    &&& b@.subrange(at + 4, at + 4 + records[i].len()) =~= records[i]@
+}
+
 /// What `encode` needs: room for the header and the records, and counts that fit their fields.
 pub(in crate::wal) open spec fn encode_pre(b: &[u8], records: &[Vec<u8>]) -> bool {
     &&& super::HDR + taken(records@, 0) <= b.len()
@@ -156,10 +169,12 @@ pub(in crate::wal) open spec fn encoding(before: &[u8], b: &[u8], records: &[Vec
     &&& encode_pre(before, records)
     &&& b.len() == before.len()
     &&& at + taken(records@, i) == super::HDR + taken(records@, 0)
+    &&& super::HDR <= at
+    &&& forall|j: int| 0 <= j < i ==> lies(b, records@, j) && #[trigger] place(records@, j) + 4 + records@[j].len() <= at
 }
 
-/// The contract of `encode`: the header says what was written, and the checksum that is returned is in it and is
-/// the one of the header and the records.
+/// The contract of `encode`: the header says what was written, each record lies at its place, and the checksum that
+/// is returned is in the header and is the one of the header and the records.
 pub(in crate::wal) open spec fn encode_post(
     id: u64,
     before: &[u8],
@@ -170,6 +185,11 @@ pub(in crate::wal) open spec fn encode_post(
     r: u32,
 ) -> bool {
     encoded(id, before, b, unit, flags, records@, r)
+}
+
+/// The checksum in the unit in `b` is the one of its header and its records.
+pub(in crate::wal) open spec fn sealed(b: &[u8]) -> bool {
+    u32_in(b, 0) == crate::io::trusted::crc_of(0, b@.subrange(4, super::HDR + u32_in(b, 28)))
 }
 
 /// `b` holds the unit with these records, and `r` is its checksum.
@@ -188,8 +208,9 @@ pub(in crate::wal) open spec fn encoded(
     &&& u32_in(b, 24) == records.len()
     &&& u32_in(b, 28) == bytes
     &&& u32_in(b, 36) == flags
+    &&& forall|j: int| 0 <= j < records.len() ==> #[trigger] lies(b, records, j)
     &&& r == u32_in(b, 0)
-    &&& r == crate::io::trusted::crc_of(0, b@.subrange(4, super::HDR + bytes))
+    &&& sealed(b)
 }
 
 /// `b` holds the whole first block, and `at` lies in the ring. `at` can come from the device, and nothing checks it
