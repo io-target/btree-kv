@@ -106,7 +106,7 @@ fn functions(text: &str) -> Vec<(usize, String, bool)> {
     let mut out = Vec::new();
     let mut contract = false;
     // inside test code: the indentation of its `#[cfg(test)]`, and whether the item under it has begun
-    let mut test = None;
+    let mut test: Option<(usize, bool)> = None;
     for (n, line) in text.lines().enumerate() {
         let indent = line.len() - line.trim_start().len();
         let code = line.split("//").next().unwrap().trim();
