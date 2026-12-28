@@ -14,6 +14,47 @@ pub struct ExGeometry(super::Geometry);
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExError(super::Error);
 
+// The same for a trait. No member has a contract, so nothing is said of a result. But Verus takes it that a member
+// without one returns for every input: a caller's `as_ref` or `alloc` that panics is outside the proofs.
+// `AsRef` and `AsMut` are here because every layer may name `io`, and a trait can be declared once only. Their bound
+// must be the one `std` gives them, and only the Rust of Verus can name it.
+#[cfg(verus_only)]
+#[verifier::external_trait_specification]
+pub trait ExAsRef<T: core::marker::PointeeSized>: core::marker::PointeeSized {
+    type ExternalTraitSpecificationFor: AsRef<T>;
+
+    fn as_ref(&self) -> &T;
+}
+
+#[cfg(verus_only)]
+#[verifier::external_trait_specification]
+pub trait ExAsMut<T: core::marker::PointeeSized>: core::marker::PointeeSized {
+    type ExternalTraitSpecificationFor: AsMut<T>;
+
+    fn as_mut(&mut self) -> &mut T;
+}
+
+#[verifier::external_trait_specification]
+#[expect(dead_code, reason = "only Verus reads it")]
+pub trait ExIoBuf: AsRef<[u8]> + AsMut<[u8]> + 'static {
+    type ExternalTraitSpecificationFor: super::IoBuf;
+}
+
+// Only the members that do not wait: Verus cannot read an `async fn` of a trait.
+#[verifier::external_trait_specification]
+#[expect(dead_code, reason = "only Verus reads it")]
+pub trait ExDevice {
+    type ExternalTraitSpecificationFor: super::Device;
+
+    type Buf: super::IoBuf;
+
+    fn geometry(&self) -> super::Geometry;
+
+    fn alloc(&self, len: usize) -> Self::Buf;
+
+    fn alloc_for_read(&self, len: usize) -> Self::Buf;
+}
+
 /// The number of blocks in `len` bytes, when it is a whole number.
 pub open spec fn blocks_of(g: super::Geometry, len: usize) -> int {
     len as int / g.block_size as int
