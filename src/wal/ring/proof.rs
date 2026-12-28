@@ -38,7 +38,7 @@ pub struct ExShape(Shape);
 // ------------------------------------------------------------ blocks
 
 /// What `Wal::with` makes: blocks of at least 512 bytes, and at most `MAX_UNIT_BLOCKS` of them in a unit.
-pub(super) open spec fn shape_ok(sh: &Shape) -> bool {
+pub(in crate::wal) open spec fn shape_ok(sh: &Shape) -> bool {
     &&& sh.bs >= 512
     &&& 4 <= sh.max_unit
     &&& super::HDR + sh.max_unit <= super::MAX_UNIT_BLOCKS * sh.bs
@@ -48,12 +48,12 @@ pub(super) open spec fn shape_ok(sh: &Shape) -> bool {
 }
 
 /// Blocks of a unit with `bytes` bytes of records: its header and them, rounded up to whole blocks.
-pub(super) open spec fn unit(sh: &Shape, bytes: int) -> nat {
+pub(in crate::wal) open spec fn unit(sh: &Shape, bytes: int) -> nat {
     ((super::HDR + bytes + sh.bs - 1) / sh.bs as int) as nat
 }
 
 /// The worst case for the groups from number `i` on: each has a pad unit before it that is as large as its unit.
-pub(super) open spec fn worst(sh: &Shape, groups: Seq<Group>, i: int) -> nat
+pub(in crate::wal) open spec fn worst(sh: &Shape, groups: Seq<Group>, i: int) -> nat
     decreases groups.len() - i,
 {
     if 0 <= i < groups.len() {
@@ -64,48 +64,48 @@ pub(super) open spec fn worst(sh: &Shape, groups: Seq<Group>, i: int) -> nat
 }
 
 /// The rest of a unit is the length field of the record, four bytes.
-pub(super) open spec fn max_record_post(sh: &Shape, r: usize) -> bool {
+pub(in crate::wal) open spec fn max_record_post(sh: &Shape, r: usize) -> bool {
     r == sh.max_unit - 4
 }
 
-pub(super) open spec fn unit_blocks_pre(sh: &Shape, bytes: usize) -> bool {
+pub(in crate::wal) open spec fn unit_blocks_pre(sh: &Shape, bytes: usize) -> bool {
     shape_ok(sh) && bytes <= sh.max_unit
 }
 
-pub(super) open spec fn unit_blocks_post(sh: &Shape, bytes: usize, r: u64) -> bool {
+pub(in crate::wal) open spec fn unit_blocks_post(sh: &Shape, bytes: usize, r: u64) -> bool {
     r == unit(sh, bytes as int)
 }
 
 // ------------------------------------------------------------ the header of a unit
 
 /// `n` bytes at `at` lie inside `b`.
-pub(super) open spec fn holds(b: &[u8], at: usize, n: int) -> bool {
+pub(in crate::wal) open spec fn holds(b: &[u8], at: usize, n: int) -> bool {
     at + n <= b.len()
 }
 
 /// The little-endian number in the four bytes at `at`.
-pub(super) open spec fn u32_in(b: &[u8], at: int) -> u32 {
+pub(in crate::wal) open spec fn u32_in(b: &[u8], at: int) -> u32 {
     vstd::bytes::spec_u32_from_le_bytes(seq![b@[at], b@[at + 1], b@[at + 2], b@[at + 3]])
 }
 
-pub(super) open spec fn u32_post(b: &[u8], at: usize, r: u32) -> bool {
+pub(in crate::wal) open spec fn u32_post(b: &[u8], at: usize, r: u32) -> bool {
     r == u32_in(b, at as int)
 }
 
 /// The little-endian number in the eight bytes at `at`.
-pub(super) open spec fn u64_in(b: &[u8], at: int) -> u64 {
+pub(in crate::wal) open spec fn u64_in(b: &[u8], at: int) -> u64 {
     vstd::bytes::spec_u64_from_le_bytes(
         seq![b@[at], b@[at + 1], b@[at + 2], b@[at + 3], b@[at + 4], b@[at + 5], b@[at + 6], b@[at + 7]],
     )
 }
 
-pub(super) open spec fn u64_post(b: &[u8], at: usize, r: u64) -> bool {
+pub(in crate::wal) open spec fn u64_post(b: &[u8], at: usize, r: u64) -> bool {
     r == u64_in(b, at as int)
 }
 
 /// `after` is `before` with other bytes in the `n` bytes at `at` only. The last line says of each run of bytes after
 /// them what the line before says of each byte: a checksum is taken of a run.
-pub(super) open spec fn wrote(before: &[u8], after: &[u8], at: int, n: int) -> bool {
+pub(in crate::wal) open spec fn wrote(before: &[u8], after: &[u8], at: int, n: int) -> bool {
     &&& after.len() == before.len()
     &&& forall|i: int| 0 <= i < at || at + n <= i < before.len() ==> after[i] == before[i]
     &&& forall|i: int, j: int|
@@ -113,17 +113,17 @@ pub(super) open spec fn wrote(before: &[u8], after: &[u8], at: int, n: int) -> b
 }
 
 /// The contract of `put_u32`: `u32_at` reads `v` there, and no other byte changed.
-pub(super) open spec fn put_u32_post(before: &[u8], after: &[u8], at: usize, v: u32) -> bool {
+pub(in crate::wal) open spec fn put_u32_post(before: &[u8], after: &[u8], at: usize, v: u32) -> bool {
     wrote(before, after, at as int, 4) && u32_in(after, at as int) == v
 }
 
 /// The contract of `put_u64`: `u64_at` reads `v` there, and no other byte changed.
-pub(super) open spec fn put_u64_post(before: &[u8], after: &[u8], at: usize, v: u64) -> bool {
+pub(in crate::wal) open spec fn put_u64_post(before: &[u8], after: &[u8], at: usize, v: u64) -> bool {
     wrote(before, after, at as int, 8) && u64_in(after, at as int) == v
 }
 
 /// Bytes that the records from number `i` on take in a unit: each has its length field before it.
-pub(super) open spec fn taken(records: Seq<Vec<u8>>, i: int) -> nat
+pub(in crate::wal) open spec fn taken(records: Seq<Vec<u8>>, i: int) -> nat
     decreases records.len() - i,
 {
     if 0 <= i < records.len() {
@@ -134,14 +134,14 @@ pub(super) open spec fn taken(records: Seq<Vec<u8>>, i: int) -> nat
 }
 
 /// What `encode` needs: room for the header and the records, and counts that fit their fields.
-pub(super) open spec fn encode_pre(b: &[u8], records: &[Vec<u8>]) -> bool {
+pub(in crate::wal) open spec fn encode_pre(b: &[u8], records: &[Vec<u8>]) -> bool {
     &&& super::HDR + taken(records@, 0) <= b.len()
     &&& taken(records@, 0) <= u32::MAX
     &&& records.len() <= u32::MAX
 }
 
 /// The loop of `encode`: `at` is where record number `i` goes.
-pub(super) open spec fn encoding(before: &[u8], b: &[u8], records: &[Vec<u8>], i: int, at: usize) -> bool {
+pub(in crate::wal) open spec fn encoding(before: &[u8], b: &[u8], records: &[Vec<u8>], i: int, at: usize) -> bool {
     &&& encode_pre(before, records)
     &&& b.len() == before.len()
     &&& at + taken(records@, i) == super::HDR + taken(records@, 0)
@@ -149,7 +149,7 @@ pub(super) open spec fn encoding(before: &[u8], b: &[u8], records: &[Vec<u8>], i
 
 /// The contract of `encode`: the header says what was written, and the checksum that is returned is in it and is
 /// the one of the header and the records.
-pub(super) open spec fn encode_post(
+pub(in crate::wal) open spec fn encode_post(
     id: u64,
     before: &[u8],
     b: &[u8],
@@ -162,7 +162,7 @@ pub(super) open spec fn encode_post(
 }
 
 /// `b` holds the unit with these records, and `r` is its checksum.
-pub(super) open spec fn encoded(
+pub(in crate::wal) open spec fn encoded(
     id: u64,
     before: &[u8],
     b: &[u8],
@@ -183,14 +183,14 @@ pub(super) open spec fn encoded(
 
 /// `b` holds the whole first block, and `at` lies in the ring. `at` can come from the device, and nothing checks it
 /// before: `read_unit` reads the block at `at.block` first, and a device refuses a block past its end.
-pub(super) open spec fn check_header_pre(sh: &Shape, b: &[u8], at: Position) -> bool {
+pub(in crate::wal) open spec fn check_header_pre(sh: &Shape, b: &[u8], at: Position) -> bool {
     &&& shape_ok(sh)
     &&& b.len() >= sh.bs
     &&& at.block < sh.blocks
 }
 
 /// The header in `b` is of the unit of log `id` that is expected at `at`.
-pub(super) open spec fn expected(b: &[u8], id: u64, at: Position) -> bool {
+pub(in crate::wal) open spec fn expected(b: &[u8], id: u64, at: Position) -> bool {
     &&& u32_in(b, 4) == super::MAGIC
     &&& u64_in(b, 8) == id
     &&& u64_in(b, 16) == at.lsn
@@ -201,7 +201,7 @@ pub(super) open spec fn expected(b: &[u8], id: u64, at: Position) -> bool {
 /// The unit states no more bytes than fit into a unit, and does not cross the end of the ring. It is a pad unit,
 /// which has no records and takes the rest of the ring, or has the blocks that its bytes need. `header_is_enough`
 /// says what follows.
-pub(super) open spec fn blocks_in(sh: &Shape, id: u64, b: &[u8], at: Position) -> Option<u64> {
+pub(in crate::wal) open spec fn blocks_in(sh: &Shape, id: u64, b: &[u8], at: Position) -> Option<u64> {
     let bytes = u32_in(b, 28);
     let to_end = (sh.blocks - at.block) as u64;
     if !expected(b, id, at) || bytes > sh.max_unit {
@@ -216,12 +216,12 @@ pub(super) open spec fn blocks_in(sh: &Shape, id: u64, b: &[u8], at: Position) -
 }
 
 /// The contract of `check_header`.
-pub(super) open spec fn check_header_post(sh: &Shape, id: u64, b: &[u8], at: Position, r: Option<u64>) -> bool {
+pub(in crate::wal) open spec fn check_header_post(sh: &Shape, id: u64, b: &[u8], at: Position, r: Option<u64>) -> bool {
     r == blocks_in(sh, id, b, at)
 }
 
 /// A unit that `check_header` accepts has a block, and its blocks hold the header and the bytes of records it states.
-pub(super) proof fn header_is_enough(sh: &Shape, id: u64, b: &[u8], at: Position, n: u64)
+pub(in crate::wal) proof fn header_is_enough(sh: &Shape, id: u64, b: &[u8], at: Position, n: u64)
     requires
         check_header_pre(sh, b, at),
         check_header_post(sh, id, b, at, Some(n)),
@@ -246,14 +246,14 @@ pub(super) proof fn header_is_enough(sh: &Shape, id: u64, b: &[u8], at: Position
 }
 
 /// A unit that lies inside the ring and whose last LSN has one after it.
-pub(super) open spec fn after_pre(sh: &Shape, unit: &Unit) -> bool {
+pub(in crate::wal) open spec fn after_pre(sh: &Shape, unit: &Unit) -> bool {
     &&& unit.at.block + unit.blocks <= sh.blocks
     &&& 0 < sh.blocks
     &&& unit.last < u64::MAX
 }
 
 /// Where the unit after `unit` starts: right behind it, or at block 0 if that is the end of the ring.
-pub(super) open spec fn after_post(sh: &Shape, unit: &Unit, crc: u32, r: Position) -> bool {
+pub(in crate::wal) open spec fn after_post(sh: &Shape, unit: &Unit, crc: u32, r: Position) -> bool {
     &&& r.block == (unit.at.block + unit.blocks) % sh.blocks as int
     &&& r.block < sh.blocks
     &&& r.lsn == unit.last + 1
@@ -261,14 +261,14 @@ pub(super) open spec fn after_post(sh: &Shape, unit: &Unit, crc: u32, r: Positio
 }
 
 /// `b` holds the `blocks` blocks that were read.
-pub(super) open spec fn check_unit_pre(sh: &Shape, b: &[u8], at: Position, blocks: u64) -> bool {
+pub(in crate::wal) open spec fn check_unit_pre(sh: &Shape, b: &[u8], at: Position, blocks: u64) -> bool {
     &&& check_header_pre(sh, b, at)
     &&& b.len() >= blocks * sh.bs
 }
 
 /// A unit that `check_unit` returns is the one that the header states: it lies inside the ring, and its last LSN
 /// counts its records from `at.lsn` on and has one after it.
-pub(super) open spec fn check_unit_post(
+pub(in crate::wal) open spec fn check_unit_post(
     sh: &Shape,
     id: u64,
     b: &[u8],
@@ -288,7 +288,7 @@ pub(super) open spec fn check_unit_post(
 // ------------------------------------------------------------ the room rule
 
 /// Blocks of the units from number `i` on.
-pub(super) open spec fn total(units: Seq<Unit>, i: int) -> nat
+pub(in crate::wal) open spec fn total(units: Seq<Unit>, i: int) -> nat
     decreases units.len() - i,
 {
     if 0 <= i < units.len() {
@@ -299,14 +299,14 @@ pub(super) open spec fn total(units: Seq<Unit>, i: int) -> nat
 }
 
 /// A waiting group has a record, counts the bytes its records take, and is no larger than a unit.
-pub(super) open spec fn group_ok(sh: &Shape, g: Group) -> bool {
+pub(in crate::wal) open spec fn group_ok(sh: &Shape, g: Group) -> bool {
     &&& g.records@.len() > 0
     &&& g.bytes == taken(g.records@, 0)
     &&& g.bytes <= sh.max_unit
 }
 
 /// The waiting groups hold the LSNs from `from` up to `to`, without `to`, in order and with no gap.
-pub(super) open spec fn lsns(groups: Seq<Group>, from: int, to: int) -> bool {
+pub(in crate::wal) open spec fn lsns(groups: Seq<Group>, from: int, to: int) -> bool {
     &&& groups.len() == 0 ==> from == to
     &&& groups.len() > 0 ==> groups[0].first == from && groups.last().first + groups.last().records@.len() == to
     &&& forall|i: int|
@@ -315,7 +315,7 @@ pub(super) open spec fn lsns(groups: Seq<Group>, from: int, to: int) -> bool {
 
 /// What the log keeps true while a group is out for writing: `blocks` blocks are set aside for it, and it has
 /// `records` records. With no group out, both are 0: see `state_ok`.
-pub(super) open spec fn kept(st: &State, sh: &Shape, blocks: int, records: int) -> bool {
+pub(in crate::wal) open spec fn kept(st: &State, sh: &Shape, blocks: int, records: int) -> bool {
     &&& shape_ok(sh)
     &&& st.head.block < sh.blocks
     &&& 1 <= st.head.lsn
@@ -326,7 +326,7 @@ pub(super) open spec fn kept(st: &State, sh: &Shape, blocks: int, records: int) 
 }
 
 /// From `old` to `st`, `n` of the blocks set aside went into the ring, and all else is still kept.
-pub(super) open spec fn takes(old: &State, st: &State, sh: &Shape, n: int) -> bool {
+pub(in crate::wal) open spec fn takes(old: &State, st: &State, sh: &Shape, n: int) -> bool {
     forall|blocks: int, records: int| #[trigger]
         kept(old, sh, blocks, records) && n <= blocks ==> kept(st, sh, blocks - n, records)
 }
@@ -334,17 +334,17 @@ pub(super) open spec fn takes(old: &State, st: &State, sh: &Shape, n: int) -> bo
 /// What the log keeps true: the head is in the ring, `used` is the blocks of the units in the ring, and with the
 /// worst case for the waiting groups it fits the ring. Each group is as `group_ok` says, and the groups hold the LSNs
 /// from the head on.
-pub(super) open spec fn state_ok(st: &State, sh: &Shape) -> bool {
+pub(in crate::wal) open spec fn state_ok(st: &State, sh: &Shape) -> bool {
     kept(st, sh, 0, 0)
 }
 
 /// A record that takes `len` bytes goes into the last group.
-pub(super) open spec fn joins(st: &State, sh: &Shape, len: int) -> bool {
+pub(in crate::wal) open spec fn joins(st: &State, sh: &Shape, len: int) -> bool {
     st.groups@.len() > 0 && st.groups@.last().bytes + len <= sh.max_unit
 }
 
 /// The worst case for all groups once a record that takes `len` bytes has joined.
-pub(super) open spec fn worst_with(st: &State, sh: &Shape, len: int) -> int {
+pub(in crate::wal) open spec fn worst_with(st: &State, sh: &Shape, len: int) -> int {
     if joins(st, sh, len) {
         let last = st.groups@.last().bytes;
         worst(sh, st.groups@, 0) - 2 * unit(sh, last as int) + 2 * unit(sh, last + len)
@@ -355,7 +355,7 @@ pub(super) open spec fn worst_with(st: &State, sh: &Shape, len: int) -> int {
 
 /// What the functions need: the sums fit into a `u64` for every record. It follows from `state_ok`: see
 /// `state_ok_is_enough`.
-pub(super) open spec fn check_room_pre(st: &State, sh: &Shape) -> bool {
+pub(in crate::wal) open spec fn check_room_pre(st: &State, sh: &Shape) -> bool {
     &&& shape_ok(sh)
     &&& forall|i: int| 0 <= i < st.groups@.len() ==> (#[trigger] st.groups@[i]).bytes <= sh.max_unit
     &&& st.used + worst(sh, st.groups@, 0) <= u64::MAX
@@ -363,29 +363,29 @@ pub(super) open spec fn check_room_pre(st: &State, sh: &Shape) -> bool {
 }
 
 /// `len` is what the record takes, with its length field.
-pub(super) open spec fn needed_pre(st: &State, sh: &Shape, len: usize) -> bool {
+pub(in crate::wal) open spec fn needed_pre(st: &State, sh: &Shape, len: usize) -> bool {
     &&& check_room_pre(st, sh)
     &&& len <= sh.max_unit
     &&& st.used + worst_with(st, sh, len as int) <= u64::MAX
 }
 
-pub(super) open spec fn needed_post(st: &State, sh: &Shape, len: usize, r: u64) -> bool {
+pub(in crate::wal) open spec fn needed_post(st: &State, sh: &Shape, len: usize, r: u64) -> bool {
     r == worst_with(st, sh, len as int)
 }
 
 /// The loop of `needed`: `need` and the groups still to come make the whole sum, and the last group counted is in it.
-pub(super) open spec fn summed(st: &State, sh: &Shape, len: usize, i: int, need: u64) -> bool {
+pub(in crate::wal) open spec fn summed(st: &State, sh: &Shape, len: usize, i: int, need: u64) -> bool {
     &&& needed_pre(st, sh, len)
     &&& need + worst(sh, st.groups@, i) == worst(sh, st.groups@, 0)
     &&& 0 < i <= st.groups@.len() ==> need >= 2 * unit(sh, st.groups@[i - 1].bytes as int)
 }
 
 /// `check_room` is `Ok` exactly when the record fits into a unit and the worst case fits into the ring.
-pub(super) open spec fn room(st: &State, sh: &Shape, len: int) -> bool {
+pub(in crate::wal) open spec fn room(st: &State, sh: &Shape, len: int) -> bool {
     4 + len <= sh.max_unit && st.used + worst_with(st, sh, 4 + len) <= sh.blocks
 }
 
-pub(super) open spec fn check_room_post(st: &State, sh: &Shape, len: usize, r: Result<()>) -> bool {
+pub(in crate::wal) open spec fn check_room_post(st: &State, sh: &Shape, len: usize, r: Result<()>) -> bool {
     match r {
         Ok(_) => room(st, sh, len as int),
         Err(Error::TooLarge { len: l, max }) => l == len && max == sh.max_unit - 4 && len > max,
@@ -431,18 +431,18 @@ proof fn state_ok_is_enough(st: &State, sh: &Shape)
 // ------------------------------------------------------------ the bookkeeping
 
 /// The same ring: units, blocks in use and head.
-pub(super) open spec fn same_ring(a: &State, b: &State) -> bool {
+pub(in crate::wal) open spec fn same_ring(a: &State, b: &State) -> bool {
     a.units@ == b.units@ && a.used == b.used && a.head == b.head
 }
 
 /// The device has fewer than `u64::MAX - 128` blocks, of at most 16 MiB.
-pub(super) open spec fn of_pre(geo: Geometry) -> bool {
+pub(in crate::wal) open spec fn of_pre(geo: Geometry) -> bool {
     &&& geo.blocks + 2 * super::MAX_UNIT_BLOCKS <= u64::MAX
     &&& geo.block_size <= 0x100_0000
 }
 
 /// The bytes of a unit: at least a block, and at most 64 blocks.
-pub(super) proof fn unit_bytes(blocks: u32, bs: usize)
+pub(in crate::wal) proof fn unit_bytes(blocks: u32, bs: usize)
     requires
         1 <= blocks <= super::MAX_UNIT_BLOCKS,
         512 <= bs <= 0x100_0000,
@@ -456,15 +456,15 @@ pub(super) proof fn unit_bytes(blocks: u32, bs: usize)
     ;
 }
 
-pub(super) open spec fn of_post(geo: Geometry, r: Result<Shape>) -> bool {
+pub(in crate::wal) open spec fn of_post(geo: Geometry, r: Result<Shape>) -> bool {
     r matches Ok(sh) ==> shape_ok(&sh) && sh.blocks == geo.blocks && sh.bs == geo.block_size && sh.blocks >= 4
 }
 
-pub(super) open spec fn new_pre(at: Position) -> bool {
+pub(in crate::wal) open spec fn new_pre(at: Position) -> bool {
     at.lsn >= 1
 }
 
-pub(super) open spec fn new_post(at: Position, r: State) -> bool {
+pub(in crate::wal) open spec fn new_post(at: Position, r: State) -> bool {
     &&& r.units@.len() == 0
     &&& r.groups@.len() == 0
     &&& r.used == 0
@@ -474,12 +474,12 @@ pub(super) open spec fn new_post(at: Position, r: State) -> bool {
     &&& forall|sh: &Shape| shape_ok(sh) && at.block < sh.blocks ==> #[trigger] state_ok(&r, sh)
 }
 
-pub(super) open spec fn push_pre(st: &State, unit: Unit) -> bool {
+pub(in crate::wal) open spec fn push_pre(st: &State, unit: Unit) -> bool {
     st.used + unit.blocks <= u64::MAX
 }
 
 /// What `push` does: the unit is in the ring, and takes its blocks from those that were set aside.
-pub(super) open spec fn push_post(old: &State, st: &State, unit: Unit) -> bool {
+pub(in crate::wal) open spec fn push_post(old: &State, st: &State, unit: Unit) -> bool {
     &&& forall|sh: &Shape| #[trigger] takes(old, st, sh, unit.blocks as int)
     &&& counted(old) ==> counted(st)
     &&& st.units@ == old.units@.push(unit)
@@ -492,13 +492,13 @@ pub(super) open spec fn push_post(old: &State, st: &State, unit: Unit) -> bool {
 }
 
 /// The unit lies inside the ring, and `used` is no more than the ring.
-pub(super) open spec fn replayed_pre(st: &State, sh: &Shape, unit: Unit) -> bool {
+pub(in crate::wal) open spec fn replayed_pre(st: &State, sh: &Shape, unit: Unit) -> bool {
     st.used <= sh.blocks && after_pre(sh, &unit)
 }
 
 /// What `replayed` does: the unit is in the ring if the ring has room for it, and then the head is behind it and
 /// its last record is the last one of the log. Before the first append, this keeps `state_ok`.
-pub(super) open spec fn replayed_post(old: &State, st: &State, sh: &Shape, unit: Unit, crc: u32, r: bool) -> bool {
+pub(in crate::wal) open spec fn replayed_post(old: &State, st: &State, sh: &Shape, unit: Unit, crc: u32, r: bool) -> bool {
     &&& state_ok(old, sh) && old.groups@.len() == 0 ==> state_ok(st, sh)
     &&& r == (old.used + unit.blocks <= sh.blocks)
     &&& st.groups@ == old.groups@
@@ -514,19 +514,19 @@ pub(super) open spec fn replayed_post(old: &State, st: &State, sh: &Shape, unit:
 }
 
 /// `check_room` took the record, and an LSN is left for it.
-pub(super) open spec fn append_pre(st: &State, sh: &Shape, record: Vec<u8>) -> bool {
+pub(in crate::wal) open spec fn append_pre(st: &State, sh: &Shape, record: Vec<u8>) -> bool {
     &&& state_ok(st, sh)
     &&& room(st, sh, record@.len() as int)
     &&& st.next_lsn < u64::MAX
 }
 
 /// The contract of `append`: it keeps `state_ok`.
-pub(super) open spec fn append_post(old: &State, st: &State, sh: &Shape, record: Vec<u8>, r: Lsn) -> bool {
+pub(in crate::wal) open spec fn append_post(old: &State, st: &State, sh: &Shape, record: Vec<u8>, r: Lsn) -> bool {
     state_ok(st, sh) && appended(old, st, sh, record, r)
 }
 
 /// What `append` does: the record gets the next LSN and goes into the last group, or into a new one behind it.
-pub(super) open spec fn appended(old: &State, st: &State, sh: &Shape, record: Vec<u8>, r: Lsn) -> bool {
+pub(in crate::wal) open spec fn appended(old: &State, st: &State, sh: &Shape, record: Vec<u8>, r: Lsn) -> bool {
     let len = 4 + record@.len() as int;
     let n = old.groups@.len() as int;
     &&& r == old.next_lsn
@@ -548,12 +548,12 @@ pub(super) open spec fn appended(old: &State, st: &State, sh: &Shape, record: Ve
     }
 }
 
-pub(super) open spec fn next_group_pre(st: &State, sh: &Shape) -> bool {
+pub(in crate::wal) open spec fn next_group_pre(st: &State, sh: &Shape) -> bool {
     state_ok(st, sh) && st.groups@.len() > 0
 }
 
 /// The contract of `next_group`: it keeps `state_ok`, with the group out and twice the blocks of its unit set aside.
-pub(super) open spec fn next_group_post(old: &State, st: &State, sh: &Shape, r: (Group, u64, bool)) -> bool {
+pub(in crate::wal) open spec fn next_group_post(old: &State, st: &State, sh: &Shape, r: (Group, u64, bool)) -> bool {
     &&& kept(st, sh, 2 * r.1, r.0.records@.len() as int)
     &&& group_ok(sh, r.0)
     &&& r.0.first == st.head.lsn
@@ -561,7 +561,7 @@ pub(super) open spec fn next_group_post(old: &State, st: &State, sh: &Shape, r: 
 }
 
 /// What `next_group` does: the oldest group leaves the queue, and the answer says what its unit needs.
-pub(super) open spec fn group_taken(old: &State, st: &State, sh: &Shape, r: (Group, u64, bool)) -> bool {
+pub(in crate::wal) open spec fn group_taken(old: &State, st: &State, sh: &Shape, r: (Group, u64, bool)) -> bool {
     &&& r.0 == old.groups@[0]
     &&& st.groups@ == old.groups@.subrange(1, old.groups@.len() as int)
     &&& r.1 == unit(sh, r.0.bytes as int)
@@ -572,7 +572,7 @@ pub(super) open spec fn group_taken(old: &State, st: &State, sh: &Shape, r: (Gro
 }
 
 /// The head is in the ring, and `b` is a block.
-pub(super) open spec fn put_pad_pre(st: &State, sh: &Shape, b: &[u8]) -> bool {
+pub(in crate::wal) open spec fn put_pad_pre(st: &State, sh: &Shape, b: &[u8]) -> bool {
     &&& shape_ok(sh)
     &&& st.head.block < sh.blocks
     &&& 1 <= st.head.lsn
@@ -582,7 +582,7 @@ pub(super) open spec fn put_pad_pre(st: &State, sh: &Shape, b: &[u8]) -> bool {
 }
 
 /// What `put_pad` does: a pad unit takes the rest of the ring, the head is at block 0, and `b` holds its header.
-pub(super) open spec fn put_pad_post(old: &State, st: &State, sh: &Shape, id: u64, before: &[u8], b: &[u8]) -> bool {
+pub(in crate::wal) open spec fn put_pad_post(old: &State, st: &State, sh: &Shape, id: u64, before: &[u8], b: &[u8]) -> bool {
     let pad = Unit { at: old.head, blocks: (sh.blocks - old.head.block) as u64, last: (old.head.lsn - 1) as u64 };
     &&& takes(old, st, sh, pad.blocks as int)
     &&& st.units@ == old.units@.push(pad)
@@ -595,7 +595,7 @@ pub(super) open spec fn put_pad_post(old: &State, st: &State, sh: &Shape, id: u6
 }
 
 /// The unit lies inside the ring, `b` has room for it, and its numbers fit their fields.
-pub(super) open spec fn put_unit_pre(st: &State, sh: &Shape, b: &[u8], group: &Group, blocks: u64) -> bool {
+pub(in crate::wal) open spec fn put_unit_pre(st: &State, sh: &Shape, b: &[u8], group: &Group, blocks: u64) -> bool {
     &&& 0 < sh.blocks
     &&& st.head.block + blocks <= sh.blocks
     &&& st.used + blocks <= u64::MAX
@@ -609,7 +609,7 @@ pub(super) open spec fn put_unit_pre(st: &State, sh: &Shape, b: &[u8], group: &G
 
 /// What `put_unit` does: the unit of the group is in the ring at the old head, the head is behind it, and `b` holds
 /// the unit. If the blocks and the records of the group were the ones set aside, `state_ok` holds again.
-pub(super) open spec fn put_unit_post(
+pub(in crate::wal) open spec fn put_unit_post(
     old: &State,
     st: &State,
     sh: &Shape,
@@ -632,17 +632,17 @@ pub(super) open spec fn put_unit_post(
 }
 
 /// A place where a unit starts: the head, or one of the units in the ring.
-pub(super) open spec fn position_after_post(st: &State, r: Position) -> bool {
+pub(in crate::wal) open spec fn position_after_post(st: &State, r: Position) -> bool {
     r == st.head || exists|i: int| 0 <= i < st.units@.len() && r == (#[trigger] st.units@[i]).at
 }
 
 /// `used` is the blocks of the units in the ring.
-pub(super) open spec fn counted(st: &State) -> bool {
+pub(in crate::wal) open spec fn counted(st: &State) -> bool {
     st.used == total(st.units@, 0)
 }
 
 /// The loop of `release`: some units are gone from the front, and `used` is the blocks of the rest.
-pub(super) open spec fn releasing(old: &State, st: &State) -> bool {
+pub(in crate::wal) open spec fn releasing(old: &State, st: &State) -> bool {
     let i = old.units@.len() - st.units@.len();
     &&& 0 <= i <= old.units@.len()
     &&& forall|j: int| 0 <= j < st.units@.len() ==> st.units@[j] == old.units@[i + j]
@@ -653,12 +653,12 @@ pub(super) open spec fn releasing(old: &State, st: &State) -> bool {
 }
 
 /// Until `release` stops, each turn of its loop takes one unit.
-pub(super) open spec fn released(old: &State, st: &State, i: int) -> bool {
+pub(in crate::wal) open spec fn released(old: &State, st: &State, i: int) -> bool {
     st.units@.len() + i == old.units@.len()
 }
 
 /// The contract of `release`: it keeps `state_ok`, and no more blocks are in use than before.
-pub(super) open spec fn release_post(old: &State, st: &State) -> bool {
+pub(in crate::wal) open spec fn release_post(old: &State, st: &State) -> bool {
     &&& forall|sh: &Shape| state_ok(old, sh) ==> #[trigger] state_ok(st, sh)
     &&& st.used <= old.used
     &&& releasing(old, st)
@@ -697,7 +697,7 @@ proof fn total_of_one_more(a: Seq<Unit>, u: Unit, i: int)
 }
 
 /// Blocks that were set aside pay for the unit that `push` put into the ring.
-pub(super) proof fn push_keeps(old: &State, st: &State, unit: Unit)
+pub(in crate::wal) proof fn push_keeps(old: &State, st: &State, unit: Unit)
     requires
         st.units@ == old.units@.push(unit),
         st.used == old.used + unit.blocks,
@@ -794,7 +794,7 @@ proof fn unit_is_small(sh: &Shape, bytes: int)
     ;
 }
 
-pub(super) proof fn append_keeps(old: &State, st: &State, sh: &Shape, record: Vec<u8>, r: Lsn)
+pub(in crate::wal) proof fn append_keeps(old: &State, st: &State, sh: &Shape, record: Vec<u8>, r: Lsn)
     requires
         append_pre(old, sh, record),
         appended(old, st, sh, record, r),
@@ -817,7 +817,7 @@ pub(super) proof fn append_keeps(old: &State, st: &State, sh: &Shape, record: Ve
 }
 
 /// What `next_group` leaves: the group is out, with twice the blocks of its unit set aside.
-pub(super) proof fn next_group_keeps(old: &State, st: &State, sh: &Shape, r: (Group, u64, bool))
+pub(in crate::wal) proof fn next_group_keeps(old: &State, st: &State, sh: &Shape, r: (Group, u64, bool))
     requires
         next_group_pre(old, sh),
         group_taken(old, st, sh, r),
@@ -848,7 +848,7 @@ proof fn put_unit_is_ready(st: &State, sh: &Shape, b: &[u8], group: &Group, bloc
     taken_counts(group.records@, 0);
 }
 
-pub(super) proof fn release_keeps(old: &State, st: &State)
+pub(in crate::wal) proof fn release_keeps(old: &State, st: &State)
     requires
         counted(old),
         releasing(old, st),

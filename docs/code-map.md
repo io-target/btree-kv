@@ -37,8 +37,9 @@ against the source.
  src/io/trusted.rs             what the proofs trust about the crate `crc32c` and about `std` (feature `verify`)
  src/io/file.rs                FileDevice: a plain file, blocking; fill
  src/io/sim.rs                 SimDevice, SimClock, Executor, Rng: the test harness
- src/wal.rs                    Wal: the log ring
- src/wal/proof.rs              what Verus proves about the room rule, the ring and the unit check (feature `verify`)
+ src/wal.rs                    Wal: the log on a device
+ src/wal/ring.rs               the ring of the log, without a device: its sizes, its state, the bytes of a unit
+ src/wal/ring/proof.rs         what Verus proves about the room rule, the ring and the unit check (feature `verify`)
  src/wal/trusted.rs            what the proofs of `wal` trust about `std` (feature `verify`)
  src/wal/model/Wal.tla         a TLA+ model of the log ring; Wal.cfg says what TLC checks, Wal.mistakes which
                                mistakes it must report
@@ -93,7 +94,7 @@ it may name: [`architecture.md`](architecture.md) section 1.
  | Key-value engine        src/kv.rs                             |   knows the tree AND the log
  +-------------------------------+-------------------------------+
  | B+tree and page cache         | Write-ahead log               |   do not know each other
- | src/tree/*  (14 files)        | src/wal.rs                    |
+ | src/tree/*  (14 files)        | src/wal.rs, src/wal/ring.rs   |
  +-------------------------------+-------------------------------+
  | I/O foundation          src/io/*  (10 files)                  |   traits, simulator, file device
  +---------------------------------------------------------------+
@@ -167,8 +168,9 @@ And in `tree.rs`:
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `wal.rs` | 740 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
-| `wal/proof.rs` | 1040 | | What Verus proves about the methods of `State` and `Shape`: the room rule, `state_ok`, and the check of a unit |
+| `wal.rs` | 430 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
+| `wal/ring.rs` | 385 | `Shape`, `State`, `Unit`, `encode` | The bookkeeping of the ring, the check of a unit and its encoder. Nothing waits. Proved whole |
+| `wal/ring/proof.rs` | 1045 | | What Verus proves about the methods of `State` and `Shape`: the room rule, `state_ok`, and the check of a unit |
 | `wal/tests.rs` | 690 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
 
 ### 3.4 `kv`
@@ -208,7 +210,7 @@ the ones before.
 | 8 | The core that never waits | `tree/core.rs`, `core/scan.rs` | `Want`, `touch`, `apply`, `freeze`. No function awaits |
 | 9 | The async tree | `tree/tree.rs` | The loop: step, load on `Want`, step again |
 | 10 | Formats | `tree/batch.rs`, `delta.rs`, `meta.rs`, `alloc.rs`, `docs/disk-format.md` | What a batch, a delta page and a root slot look like in bytes |
-| 11 | The log | `wal.rs` | Units, the chain of checksums, `durable` |
+| 11 | The log | `wal.rs`, `wal/ring.rs` | Units, the chain of checksums, `durable` |
 | 12 | Commit, checkpoint, recovery | `kv.rs` again | `commit_with`, `checkpoint_now`, `open`: the order of writes |
 | 13 | Proof | `kv/tests.rs`, `tests/budget.rs` | Model tests, a crash at every write, allocation counts |
 | 14 | Real devices | `io/file.rs`, `uring.rs` | The same engine on a file and on io_uring |

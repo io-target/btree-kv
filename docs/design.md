@@ -3713,10 +3713,14 @@ Verus: they hold the `RefCell` and a generic device.
 
 | Part | Where |
 |---|---|
-| The functions, as they ship, each with one attribute line, and one on the constants `HDR` and `MAX_UNIT_BLOCKS` | `src/wal.rs` |
-| The contracts, the lemmas, and what Verus must know of the types | `src/wal/proof.rs` |
-| One line on the loops of `needed` and `release`, which names the invariant | `src/wal.rs`, behind `cfg(verus_only)`, as in section 43 |
-| One line that calls a lemma in `Shape::of`, `push`, `append`, `next_group` and `release`: a sum over a queue needs an induction | `src/wal.rs`, behind `cfg(feature = "verify")` |
+| The functions, as they ship, each with one attribute line, and one on the constants `HDR` and `MAX_UNIT_BLOCKS` | `src/wal/ring.rs` |
+| The contracts, the lemmas, and what Verus must know of the types | `src/wal/ring/proof.rs` |
+| One line on the loops of `needed` and `release`, which names the invariant | `src/wal/ring.rs`, behind `cfg(verus_only)`, as in section 43 |
+| One line that calls a lemma in `Shape::of`, `push`, `append`, `next_group` and `release`: a sum over a queue needs an induction | `src/wal/ring.rs`, behind `cfg(feature = "verify")` |
+
+Every function in `src/wal/ring.rs` has a contract, and `tests/proved.rs`
+keeps it so. `Wal`, in `src/wal.rs`, calls them, and itself sets only
+`writing`, `durable` and `failed`.
 
 What the proof trusts, besides what section 42 lists:
 
@@ -3789,8 +3793,8 @@ read. `check_unit` calls `check_header` on that read too, and takes the
 unit only if it covers the same `n` blocks. So the proof holds for both
 reads, and the number of bytes fits the buffer before it is used (#42).
 
-The contracts and the lemma are in `src/wal/proof.rs`, as in section 44.
-`check_unit` has one line in its body that calls the lemma.
+The contracts and the lemma are in `src/wal/ring/proof.rs`, as in section
+44. `check_unit` has one line in its body that calls the lemma.
 The proof trusts what sections 42 and 44 list for the operations used,
 `vstd`'s contracts for `from_le_bytes`, `checked_add` and `checked_sub`, and
 what `check_header_pre` and `check_unit_pre` ask of the caller:
@@ -3981,7 +3985,7 @@ they ship.
 | `encode_bits` | `decode_bits` | `Some`, with the bits and the next page, if the page is named by its address and the checksum that `encode_bits` returned | `a_chain_page_round_trips`, there too |
 | `Layout::of`, `superblock` | `superblock_whole`, `read_superblock` | The same layout | `a_superblock_round_trips` in `src/kv/proof.rs` |
 | `encode_meta` | `decode_meta` | The same LSN and replay position | `a_meta_round_trips`, there too |
-| `wal::encode` | `Shape::check_header` | The block count of the unit, for a pad unit and for a unit of records | `a_pad_header_passes`, `a_unit_header_passes` in `src/wal/proof.rs` |
+| `wal::encode` | `Shape::check_header` | The block count of the unit, for a pad unit and for a unit of records | `a_pad_header_passes`, `a_unit_header_passes` in `src/wal/ring/proof.rs` |
 | `put`, `del`, `del_range` | `decode`, `next_op` | The payload, the operations the batch had before, then these three in order | `put_del_del_range_come_back` in `src/tree/batch/proof.rs` |
 
 An encoder writes each number with `put_u32` or `put_u64`, the other side
