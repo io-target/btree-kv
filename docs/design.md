@@ -3693,6 +3693,8 @@ that change the ring or the waiting groups.
 | It is `TooLarge` or `Full` exactly when | The first, or only the second, does not hold. No other error comes back |
 | `needed` | Is that worst case: twice the blocks of each waiting unit |
 | A new state has `state_ok`, and every step keeps it | See the next table |
+| `position_after(lsn)` | Gives the place of the first unit whose last LSN is after `lsn`, or the head if there is none. No record after `lsn` is skipped that the ring still has |
+| `release(pos)` | Gives back the units before the first one that starts at `pos`, and no other. If none starts there, all |
 | The worst case is enough | A write takes at most the blocks that `needed` counted for its group, a pad unit included, wherever the head is |
 | Always | No overflow, no division by zero, no index out of range |
 
@@ -3701,6 +3703,7 @@ that change the ring or the waiting groups.
 | `state_ok` says | |
 |---|---|
 | The ring | The head is a block of it, and `used` is the sum of the blocks of its units |
+| The chain | Each unit has a block and lies inside the ring, and its LSNs go on from the unit before it. The next unit starts at the block where it ends, or at block 0 if that is the end of the ring. The head is behind the last unit |
 | The room | `used` and the worst case for the waiting groups are no more than the blocks of the ring |
 | Each waiting group | It has a record, counts the bytes that its records take, and is no larger than a unit |
 | The LSNs | The waiting groups hold those from the head up to `next_lsn`, in order and with no gap |
@@ -3720,12 +3723,12 @@ for the unit.
 | Method | Its contract says |
 |---|---|
 | `State::new` | `state_ok`, for a head inside the ring |
-| `State::replayed` | It keeps `state_ok`, as long as nothing waits. The unit goes in exactly when the ring has room for it |
+| `State::replayed` | It keeps `state_ok`, as long as nothing waits. The unit, which starts at the head, goes in exactly when the ring has room for it |
 | `State::append` | It keeps `state_ok`, for a record that `check_room` took |
 | `State::next_group`, `put_pad`, `put_unit` | The steps above |
-| `State::push` | Its unit takes its blocks from those set aside |
-| `State::release` | It keeps `state_ok`, and `used` does not grow |
-| `State::position_after` | It changes nothing, and gives the head or the place of a unit in the ring |
+| `State::push` | Its unit is the last one in the ring, and `used` counts its blocks. The head has moved before, so its callers prove the chain |
+| `State::release` | It keeps `state_ok`, `used` does not grow, and it stops as said above |
+| `State::position_after` | It changes nothing, and gives the place said above |
 | `Shape::of` | The sizes are `shape_ok`: blocks of 512 bytes or more, at most 64 in a unit |
 
 `append` asks `check_room` first and has no other way to fail. So after an
@@ -3736,8 +3739,9 @@ Verus: they hold the `RefCell` and a generic device.
 | Part | Where |
 |---|---|
 | The functions, as they ship, each with one attribute line, and one on the constants `HDR` and `MAX_UNIT_BLOCKS` | `src/wal/ring.rs` |
+| One attribute line on `Position`, so that the proof can say what `==` means there. Verus checks the derived `eq` against that | `src/wal.rs` |
 | The contracts, the lemmas, and what Verus must know of the types | `src/wal/ring/proof.rs` |
-| One line on the loops of `needed` and `release`, which names the invariant | `src/wal/ring.rs`, behind `cfg(verus_only)`, as in section 43 |
+| One line on the loops of `needed`, `position_after` and `release`, which names the invariant | `src/wal/ring.rs`, behind `cfg(verus_only)`, as in section 43 |
 | One line that calls a lemma in `Shape::of`, `push`, `append`, `next_group` and `release`: a sum over a queue needs an induction | `src/wal/ring.rs`, behind `cfg(feature = "verify")` |
 
 Every function in `src/wal/ring.rs` has a contract, and `tests/proved.rs`
@@ -3765,19 +3769,36 @@ does not check them:
 | An LSN is left for each record, and `written` does not overflow | A checkpoint refuses an LSN above 2^63 (section 48), and no device lives for 2^64 blocks |
 | No other code changes the ring or the groups | The other fields, `durable`, `writing`, `failed` and `written`, are not in `state_ok` |
 
-Not proved: that `position_after` gives the unit that holds the next record,
-and that `release` stops at the position it is given. The tests of `wal`
-cover both.
+A checkpoint calls `position_after`, writes its root slot, and then calls
+`release` with that position. That `release` gives back exactly the units before
+it follows from the chain: no two units start at the same block. Only the head
+can be at the block of a unit, the oldest one, when the ring is full:
+
+| The ring is full, and | `release(head)` |
+|---|---|
+| A unit in it holds a record | Gives back all units: the LSN of the head is a later one |
+| No unit in it holds a record, and the checksum in the head is the one in the oldest unit's place | Gives back nothing: the two places are the same |
+
+The log never writes the second state: only a pad unit has no record, it goes
+only where a unit does not fit, and at block 0 every unit fits. Only bytes that
+something else made can bring a replay there, such as a pad unit at block 0 over
+the whole ring, or a ring full of units with no record and no pad flag.
+
+The chain here is of blocks and LSNs. The checksums that join the units on the
+device are not in it, because a unit in memory does not keep its own.
 
 The functions `a_replay_keeps_state_ok`, `an_append_keeps_state_ok`,
 `a_write_keeps_state_ok` and `a_release_keeps_state_ok` in the proof file
-call the methods in these orders. The test
+call the methods in these orders, and `a_position_skips_no_record` calls
+`position_after`. The test
 `the_worst_case_always_fits_into_the_ring` looks at the same state after
 random steps of a whole log.
 
 Test: a wrong body is refused, as in section 42: a pad one block larger,
 a `release` that leaves `used` as it is, or an `append` that does not count
-the bytes.
+the bytes. So is a `position_after` with `>=` for `>` or that always gives the
+head, and a `release` that never stops, stops at once, or compares only the
+block.
 
 ## 45. Verus: a proof of the unit check of the log
 
@@ -3824,7 +3845,7 @@ what `check_header_pre` and `check_unit_pre` ask of the caller:
 | Asked of the caller | Why it holds |
 |---|---|
 | `shape_ok`: blocks of 512 bytes or more, so that a block holds the header, and at most 64 of them in a unit | `Shape::of` makes it so, which is proved (section 44) |
-| `b` is a whole block, and for `check_unit` all the blocks of the unit | `read_unit` allocates them, and relies on the device to give back a buffer of that length |
+| `b` is a whole block, and for `check_unit` all the blocks of the unit, unless it is a pad | `read_unit` allocates them, and relies on the device to give back a buffer of that length |
 | `at.block < blocks` | The first position comes from the root slot, that is, from the device. `read_unit` reads the block at `at.block` first, and a device refuses a block past its end |
 
 Test: a wrong body is refused. Without `blocks <= to_end`, or without the

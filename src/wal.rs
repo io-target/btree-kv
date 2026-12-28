@@ -74,6 +74,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// A place in the log where replay can start: the start of a unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 pub struct Position {
     /// The block where the unit starts.
     pub block: u64,

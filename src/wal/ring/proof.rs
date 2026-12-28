@@ -1,8 +1,10 @@
 //! What Verus proves about the log: the check of a unit's header, [`Shape::check_header`](super::Shape::check_header),
 //! and of a whole unit, [`Shape::check_unit`](super::Shape::check_unit); the room rule,
 //! [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room); and that every step of
-//! the bookkeeping keeps [`state_ok`]. Only the feature `verify` compiles this file, and only
-//! `cargo verus verify --features verify` reads the contracts: a plain build erases them.
+//! the bookkeeping keeps [`state_ok`], which says that the units are a chain; and which unit
+//! [`State::position_after`](super::State::position_after) and [`State::release`](super::State::release) pick. Only
+//! the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts: a
+//! plain build erases them.
 
 use super::{Error, Group, Lsn, Position, Result, Shape, State, Unit};
 use crate::io::Geometry;
@@ -15,9 +17,18 @@ verus! {
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExError(Error);
 
-#[verifier::external_type_specification]
-#[expect(dead_code, reason = "only Verus reads it")]
-pub struct ExPosition(Position);
+/// What `==` says of two positions: all three fields are the same. Verus checks the derived `eq` against it.
+/// Stable Rust, which only checks that this file compiles, has no `vstd::std_specs`.
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::PartialEqSpecImpl for Position {
+    open spec fn obeys_eq_spec() -> bool {
+        true
+    }
+
+    open spec fn eq_spec(&self, other: &Position) -> bool {
+        *self == *other
+    }
+}
 
 #[verifier::external_type_specification]
 #[expect(dead_code, reason = "only Verus reads it")]
@@ -260,10 +271,10 @@ pub(in crate::wal) open spec fn after_post(sh: &Shape, unit: &Unit, crc: u32, r:
     &&& r.prev_crc == crc
 }
 
-/// `b` holds the `blocks` blocks that were read.
+/// `b` holds the `blocks` blocks of the unit, or of a pad unit at least the first: no more of it is read.
 pub(in crate::wal) open spec fn check_unit_pre(sh: &Shape, b: &[u8], at: Position, blocks: u64) -> bool {
     &&& check_header_pre(sh, b, at)
-    &&& b.len() >= blocks * sh.bs
+    &&& u32_in(b, 36) & super::PAD == 0 ==> b.len() >= blocks * sh.bs
 }
 
 /// A unit that `check_unit` returns is the one that the header states: it lies inside the ring, and its last LSN
@@ -313,6 +324,27 @@ pub(in crate::wal) open spec fn lsns(groups: Seq<Group>, from: int, to: int) -> 
         0 < i < groups.len() ==> (#[trigger] groups[i]).first == groups[i - 1].first + groups[i - 1].records@.len()
 }
 
+/// Unit `u` is a unit of the ring, and `next` is the place right behind it: `u` has a block and lies inside the ring,
+/// it holds the records from `u.at.lsn` up to `u.last` (none, if `u.last` is one less: a pad unit), and the next unit
+/// starts at the block behind it, or at block 0 if that is the end of the ring, with the next LSN.
+pub(in crate::wal) open spec fn linked(sh: &Shape, u: Unit, next: Position) -> bool {
+    &&& 1 <= u.blocks
+    &&& u.at.block + u.blocks <= sh.blocks
+    &&& 1 <= u.at.lsn <= u.last + 1
+    &&& next.block == (u.at.block + u.blocks) % sh.blocks as int
+    &&& next.lsn == u.last + 1
+}
+
+/// Where unit number `i` starts. For the number of units, that is the head: the next unit goes there.
+pub(in crate::wal) open spec fn start(units: Seq<Unit>, head: Position, i: int) -> Position {
+    if 0 <= i < units.len() { units[i].at } else { head }
+}
+
+/// The units are a chain: each one starts where the one before it ends, and the head is behind the last one.
+pub(in crate::wal) open spec fn chain(sh: &Shape, units: Seq<Unit>, head: Position) -> bool {
+    forall|i: int| 0 <= i < units.len() ==> linked(sh, #[trigger] units[i], start(units, head, i + 1))
+}
+
 /// What the log keeps true while a group is out for writing: `blocks` blocks are set aside for it, and it has
 /// `records` records. With no group out, both are 0: see `state_ok`.
 pub(in crate::wal) open spec fn kept(st: &State, sh: &Shape, blocks: int, records: int) -> bool {
@@ -320,6 +352,7 @@ pub(in crate::wal) open spec fn kept(st: &State, sh: &Shape, blocks: int, record
     &&& st.head.block < sh.blocks
     &&& 1 <= st.head.lsn
     &&& counted(st)
+    &&& chain(sh, st.units@, st.head)
     &&& st.used + blocks + worst(sh, st.groups@, 0) <= sh.blocks
     &&& forall|i: int| 0 <= i < st.groups@.len() ==> group_ok(sh, #[trigger] st.groups@[i])
     &&& lsns(st.groups@, st.head.lsn + records, st.next_lsn as int)
@@ -331,9 +364,9 @@ pub(in crate::wal) open spec fn takes(old: &State, st: &State, sh: &Shape, n: in
         kept(old, sh, blocks, records) && n <= blocks ==> kept(st, sh, blocks - n, records)
 }
 
-/// What the log keeps true: the head is in the ring, `used` is the blocks of the units in the ring, and with the
-/// worst case for the waiting groups it fits the ring. Each group is as `group_ok` says, and the groups hold the LSNs
-/// from the head on.
+/// What the log keeps true: the head is in the ring, the units are a `chain` that ends at it, `used` is their blocks,
+/// and with the worst case for the waiting groups it fits the ring. Each group is as `group_ok` says, and the groups
+/// hold the LSNs from the head on.
 pub(in crate::wal) open spec fn state_ok(st: &State, sh: &Shape) -> bool {
     kept(st, sh, 0, 0)
 }
@@ -478,9 +511,9 @@ pub(in crate::wal) open spec fn push_pre(st: &State, unit: Unit) -> bool {
     st.used + unit.blocks <= u64::MAX
 }
 
-/// What `push` does: the unit is in the ring, and takes its blocks from those that were set aside.
+/// What `push` does: the unit is the last one in the ring, and its blocks are counted. The head is already behind it,
+/// so the units are a chain again only now: the callers of `push` prove that.
 pub(in crate::wal) open spec fn push_post(old: &State, st: &State, unit: Unit) -> bool {
-    &&& forall|sh: &Shape| #[trigger] takes(old, st, sh, unit.blocks as int)
     &&& counted(old) ==> counted(st)
     &&& st.units@ == old.units@.push(unit)
     &&& st.used == old.used + unit.blocks
@@ -491,9 +524,13 @@ pub(in crate::wal) open spec fn push_post(old: &State, st: &State, unit: Unit) -
     &&& st.written == old.written
 }
 
-/// The unit lies inside the ring, and `used` is no more than the ring.
+/// The unit starts at the head, has a block and lies inside the ring, and `used` is no more than the ring.
 pub(in crate::wal) open spec fn replayed_pre(st: &State, sh: &Shape, unit: Unit) -> bool {
-    st.used <= sh.blocks && after_pre(sh, &unit)
+    &&& st.used <= sh.blocks
+    &&& after_pre(sh, &unit)
+    &&& unit.at == st.head
+    &&& 1 <= unit.blocks
+    &&& unit.at.lsn <= unit.last + 1
 }
 
 /// What `replayed` does: the unit is in the ring if the ring has room for it, and then the head is behind it and
@@ -597,6 +634,7 @@ pub(in crate::wal) open spec fn put_pad_post(old: &State, st: &State, sh: &Shape
 /// The unit lies inside the ring, `b` has room for it, and its numbers fit their fields.
 pub(in crate::wal) open spec fn put_unit_pre(st: &State, sh: &Shape, b: &[u8], group: &Group, blocks: u64) -> bool {
     &&& 0 < sh.blocks
+    &&& 1 <= blocks
     &&& st.head.block + blocks <= sh.blocks
     &&& st.used + blocks <= u64::MAX
     &&& st.written + blocks <= u64::MAX
@@ -631,9 +669,26 @@ pub(in crate::wal) open spec fn put_unit_post(
     &&& encoded(id, before, b, &r, 0, group.records@, st.head.prev_crc)
 }
 
-/// A place where a unit starts: the head, or one of the units in the ring.
-pub(in crate::wal) open spec fn position_after_post(st: &State, r: Position) -> bool {
-    r == st.head || exists|i: int| 0 <= i < st.units@.len() && r == (#[trigger] st.units@[i]).at
+/// The number of the first unit, from number `i` on, whose `last` is after `lsn`; the number of units if there is none.
+pub(in crate::wal) open spec fn later(units: Seq<Unit>, lsn: Lsn, i: int) -> int
+    decreases units.len() - i,
+{
+    if 0 <= i < units.len() && units[i].last <= lsn {
+        later(units, lsn, i + 1)
+    } else {
+        i
+    }
+}
+
+/// The loop of `position_after`: the unit it looks for is not before number `i`.
+pub(in crate::wal) open spec fn passed(st: &State, lsn: Lsn, i: int) -> bool {
+    later(st.units@, lsn, i) == later(st.units@, lsn, 0)
+}
+
+/// The contract of `position_after`: the place of the first unit whose `last` is after `lsn`, or the head if the
+/// ring has no such unit.
+pub(in crate::wal) open spec fn position_after_post(st: &State, lsn: Lsn, r: Position) -> bool {
+    r == start(st.units@, st.head, later(st.units@, lsn, 0))
 }
 
 /// `used` is the blocks of the units in the ring.
@@ -641,10 +696,12 @@ pub(in crate::wal) open spec fn counted(st: &State) -> bool {
     st.used == total(st.units@, 0)
 }
 
-/// The loop of `release`: some units are gone from the front, and `used` is the blocks of the rest.
-pub(in crate::wal) open spec fn releasing(old: &State, st: &State) -> bool {
+/// The loop of `release`: some units are gone from the front, none of them starts at `pos`, and `used` is the blocks of
+/// the rest.
+pub(in crate::wal) open spec fn releasing(old: &State, st: &State, pos: Position) -> bool {
     let i = old.units@.len() - st.units@.len();
     &&& 0 <= i <= old.units@.len()
+    &&& forall|j: int| 0 <= j < i ==> (#[trigger] old.units@[j]).at != pos
     &&& forall|j: int| 0 <= j < st.units@.len() ==> st.units@[j] == old.units@[i + j]
     &&& st.used == total(old.units@, i)
     &&& st.head == old.head
@@ -657,11 +714,18 @@ pub(in crate::wal) open spec fn released(old: &State, st: &State, i: int) -> boo
     st.units@.len() + i == old.units@.len()
 }
 
-/// The contract of `release`: it keeps `state_ok`, and no more blocks are in use than before.
-pub(in crate::wal) open spec fn release_post(old: &State, st: &State) -> bool {
+/// The contract of `release`: the units before the first one that starts at `pos` are gone, or all if none does. It
+/// keeps `state_ok`, and no more blocks are in use than before.
+pub(in crate::wal) open spec fn release_post(old: &State, st: &State, pos: Position) -> bool {
     &&& forall|sh: &Shape| state_ok(old, sh) ==> #[trigger] state_ok(st, sh)
     &&& st.used <= old.used
-    &&& releasing(old, st)
+    &&& releasing(old, st, pos)
+    &&& stopped(st, pos)
+}
+
+/// Where `release` stops: the oldest unit left starts at `pos`, or no unit is left.
+pub(in crate::wal) open spec fn stopped(st: &State, pos: Position) -> bool {
+    st.units@.len() > 0 ==> st.units@[0].at == pos
 }
 
 // ------------------------------------------------------------ why each step keeps `state_ok`
@@ -696,7 +760,7 @@ proof fn total_of_one_more(a: Seq<Unit>, u: Unit, i: int)
     }
 }
 
-/// Blocks that were set aside pay for the unit that `push` put into the ring.
+/// `used` is still the blocks of the units, with the one that `push` put into the ring.
 pub(in crate::wal) proof fn push_keeps(old: &State, st: &State, unit: Unit)
     requires
         st.units@ == old.units@.push(unit),
@@ -705,7 +769,6 @@ pub(in crate::wal) proof fn push_keeps(old: &State, st: &State, unit: Unit)
         st.groups@ == old.groups@,
         st.next_lsn == old.next_lsn,
     ensures
-        forall|sh: &Shape| #[trigger] takes(old, st, sh, unit.blocks as int),
         counted(old) ==> counted(st),
 {
     total_of_one_more(old.units@, unit, 0);
@@ -848,12 +911,13 @@ proof fn put_unit_is_ready(st: &State, sh: &Shape, b: &[u8], group: &Group, bloc
     taken_counts(group.records@, 0);
 }
 
-pub(in crate::wal) proof fn release_keeps(old: &State, st: &State)
+pub(in crate::wal) proof fn release_keeps(old: &State, st: &State, pos: Position)
     requires
         counted(old),
-        releasing(old, st),
+        releasing(old, st, pos),
+        stopped(st, pos),
     ensures
-        release_post(old, st),
+        release_post(old, st, pos),
 {
     let i = old.units@.len() - st.units@.len();
     total_of_rest(old.units@, st.units@, i, 0);
@@ -870,6 +934,71 @@ proof fn total_from(a: Seq<Unit>, j: int, i: int)
 {
     if j < i {
         total_from(a, j + 1, i);
+    }
+}
+
+/// `later` gives the first unit whose `last` is after `lsn`: that of each unit before it is not.
+proof fn later_is_first(units: Seq<Unit>, lsn: Lsn, i: int)
+    requires
+        0 <= i <= units.len(),
+    ensures
+        i <= later(units, lsn, i) <= units.len(),
+        forall|j: int| i <= j < later(units, lsn, i) ==> (#[trigger] units[j]).last <= lsn,
+        later(units, lsn, i) < units.len() ==> units[later(units, lsn, i)].last > lsn,
+    decreases units.len() - i,
+{
+    if i < units.len() && units[i].last <= lsn {
+        later_is_first(units, lsn, i + 1);
+    }
+}
+
+/// Number `j` of a chain starts as many blocks behind number `i` as the units from `i` up to `j` have, round the ring.
+proof fn blocks_between(sh: &Shape, units: Seq<Unit>, head: Position, i: int, j: int)
+    requires
+        chain(sh, units, head),
+        head.block < sh.blocks,
+        0 <= i <= j <= units.len(),
+    ensures
+        start(units, head, j).block == (start(units, head, i).block + total(units, i) - total(units, j)) % sh.blocks as int,
+    decreases j - i,
+{
+    let n = sh.blocks as int;
+    if i < j {
+        blocks_between(sh, units, head, i + 1, j);
+        let rest = total(units, i + 1) - total(units, j);
+        vstd::arithmetic::div_mod::lemma_add_mod_noop_right(rest, units[i].at.block + units[i].blocks, n);
+    } else if j < units.len() {
+        vstd::arithmetic::div_mod::lemma_small_mod(units[j].at.block as nat, n as nat);
+    } else {
+        vstd::arithmetic::div_mod::lemma_small_mod(head.block as nat, n as nat);
+    }
+}
+
+/// Two places of the chain are at the same block only if they are the oldest unit and the head, and the ring is
+/// full. So no two units start at the same position.
+proof fn one_start(st: &State, sh: &Shape, i: int, j: int)
+    requires
+        state_ok(st, sh),
+        0 <= i < j <= st.units@.len(),
+        start(st.units@, st.head, i).block == start(st.units@, st.head, j).block,
+    ensures
+        i == 0,
+        j == st.units@.len(),
+        st.used == sh.blocks,
+{
+    let (units, n) = (st.units@, sh.blocks as int);
+    let b = units[i].at.block as int;
+    let between = total(units, i) - total(units, j);
+    blocks_between(sh, units, st.head, i, j);
+    total_from(units, 0, i);
+    total_from(units, i + 1, j);
+    // 1 <= between <= n, and it is a multiple of n
+    let q: int = if b + between < n { 0 } else { 1 };
+    if between < n {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(b + between, n, q, b + between - q * n);
+    }
+    if 0 < i {
+        total_from(units, 1, i);
     }
 }
 
@@ -901,9 +1030,15 @@ fn check_unit_keeps_its_contract(sh: &Shape, id: u64, b: &[u8], at: Position, bl
     requires
         check_unit_pre(sh, b, at, blocks),
     ensures
-        r matches Some(u) ==> after_pre(sh, &u) && u.at == at,
+        r matches Some(u) ==> after_pre(sh, &u) && u.at == at && 1 <= u.blocks && u.at.lsn <= u.last + 1,
 {
-    sh.check_unit(id, b, at, blocks)
+    let r = sh.check_unit(id, b, at, blocks);
+    proof {
+        if r.is_some() {
+            header_is_enough(sh, id, b, at, blocks);
+        }
+    }
+    r
 }
 
 #[expect(dead_code, reason = "only Verus reads it")]
@@ -929,14 +1064,16 @@ fn check_room_keeps_its_contract(st: &State, sh: &Shape, len: usize) -> (r: Resu
     st.check_room(sh, len)
 }
 
-/// A new log, then units from a replay: `state_ok` holds from the start. `Wal::with` and `Wal::open` make these
-/// calls, with units that `check_unit` returned.
+/// A new log, then a unit from a replay, as `Wal::with` and `Wal::open` do it: `check_unit` reads the unit at the
+/// head, and `replayed` puts it into the ring. `state_ok` holds from the start.
 #[expect(dead_code, reason = "only Verus reads it")]
-fn a_replay_keeps_state_ok(geo: Geometry, at: Position, unit: Unit, crc: u32) -> (r: Option<(Shape, State, bool)>)
+fn a_replay_keeps_state_ok(geo: Geometry, id: u64, at: Position, b: &[u8], blocks: u64) -> (r: Option<(Shape, State, bool)>)
     requires
         of_pre(geo),
         new_pre(at),
         at.block < geo.blocks,
+        b.len() >= geo.block_size,
+        u32_in(b, 36) & super::PAD == 0 ==> b.len() >= blocks * geo.block_size,
     ensures
         r matches Some((sh, st, _)) ==> state_ok(&st, &sh),
 {
@@ -945,8 +1082,9 @@ fn a_replay_keeps_state_ok(geo: Geometry, at: Position, unit: Unit, crc: u32) ->
     };
     let mut st = State::new(at);
     let mut fits = false;
-    if unit.at.block < sh.blocks && unit.blocks <= sh.blocks - unit.at.block && unit.last < u64::MAX {
-        fits = st.replayed(&sh, unit, crc);
+    if let Some(unit) = sh.check_unit(id, b, st.head, blocks) {
+        proof { header_is_enough(&sh, id, b, at, blocks); }
+        fits = st.replayed(&sh, unit, super::u32_at(b, 0));
     }
     Some((sh, st, fits))
 }
@@ -998,6 +1136,28 @@ fn a_write_keeps_state_ok(st: &mut State, sh: &Shape, id: u64, pad: &mut [u8], b
     st.put_unit(sh, id, b, &group, blocks)
 }
 
+/// The position after `lsn` skips no record: it is the oldest unit, or replay from it starts at `lsn + 1` or before.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn a_position_skips_no_record(st: &State, sh: &Shape, lsn: Lsn) -> (r: Position)
+    requires
+        state_ok(st, sh),
+    ensures
+        r.lsn <= lsn + 1 || r == start(st.units@, st.head, 0),
+{
+    proof {
+        let i = later(st.units@, lsn, 0);
+        later_is_first(st.units@, lsn, 0);
+        if 0 < i {
+            assert(linked(sh, st.units@[i - 1], start(st.units@, st.head, i)));
+        }
+    }
+    st.position_after(lsn)
+}
+
+/// What a checkpoint does with the log: the position after `lsn`, then a release up to it. Units that are written
+/// between the two go behind the others; here there are none. `state_ok` still holds, no unit with a record after `lsn`
+/// is given up, and all units before the first of them are. One state is left out: a full ring whose oldest unit has
+/// the position of the head. Then no unit holds a record, and all stay.
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
 fn a_release_keeps_state_ok(st: &mut State, sh: &Shape, lsn: Lsn)
     requires
@@ -1005,9 +1165,19 @@ fn a_release_keeps_state_ok(st: &mut State, sh: &Shape, lsn: Lsn)
     ensures
         state_ok(final(st), sh),
         final(st).used <= old(st).used,
+        final(st).units@.len() >= old(st).units@.len() - later(old(st).units@, lsn, 0),
+        old(st).used < sh.blocks || old(st).units@[0].at != old(st).head ==> final(st).units@.len() == old(st).units@.len()
+            - later(old(st).units@, lsn, 0),
 {
     let pos = st.position_after(lsn);
     st.release(pos);
+    proof {
+        let (i, k) = (later(old(st).units@, lsn, 0), old(st).units@.len() - st.units@.len());
+        later_is_first(old(st).units@, lsn, 0);
+        if k < i {
+            one_start(old(st), sh, k, i);
+        }
+    }
 }
 
 /// A pad unit that was written passes `check_header` with the rest of the ring, which is its block count.

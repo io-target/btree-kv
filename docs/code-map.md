@@ -169,8 +169,8 @@ And in `tree.rs`:
 | File | Lines | Key items | Notes |
 |---|---|---|---|
 | `wal.rs` | 430 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
-| `wal/ring.rs` | 385 | `Shape`, `State`, `Unit`, `encode` | The bookkeeping of the ring, the check of a unit and its encoder. Nothing waits. Proved whole |
-| `wal/ring/proof.rs` | 1045 | | What Verus proves about the methods of `State` and `Shape`: the room rule, `state_ok`, and the check of a unit |
+| `wal/ring.rs` | 386 | `Shape`, `State`, `Unit`, `encode` | The bookkeeping of the ring, the check of a unit and its encoder. Nothing waits. Proved whole |
+| `wal/ring/proof.rs` | 1215 | | What Verus proves about the methods of `State` and `Shape`: the room rule, `state_ok` with the chain of units, which unit `position_after` and `release` pick, and the check of a unit |
 | `wal/tests.rs` | 690 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
 
 ### 3.4 `kv`
