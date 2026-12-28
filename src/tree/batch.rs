@@ -64,7 +64,9 @@ pub struct Batch {
     max: usize,
 }
 
+#[cfg_attr(feature = "verify", verus_verify)]
 impl Default for Batch {
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::new_post(&[], r)))]
     fn default() -> Self {
         Batch::new()
     }
@@ -72,6 +74,7 @@ impl Default for Batch {
 
 #[cfg_attr(feature = "verify", verus_verify)]
 impl Batch {
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::new_post(&[], r)))]
     pub fn new() -> Batch {
         Batch::with_payload(&[])
     }
@@ -123,10 +126,12 @@ impl Batch {
     }
 
     /// Forget the operations and keep the payload, so the buffer can be used again.
+    #[cfg_attr(feature = "verify", verus_spec(ensures proof::clear_post(old(self), final(self))))]
     pub fn clear(&mut self) {
         self.buf.truncate(self.ops_at);
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::is_empty_post(self, r)))]
     pub fn is_empty(&self) -> bool {
         self.buf.len() == self.ops_at
     }
@@ -138,12 +143,13 @@ impl Batch {
     }
 
     /// The whole batch as its buffer, with no copy.
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::into_bytes_post(self, r)))]
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.buf
     }
 
     /// The operations, in the order they were added. `Err`: the batch is too large for its lengths to be right.
-    #[cfg_attr(feature = "verify", verus_verify(external))]
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::ops_pre(self) ensures proof::ops_post(self, r)))]
     pub(crate) fn ops(&self) -> Result<Ops<'_>> {
         if self.buf.len() > self.max {
             return Err(Error::BatchTooLarge);
@@ -201,14 +207,18 @@ fn next_op<'a>(b: &mut &'a [u8]) -> Option<Op<'a>> {
     }
 }
 
+#[cfg_attr(feature = "verify", verus_verify)]
 impl<'a> Iterator for Ops<'a> {
     type Item = Op<'a>;
 
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::next_post(old(self), final(self), r)))]
     fn next(&mut self) -> Option<Op<'a>> {
         if self.0.is_empty() {
             return None;
         }
         // the bytes were written by `Batch` or checked by `decode`
+        #[cfg(feature = "verify")]
+        proof!(use_type_invariant(&*self); proof::one_op_reads(self.0@););
         let mut rest = self.0;
         let op = next_op(&mut rest);
         debug_assert!(op.is_some(), "a batch that was not checked");
