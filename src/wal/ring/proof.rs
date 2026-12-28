@@ -1,5 +1,6 @@
 //! What Verus proves about the log: the check of a unit's header, [`Shape::check_header`](super::Shape::check_header),
-//! and of a whole unit, [`Shape::check_unit`](super::Shape::check_unit); the room rule,
+//! and of a whole unit, [`Shape::check_unit`](super::Shape::check_unit), which accepts what
+//! [`encode`](super::encode) wrote; the room rule,
 //! [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room); and that every step of
 //! the bookkeeping keeps [`state_ok`], which says that the units are a chain; and which unit
 //! [`State::position_after`](super::State::position_after) and [`State::release`](super::State::release) pick. Only
@@ -144,6 +145,19 @@ pub(in crate::wal) open spec fn taken(records: Seq<Vec<u8>>, i: int) -> nat
     }
 }
 
+/// Where record `i` starts in a unit: behind the header and the records before it.
+pub(in crate::wal) open spec fn place(records: Seq<Vec<u8>>, i: int) -> int {
+    super::HDR + taken(records, 0) - taken(records, i)
+}
+
+/// Record `i` is in `b` at its place: its length in four bytes, then its bytes.
+pub(in crate::wal) open spec fn lies(b: &[u8], records: Seq<Vec<u8>>, i: int) -> bool {
+    let at = place(records, i);
+    &&& super::HDR <= at
+    &&& u32_in(b, at) == records[i].len()
+    &&& b@.subrange(at + 4, at + 4 + records[i].len()) =~= records[i]@
+}
+
 /// What `encode` needs: room for the header and the records, and counts that fit their fields.
 pub(in crate::wal) open spec fn encode_pre(b: &[u8], records: &[Vec<u8>]) -> bool {
     &&& super::HDR + taken(records@, 0) <= b.len()
@@ -156,10 +170,12 @@ pub(in crate::wal) open spec fn encoding(before: &[u8], b: &[u8], records: &[Vec
     &&& encode_pre(before, records)
     &&& b.len() == before.len()
     &&& at + taken(records@, i) == super::HDR + taken(records@, 0)
+    &&& super::HDR <= at
+    &&& forall|j: int| 0 <= j < i ==> lies(b, records@, j) && #[trigger] place(records@, j) + 4 + records@[j].len() <= at
 }
 
-/// The contract of `encode`: the header says what was written, and the checksum that is returned is in it and is
-/// the one of the header and the records.
+/// The contract of `encode`: the header says what was written, each record lies at its place, and the checksum that
+/// is returned is in the header and is the one of the header and the records.
 pub(in crate::wal) open spec fn encode_post(
     id: u64,
     before: &[u8],
@@ -170,6 +186,11 @@ pub(in crate::wal) open spec fn encode_post(
     r: u32,
 ) -> bool {
     encoded(id, before, b, unit, flags, records@, r)
+}
+
+/// The checksum in the unit in `b` is the one of its header and its records.
+pub(in crate::wal) open spec fn sealed(b: &[u8]) -> bool {
+    u32_in(b, 0) == crate::io::trusted::crc_of(0, b@.subrange(4, super::HDR + u32_in(b, 28)))
 }
 
 /// `b` holds the unit with these records, and `r` is its checksum.
@@ -188,8 +209,9 @@ pub(in crate::wal) open spec fn encoded(
     &&& u32_in(b, 24) == records.len()
     &&& u32_in(b, 28) == bytes
     &&& u32_in(b, 36) == flags
+    &&& forall|j: int| 0 <= j < records.len() ==> #[trigger] lies(b, records, j)
     &&& r == u32_in(b, 0)
-    &&& r == crate::io::trusted::crc_of(0, b@.subrange(4, super::HDR + bytes))
+    &&& sealed(b)
 }
 
 /// `b` holds the whole first block, and `at` lies in the ring. `at` can come from the device, and nothing checks it
@@ -277,8 +299,39 @@ pub(in crate::wal) open spec fn check_unit_pre(sh: &Shape, b: &[u8], at: Positio
     &&& u32_in(b, 36) & super::PAD == 0 ==> b.len() >= blocks * sh.bs
 }
 
-/// A unit that `check_unit` returns is the one that the header states: it lies inside the ring, and its last LSN
-/// counts its records from `at.lsn` on and has one after it.
+/// `n` records fill the bytes of `b` from `at` to `end`: each is its length in four bytes, then that many bytes.
+pub(in crate::wal) open spec fn fills(b: &[u8], at: int, end: int, n: nat) -> bool
+    decreases n,
+{
+    if n == 0 {
+        at == end
+    } else {
+        &&& at + 4 + u32_in(b, at) <= end
+        &&& fills(b, at + 4 + u32_in(b, at), end, (n - 1) as nat)
+    }
+}
+
+/// `b` holds a whole unit of `blocks` blocks: the header is the expected one, the checksum is right, the records
+/// that the header counts fill the bytes that it states, and their LSNs fit, with one after the last.
+pub(in crate::wal) open spec fn whole(sh: &Shape, id: u64, b: &[u8], at: Position, blocks: u64) -> bool {
+    &&& blocks_in(sh, id, b, at) == Some(blocks)
+    &&& sealed(b)
+    &&& fills(b, super::HDR as int, super::HDR + u32_in(b, 28), u32_in(b, 24) as nat)
+    &&& 1 <= at.lsn + u32_in(b, 24) <= u64::MAX
+}
+
+/// The loop of `check_unit`: `rest` is the end of the bytes of records, and the records not yet seen fill it if
+/// all records fill all the bytes.
+pub(in crate::wal) open spec fn cutting(b: &[u8], rest: &[u8], n: u64, i: int) -> bool {
+    let end = super::HDR + u32_in(b, 28);
+    &&& n == u32_in(b, 24)
+    &&& super::HDR + rest.len() <= end <= b.len()
+    &&& rest@ =~= b@.subrange(end - rest.len(), end)
+    &&& fills(b, end - rest.len(), end, (n - i) as nat) == fills(b, super::HDR as int, end, n as nat)
+}
+
+/// The contract of `check_unit`: it returns a unit exactly for a whole one. The unit lies inside the ring, and its
+/// last LSN counts its records from `at.lsn` on and has one after it.
 pub(in crate::wal) open spec fn check_unit_post(
     sh: &Shape,
     id: u64,
@@ -287,12 +340,15 @@ pub(in crate::wal) open spec fn check_unit_post(
     blocks: u64,
     r: Option<Unit>,
 ) -> bool {
-    r matches Some(u) ==> {
-        &&& blocks_in(sh, id, b, at) == Some(blocks)
-        &&& u.at == at
-        &&& u.blocks == blocks
-        &&& u.last + 1 == at.lsn + u32_in(b, 24)
-        &&& after_pre(sh, &u)
+    match r {
+        Some(u) => {
+            &&& whole(sh, id, b, at, blocks)
+            &&& u.at == at
+            &&& u.blocks == blocks
+            &&& u.last + 1 == at.lsn + u32_in(b, 24)
+            &&& after_pre(sh, &u)
+        },
+        None => !whole(sh, id, b, at, blocks),
     }
 }
 
@@ -1180,36 +1236,57 @@ fn a_release_keeps_state_ok(st: &mut State, sh: &Shape, lsn: Lsn)
     }
 }
 
-/// A pad unit that was written passes `check_header` with the rest of the ring, which is its block count.
+/// Records that lie at their places fill the bytes from the place of record `i` on.
+proof fn written_fills(b: &[u8], records: Seq<Vec<u8>>, i: int)
+    requires
+        0 <= i <= records.len(),
+        forall|j: int| i <= j < records.len() ==> #[trigger] lies(b, records, j),
+    ensures
+        fills(b, place(records, i), super::HDR + taken(records, 0), (records.len() - i) as nat),
+    decreases records.len() - i,
+{
+    if i < records.len() {
+        assert(lies(b, records, i));
+        written_fills(b, records, i + 1);
+    }
+}
+
+/// A pad unit that was written passes `check_unit`, as the unit at the same position with the rest of the ring as
+/// its blocks and no record.
 #[expect(dead_code, reason = "only Verus reads it")]
-fn a_pad_header_passes(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit) -> (r: Option<u64>)
+fn a_pad_round_trips(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit) -> (r: Option<Unit>)
     requires
         check_header_pre(sh, old(b), unit.at),
         unit.blocks == sh.blocks - unit.at.block,
+        1 <= unit.at.lsn,
     ensures
-        r == Some(unit.blocks),
+        r matches Some(u) && u.at == unit.at && u.blocks == unit.blocks && u.last + 1 == unit.at.lsn,
 {
     super::encode(id, b, unit, super::PAD, &[]);
     assert(super::PAD & super::PAD != 0) by (bit_vector);
-    sh.check_header(id, b, unit.at)
+    sh.check_unit(id, b, unit.at, unit.blocks)
 }
 
-/// A unit of records that was written passes `check_header` with its block count: the blocks its records need,
-/// if they fit a unit and the unit ends before the ring does.
+/// A unit of records that was written passes `check_unit`, as the unit at the same position with the same blocks
+/// and the same number of records: if the records fit a unit, the unit has the blocks they need and ends before the
+/// ring does, and the LSNs fit.
 #[expect(dead_code, reason = "only Verus reads it")]
-fn a_unit_header_passes(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit, records: &[Vec<u8>]) -> (r: Option<u64>)
+fn a_unit_round_trips(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit, records: &[Vec<u8>]) -> (r: Option<Unit>)
     requires
         check_header_pre(sh, old(b), unit.at),
         encode_pre(old(b), records),
         taken(records@, 0) <= sh.max_unit,
         unit.blocks == self::unit(sh, taken(records@, 0) as int),
         unit.at.block + unit.blocks <= sh.blocks,
+        old(b).len() >= unit.blocks * sh.bs,
+        1 <= unit.at.lsn + records.len() <= u64::MAX,
     ensures
-        r == Some(unit.blocks),
+        r matches Some(u) && u.at == unit.at && u.blocks == unit.blocks && u.last + 1 == unit.at.lsn + records.len(),
 {
     super::encode(id, b, unit, 0, records);
     assert(0u32 & super::PAD == 0) by (bit_vector);
-    sh.check_header(id, b, unit.at)
+    proof { written_fills(b, records@, 0); }
+    sh.check_unit(id, b, unit.at, unit.blocks)
 }
 
 } // verus!
