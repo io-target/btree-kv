@@ -151,7 +151,7 @@ This file describes what is built. It grows with each commit.
   - [42.1 `Config::check`](#421-configcheck)
   - [42.2 `Layout::of`](#422-layoutof)
   - [42.3 The root slot and the bitmap pages](#423-the-root-slot-and-the-bitmap-pages)
-- [43. Verus: a proof of the batch decoder](#43-verus-a-proof-of-the-batch-decoder)
+- [43. Verus: the batch, proved whole](#43-verus-the-batch-proved-whole)
 - [44. Verus: a proof of the room rule of the log](#44-verus-a-proof-of-the-room-rule-of-the-log)
 - [45. Verus: a proof of the unit check of the log](#45-verus-a-proof-of-the-unit-check-of-the-log)
 - [46. TLA+: a model of commit, checkpoint, crash and replay](#46-tla-a-model-of-commit-checkpoint-crash-and-replay)
@@ -3621,11 +3621,12 @@ Test: without `meta_len > MAX_META` in `Slot::decode`, Verus says
 `precondition not satisfied` at the slice of the meta; without
 `height == 0`, `postcondition not satisfied`.
 
-## 43. Verus: a proof of the batch decoder
+## 43. Verus: the batch, proved whole
 
 At recovery every log record goes through `decode`, so its input is
 bytes read from the device. The proof covers `take`, `take_len`,
-`next_op` and `decode`, for every byte string.
+`next_op` and `decode`, for every byte string. Every other function that
+ships in the file has a contract too, and `tests/proved.rs` keeps it so.
 
 | Proved | |
 |---|---|
@@ -3633,17 +3634,29 @@ bytes read from the device. The proof covers `take`, `take_len`,
 | `take(b, n)` | `Some` exactly when `n <= b.len()`; then the head has the first `n` bytes and `b` is the rest |
 | `next_op(b)` | `Some` exactly when `b` begins with a whole operation; its slices are the bytes right after the lengths, and `b` is the rest |
 | `decode(bytes)` | `Ok` exactly when `bytes` is a payload and then whole operations up to the last byte; payload and operations are those parts of `bytes` |
-| After `Ok` | Every key and value that `next_op` gives lies inside `bytes`, and it never gives `None` before the bytes end. This is the `debug_assert!` in `Ops::next` |
+| After `Ok` | Every key and value that `next_op` gives lies inside `bytes`, and it never gives `None` before the bytes end |
+| `Ops::next` | The first of the operations, and the others are left, in order. `None` only at the end. Its `debug_assert!` holds |
+| `new`, `default` | An empty payload, no operation, and the limit of 4 GiB, which `put`, `del`, `del_range` and `clear` leave as it is |
+| `clear` | The same payload and no operation, whatever the operations were |
+| `is_empty` | `true` exactly when there is no operation, for a batch in which no length was cut |
+| `into_bytes` | The bytes of the batch |
+| `ops` | All operations of the batch, or `BatchTooLarge` exactly when it is over its limit |
+
+`next` is a method of a trait, so it cannot ask anything of its caller.
+What it needs is a type invariant of `Ops` instead: its bytes are whole
+operations. Verus checks that in `decode` and `ops`, which make one, and in
+`next`, which changes it. `next` also meets the contract that `vstd` has
+for every iterator.
 
 Section 48 proves that `decode` gives back what `put`, `del` and
-`del_range` wrote. Not proved: the body of `Ops::next` itself. A slice in Verus is its bytes and
-not its address, so "lies inside `bytes`" means "is equal to a piece
-of `bytes`".
+`del_range` wrote. Not proved: the derived `clone` of `Batch` and `Ops`.
+A slice in Verus is its bytes and not its address, so "lies inside
+`bytes`" means "is equal to a piece of `bytes`".
 
 | Part | Where |
 |---|---|
-| The functions, as they ship, with one attribute line each | `src/tree/batch.rs` |
-| The contracts, the format as spec functions, the invariant of the loop | `src/tree/batch/proof.rs` |
+| The functions, as they ship, with one attribute line each, and one hint line in `next` | `src/tree/batch.rs` |
+| The contracts, the format as spec functions, the invariants of the loop and of `Ops` | `src/tree/batch/proof.rs` |
 
 The invariant is an attribute on the loop, and stable Rust takes no macro
 attribute there. So that line, and the nightly feature it needs in
@@ -3651,12 +3664,21 @@ attribute there. So that line, and the nightly feature it needs in
 with `--all-features` does not see them.
 
 It trusts what section 42 lists, and `vstd`'s contracts for
-`split_at_checked`, `is_empty`, `is_none`, `u32::from_le_bytes`, and `?` on
-an `Option`; the proof file also uses `unwrap`.
+`split_at_checked`, `is_empty`, `is_none`, `u32::from_le_bytes`,
+`Vec::truncate`, the index of a slice, and `?` on an `Option`, and its axiom
+that two slices with the same elements are equal; the proof file also uses
+`unwrap`.
 
-Test: a wrong body is refused. With `split_at` for `split_at_checked` in
-`take`, Verus says `precondition not satisfied`; if `decode` leaves its loop at a
-bad operation instead of returning the error, `postcondition not satisfied`.
+Test: a wrong body and a weaker contract are refused.
+
+| Mistake | Verus says |
+|---|---|
+| `take` uses `split_at` for `split_at_checked` | `precondition not satisfied` |
+| `decode` leaves its loop at a bad operation instead of returning the error | `loop invariant not satisfied`, and `constructed value may fail to meet its declared type invariant` |
+| `ops` does not check the limit, or gives the whole buffer; its contract asks nothing | The same words on the type invariant |
+| `clear` cuts at 0 or not at all; `new` has a payload; `is_empty` looks at the whole buffer; `into_bytes` gives other bytes | `postcondition not satisfied` |
+| `next` does not move on, or always gives `None` | `postcondition not satisfied`, in the contract of `vstd` |
+| The contract of `clear` says nothing | `assertion failed`, in `a_cleared_batch_is_empty` |
 
 ## 44. Verus: a proof of the room rule of the log
 
@@ -3986,7 +4008,7 @@ they ship.
 | `Layout::of`, `superblock` | `superblock_whole`, `read_superblock` | The same layout | `a_superblock_round_trips` in `src/kv/proof.rs` |
 | `encode_meta` | `decode_meta` | The same LSN and replay position | `a_meta_round_trips`, there too |
 | `wal::encode` | `Shape::check_header` | The block count of the unit, for a pad unit and for a unit of records | `a_pad_header_passes`, `a_unit_header_passes` in `src/wal/ring/proof.rs` |
-| `put`, `del`, `del_range` | `decode`, `next_op` | The payload, the operations the batch had before, then these three in order | `put_del_del_range_come_back` in `src/tree/batch/proof.rs` |
+| `put`, `del`, `del_range` | `decode`, `Ops::next` | The payload, the operations the batch had before, then these three in order | `put_del_del_range_come_back` in `src/tree/batch/proof.rs` |
 
 An encoder writes each number with `put_u32` or `put_u64`, the other side
 of `u32_at` and `u64_at`. With all the slice copies in the body of
@@ -3994,8 +4016,7 @@ of `u32_at` and `u64_at`. With all the slice copies in the body of
 
 Not proved: the records in a log unit, neither their length fields nor
 their bytes, so not that `check_unit` accepts a unit that `encode` wrote;
-`Batch::clear`; the async code that carries the bytes to the device and
-back.
+the async code that carries the bytes to the device and back.
 
 What it trusts, besides what the sections above list:
 
@@ -4026,7 +4047,8 @@ there the proof of section 44 checks its two callers, `put_pad` and
 | | For the round trip: `at.block < blocks` | `Position::START` has block 0, `Shape::after` takes the block modulo `blocks`, and `read_unit` could read the block at a position from the root slot |
 | | For the round trip: a unit of records ends before the ring does, and a pad unit takes the rest of the ring | `State::next_group` says if the unit does not fit, and `next_unit` then writes a pad unit of `blocks - at.block` blocks first, with `State::put_pad` |
 | `with_payload`, `put`, `del`, `del_range` | Each slice is shorter than 4 GiB | They do not check it, and a longer one has its length cut. But it makes the whole batch 4 GiB or larger, and `Batch::ops`, the only way to the operations, refuses such a batch with `BatchTooLarge`. So no commit, unlogged apply or checkpoint reads it |
-| `put`, `del`, `del_range`, for the round trip | The batch was a payload and whole operations before | `with_payload` and the three keep it so, which is proved. `clear` cuts the buffer where the operations begin. The fields are private |
+| `put`, `del`, `del_range`, for the round trip | The batch was a payload and whole operations before | `with_payload` and the three keep it so, which is proved. `clear` leaves the payload and no operation, which is proved too. The fields are private |
+| `Batch::ops` | A batch within its limit is a payload and whole operations | The two rows above: `with_payload`, `put`, `del`, `del_range` and `clear` keep it so, unless a length was cut, and then the batch is over its limit |
 
 Test: a wrong body is refused with `postcondition not satisfied`: the
 change list chain and the delta directory swapped in `Slot::encode`, the

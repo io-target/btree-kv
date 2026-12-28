@@ -1,6 +1,5 @@
-//! What Verus proves about the decoder of a batch: [`decode`](super::decode) and the functions it calls. Only the
-//! feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts: a plain
-//! build erases them.
+//! What Verus proves about a batch: every function of the module has its contract here. Only the feature `verify`
+//! compiles this file, and only `cargo verus verify --features verify` reads the contracts: a plain build erases them.
 
 use vstd::prelude::*;
 
@@ -109,8 +108,8 @@ pub open(super) spec fn decode_post(bytes: Seq<u8>, r: crate::tree::Result<(&[u8
 }
 
 /// What holds in the loop of `decode`: `ops` is whole operations exactly when `rest`, not yet read, is.
-pub open(super) spec fn decode_inv(bytes: Seq<u8>, payload: Seq<u8>, ops: super::Ops, rest: Seq<u8>) -> bool {
-    parts(bytes, payload, ops.0@) && whole_ops(ops.0@) == whole_ops(rest)
+pub open(super) spec fn decode_inv(bytes: Seq<u8>, payload: Seq<u8>, ops: Seq<u8>, rest: Seq<u8>) -> bool {
+    parts(bytes, payload, ops) && whole_ops(ops) == whole_ops(rest)
 }
 
 /// The lengths of `a` and `b` fit their fields.
@@ -126,6 +125,7 @@ pub open(super) spec fn added(before: &Batch, after: &Batch, ends: Batch, ends_a
     let new = after.buf@.skip(n);
     &&& ends == ends_as
     &&& after.ops_at == before.ops_at
+    &&& after.max == before.max
     &&& n <= after.buf@.len()
     &&& after.buf@.take(n) =~= before.buf@
     &&& op_size(new) == Some(new.len() as int)
@@ -141,6 +141,107 @@ pub open(super) spec fn payload_fits(payload: &[u8]) -> bool {
 pub open(super) spec fn new_post(payload: &[u8], r: Batch) -> bool {
     &&& parts(r.buf@, payload@, Seq::empty())
     &&& r.ops_at == ops_at(r.buf@)
+    &&& r.max == super::MAX_BATCH
+}
+
+/// The contract of `clear`: the same payload, and no operation. What the operations were does not count.
+pub open(super) spec fn clear_post(before: &Batch, after: &Batch) -> bool {
+    payload_whole(before) ==> {
+        &&& checked(after)
+        &&& after.ops_at == before.ops_at
+        &&& after.max == before.max
+        &&& after.buf@ =~= before.buf@.take(before.ops_at as int)
+        &&& ops_of(after) == Seq::<Said>::empty()
+    }
+}
+
+/// The contract of `is_empty`. A batch with a length that was cut has no list of operations to speak of.
+pub open(super) spec fn is_empty_post(b: &Batch, r: bool) -> bool {
+    checked(b) ==> r == (ops_of(b) == Seq::<Said>::empty())
+}
+
+/// The contract of `into_bytes`.
+pub open(super) spec fn into_bytes_post(b: Batch, r: Vec<u8>) -> bool {
+    r@ == b.buf@
+}
+
+/// What `ops` asks: a batch within its limit is a checked one. In a larger one a length may be cut.
+pub open(super) spec fn ops_pre(b: &Batch) -> bool {
+    b.buf@.len() <= b.max ==> checked(b)
+}
+
+/// The contract of `ops`: all operations of the batch, or `BatchTooLarge` exactly when it is over its limit.
+pub open(super) spec fn ops_post(b: &Batch, r: crate::tree::Result<super::Ops>) -> bool {
+    match r {
+        Ok(ops) => b.buf@.len() <= b.max && ops.0@ =~= b.buf@.skip(b.ops_at as int),
+        Err(e) => b.buf@.len() > b.max && e == crate::tree::Error::BatchTooLarge,
+    }
+}
+
+impl<'a> super::Ops<'a> {
+    /// The bytes are whole operations. Verus checks it wherever an `Ops` is made or changed.
+    #[verifier::type_invariant]
+    pub open(super) spec fn whole(self) -> bool {
+        whole_ops(self.0@)
+    }
+}
+
+/// The contract of `Ops::next`: the first of the operations, and it leaves the others. `None` only at the end.
+pub open(super) spec fn next_post(before: &super::Ops, after: &super::Ops, r: Option<Op>) -> bool {
+    match r {
+        Some(op) => listed(before.0@) == seq![said(op)] + listed(after.0@),
+        None => before.0@.len() == 0 && after.0@.len() == 0,
+    }
+}
+
+/// The operations in `s`, as `next` gives them.
+pub open(super) spec fn ops_in<'a>(s: Seq<u8>) -> Seq<Op<'a>>
+    decreases s.len(),
+{
+    match op_size(s) {
+        Some(n) if s.len() > 0 => seq![choose|op: Op<'a>| op_reads(op, s)] + ops_in(s.skip(n)),
+        _ => Seq::empty(),
+    }
+}
+
+/// Only one operation reads as `s`: two slices with the same bytes are equal to Verus.
+pub proof fn one_op_reads<'a>(s: Seq<u8>)
+    ensures
+        forall|a: Op<'a>, b: Op<'a>| #[trigger] op_reads(a, s) && #[trigger] op_reads(b, s) ==> a == b,
+{
+    assert forall|a: Op<'a>, b: Op<'a>| #[trigger] op_reads(a, s) && #[trigger] op_reads(b, s) implies a == b by {
+        match (a, b) {
+            (Op::Put { key, val }, Op::Put { key: k, val: v }) => assert(key =~= k && val =~= v),
+            (Op::Del { key }, Op::Del { key: k }) => assert(key =~= k),
+            (Op::DelRange { start, end }, Op::DelRange { start: k, end: e }) => assert(start =~= k && end =~= e),
+            _ => {},
+        }
+    }
+}
+
+/// What the iterator says of itself to `vstd`, whose contract of `Iterator::next` then holds for `Ops::next` too.
+// A plain build of `vstd` has no such trait.
+#[cfg(verus_only)]
+impl<'a> vstd::std_specs::iter::IteratorSpecImpl for super::Ops<'a> {
+    open(super) spec fn obeys_prophetic_iter_laws(&self) -> bool {
+        true
+    }
+
+    open(super) spec fn remaining(&self) -> Seq<Op<'a>> {
+        ops_in(self.0@)
+    }
+
+    open(super) spec fn produces(&self) -> Seq<bool> {
+        Seq::new(ops_in(self.0@).len(), |i| true)
+    }
+
+    open(super) spec fn decrease(&self) -> Option<nat> {
+        Some(self.0@.len())
+    }
+
+    open(super) spec fn peek(&self, index: int) -> Option<Op<'a>> {
+        None
+    }
 }
 
 /// The contract of `as_bytes`.
@@ -263,9 +364,14 @@ pub open(super) spec fn listed(s: Seq<u8>) -> Seq<Said>
     }
 }
 
+/// The batch begins with a whole payload, and `ops_at` is where that ends.
+pub open(super) spec fn payload_whole(b: &Batch) -> bool {
+    has_payload(b.buf@) && b.ops_at == ops_at(b.buf@)
+}
+
 /// The batch is what `decode` takes: a payload, then whole operations from `ops_at` on.
 pub open(super) spec fn checked(b: &Batch) -> bool {
-    has_payload(b.buf@) && b.ops_at == ops_at(b.buf@) && whole_ops(b.buf@.skip(b.ops_at as int))
+    payload_whole(b) && whole_ops(b.buf@.skip(b.ops_at as int))
 }
 
 /// The operations of a batch, in order.
@@ -350,35 +456,23 @@ proof fn added_is_last(before: &Batch, after: &Batch, op: Op)
     assert(len_at(after.buf@, 0) == len_at(before.buf@, 0));
 }
 
-/// `next_op` gives the first of the operations, and leaves the others.
-proof fn next_op_is_first(before: Seq<u8>, after: Seq<u8>, op: Op)
-    requires
-        next_op_post(before, after, Some(op)),
+/// The iterator gives all operations in the order of `listed`, and then `None`.
+#[expect(clippy::while_let_on_iterator, reason = "the invariant speaks of what `ops` has left")]
+fn next_gives_all_in_order(ops: super::Ops) -> (r: Ghost<Seq<Said>>)
     ensures
-        listed(before) == seq![said(op)] + listed(after),
+        r@ == listed(ops.0@),
 {
-}
-
-/// `next_op` gives the operations in `ops` in the order of `listed`, up to the last one. `Ops::next` calls it so.
-#[expect(dead_code, reason = "only Verus reads it")]
-fn next_op_gives_all_in_order(ops: &[u8]) -> (r: Ghost<Seq<Said>>)
-    requires
-        whole_ops(ops@),
-    ensures
-        r@ == listed(ops@),
-{
-    let mut b = ops;
+    let mut ops = ops;
+    let ghost all = listed(ops.0@);
     let ghost mut got = Seq::<Said>::empty();
-    while !b.is_empty()
+    while let Some(_op) = ops.next()
         invariant
-            whole_ops(b@),
-            got + listed(b@) =~= listed(ops@),
-        decreases b.len(),
+            got + listed(ops.0@) =~= all,
+        ensures
+            got =~= all,
+        decreases ops.0.len(),
     {
-        let ghost before = b@;
-        let _op = super::next_op(&mut b).unwrap();
         proof {
-            next_op_is_first(before, b@, _op);
             got = got.push(said(_op));
         }
     }
@@ -400,8 +494,33 @@ fn a_new_batch_is_checked(payload: &[u8]) -> (b: Batch)
     b
 }
 
+/// A cleared batch can be used again: it is a checked one with its payload, is empty, and `ops` gives no operation.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_cleared_batch_is_empty(b: &mut Batch)
+    requires
+        payload_whole(old(b)),
+        old(b).ops_at <= old(b).max,
+    ensures
+        checked(final(b)),
+{
+    let ghost payload = b.buf@.take(b.ops_at as int);
+    b.clear();
+    let _empty = b.is_empty();
+    assert(_empty);
+    match b.ops() {
+        Ok(_ops) => {
+            let _got = next_gives_all_in_order(_ops);
+            assert(_got@ == Seq::<Said>::empty());
+        },
+        Err(_) => {
+            assert(false);
+        },
+    }
+    assert(b.buf@ == payload);
+}
+
 /// The round trip of a batch: after `put`, `del` and `del_range`, `decode` takes the bytes and gives the payload, and
-/// `next_op` gives the operations the batch had, then these three in this order.
+/// the iterator gives the operations the batch had, then these three in this order.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn put_del_del_range_come_back(b: &mut Batch, key: &[u8], val: &[u8], gone: &[u8], start: &[u8], end: &[u8])
     requires
@@ -428,7 +547,7 @@ fn put_del_del_range_come_back(b: &mut Batch, key: &[u8], val: &[u8], gone: &[u8
     match super::decode(b.as_bytes()) {
         Ok((_payload, _ops)) => {
             assert(_payload@ == had.buf@.subrange(4, had.ops_at as int));
-            let _got = next_op_gives_all_in_order(_ops.0);
+            let _got = next_gives_all_in_order(_ops);
             assert(_got@ == ops_of(&had).push(Said::Put { key: key@, val: val@ }).push(
                 Said::Del { key: gone@ },
             ).push(Said::DelRange { start: start@, end: end@ }));
