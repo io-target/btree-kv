@@ -289,8 +289,9 @@ impl State {
     }
 
     /// Where the unit that holds record `lsn + 1` starts, or the head if that record is not in the ring yet.
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::position_after_post(self, r)))]
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::position_after_post(self, lsn, r)))]
     pub(super) fn position_after(&self, lsn: Lsn) -> Position {
+        #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::passed(self, lsn, it.index@)))]
         for u in self.units.iter() {
             if u.last > lsn {
                 return u.at;

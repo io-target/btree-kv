@@ -658,9 +658,26 @@ pub(in crate::wal) open spec fn put_unit_post(
     &&& encoded(id, before, b, &r, 0, group.records@, st.head.prev_crc)
 }
 
-/// A place where a unit starts: the head, or one of the units in the ring.
-pub(in crate::wal) open spec fn position_after_post(st: &State, r: Position) -> bool {
-    r == st.head || exists|i: int| 0 <= i < st.units@.len() && r == (#[trigger] st.units@[i]).at
+/// The number of the first unit, from number `i` on, whose `last` is after `lsn`; the number of units if there is none.
+pub(in crate::wal) open spec fn later(units: Seq<Unit>, lsn: Lsn, i: int) -> int
+    decreases units.len() - i,
+{
+    if 0 <= i < units.len() && units[i].last <= lsn {
+        later(units, lsn, i + 1)
+    } else {
+        i
+    }
+}
+
+/// The loop of `position_after`: the unit it looks for is not before number `i`.
+pub(in crate::wal) open spec fn passed(st: &State, lsn: Lsn, i: int) -> bool {
+    later(st.units@, lsn, i) == later(st.units@, lsn, 0)
+}
+
+/// The contract of `position_after`: the place of the first unit whose `last` is after `lsn`, or the head if the
+/// ring has no such unit.
+pub(in crate::wal) open spec fn position_after_post(st: &State, lsn: Lsn, r: Position) -> bool {
+    r == start(st.units@, st.head, later(st.units@, lsn, 0))
 }
 
 /// `used` is the blocks of the units in the ring.
@@ -899,6 +916,21 @@ proof fn total_from(a: Seq<Unit>, j: int, i: int)
     }
 }
 
+/// `later` gives the first unit whose `last` is after `lsn`: that of each unit before it is not.
+proof fn later_is_first(units: Seq<Unit>, lsn: Lsn, i: int)
+    requires
+        0 <= i <= units.len(),
+    ensures
+        i <= later(units, lsn, i) <= units.len(),
+        forall|j: int| i <= j < later(units, lsn, i) ==> (#[trigger] units[j]).last <= lsn,
+        later(units, lsn, i) < units.len() ==> units[later(units, lsn, i)].last > lsn,
+    decreases units.len() - i,
+{
+    if i < units.len() && units[i].last <= lsn {
+        later_is_first(units, lsn, i + 1);
+    }
+}
+
 // If a function loses its contract, Verus refuses these calls. Without them, Verus would pass and verify less.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn check_header_keeps_its_contract(sh: &Shape, id: u64, b: &[u8], at: Position) -> (r: Option<u64>)
@@ -1031,6 +1063,24 @@ fn a_write_keeps_state_ok(st: &mut State, sh: &Shape, id: u64, pad: &mut [u8], b
     }
     proof { put_unit_is_ready(st, sh, b, &group, blocks); }
     st.put_unit(sh, id, b, &group, blocks)
+}
+
+/// The position after `lsn` skips no record: it is the oldest unit, or replay from it starts at `lsn + 1` or before.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn a_position_skips_no_record(st: &State, sh: &Shape, lsn: Lsn) -> (r: Position)
+    requires
+        state_ok(st, sh),
+    ensures
+        r.lsn <= lsn + 1 || r == start(st.units@, st.head, 0),
+{
+    proof {
+        let i = later(st.units@, lsn, 0);
+        later_is_first(st.units@, lsn, 0);
+        if 0 < i {
+            assert(linked(sh, st.units@[i - 1], start(st.units@, st.head, i)));
+        }
+    }
+    st.position_after(lsn)
 }
 
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
