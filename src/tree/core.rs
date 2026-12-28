@@ -30,6 +30,8 @@ const FOLD_AT: usize = 75;
 const FOLD_LONGEST: usize = 4096;
 const FOLD_OLDEST: usize = 64;
 
+#[cfg(feature = "verify")]
+mod proof;
 mod scan;
 pub use scan::Cursor;
 
@@ -209,6 +211,7 @@ pub(crate) struct Pos {
     index: usize,
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 pub(crate) struct Core<D: Device> {
     pub dev: D,
     psz: usize,
@@ -646,6 +649,7 @@ impl<D: Device> Core<D> {
 
     // ------------------------------------------------------------ frames
 
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::live(self, f) ensures proof::frame_post(self, f, r)))]
     fn frame(&self, f: u32) -> &Frame<D::Buf> {
         self.frames[f as usize].as_ref().expect("a live frame")
     }
@@ -654,6 +658,7 @@ impl<D: Device> Core<D> {
         self.frames[f as usize].as_mut().expect("a live frame")
     }
 
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::in_memory(self, f)))]
     fn buf(&self, f: u32) -> &[u8] {
         self.frame(f).buf.as_ref().expect("the page is in memory").as_ref()
     }
@@ -1125,6 +1130,7 @@ impl<D: Device> Core<D> {
 
     // ------------------------------------------------------------ writes
 
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::entry_pre(self.psz, key, val) ensures proof::entry_post(self.psz, key, val, r)))]
     fn check_entry(&self, key: &[u8], val: &[u8]) -> Result<()> {
         let max = page::max_key(self.psz);
         if key.len() > max {

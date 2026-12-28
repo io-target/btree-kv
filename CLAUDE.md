@@ -146,6 +146,10 @@ Verus needs at the code:
   its own, with no Verus in it, and the tests show that nothing changed.
 - **The body Verus proves is the body that ships.** Never use `cfg` to give
   Verus another executable body, and never prove a copy of the code.
+  One exception hides code from Verus: the two impls that forward `Device`
+  for `&D` and `Rc<D>` sit behind `cfg(not(verus_only))`, because Verus
+  panics on them (verus-lang/verus#3455). No body differs. It goes away when
+  Verus is fixed.
 - **A proof file stays in its layer.** `tree`'s proofs sit in `tree`; there
   is no shared proof module, and `tests/layers.rs` holds for proof files too.
 - **A proof adds to the tests.** It does not replace a model or crash test.

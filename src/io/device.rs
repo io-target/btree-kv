@@ -172,7 +172,11 @@ macro_rules! forward_device {
     };
 }
 
+// Verus panics on these two impls (verus-lang/verus#3455), so it does not see them. No body differs for it, and the
+// library does not use them. The `cfg` goes away when Verus is fixed.
+#[cfg(not(verus_only))]
 forward_device!(&D);
+#[cfg(not(verus_only))]
 forward_device!(Rc<D>);
 
 #[cfg(test)]

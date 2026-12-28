@@ -27,6 +27,8 @@
 #![cfg_attr(not(feature = "uring"), forbid(unsafe_code))]
 // `cargo verus` sets `verus_only`. Stable Rust takes no macro attribute on a loop, which is where an invariant goes.
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+// And `AsRef` is declared to Verus with the bound that `std` gives it, which stable Rust cannot name yet.
+#![cfg_attr(verus_only, feature(sized_hierarchy))]
 
 pub mod io;
 mod kv;
