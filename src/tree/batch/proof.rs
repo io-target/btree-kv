@@ -109,8 +109,8 @@ pub open(super) spec fn decode_post(bytes: Seq<u8>, r: crate::tree::Result<(&[u8
 }
 
 /// What holds in the loop of `decode`: `ops` is whole operations exactly when `rest`, not yet read, is.
-pub open(super) spec fn decode_inv(bytes: Seq<u8>, payload: Seq<u8>, ops: super::Ops, rest: Seq<u8>) -> bool {
-    parts(bytes, payload, ops.0@) && whole_ops(ops.0@) == whole_ops(rest)
+pub open(super) spec fn decode_inv(bytes: Seq<u8>, payload: Seq<u8>, ops: Seq<u8>, rest: Seq<u8>) -> bool {
+    parts(bytes, payload, ops) && whole_ops(ops) == whole_ops(rest)
 }
 
 /// The lengths of `a` and `b` fit their fields.

@@ -209,8 +209,10 @@ impl<'a> Iterator for Ops<'a> {
             return None;
         }
         // the bytes were written by `Batch` or checked by `decode`
-        let op = next_op(&mut self.0);
+        let mut rest = self.0;
+        let op = next_op(&mut rest);
         debug_assert!(op.is_some(), "a batch that was not checked");
+        self.0 = rest;
         op
     }
 }
@@ -226,14 +228,14 @@ pub fn decode(bytes: &[u8]) -> Result<(&[u8], Ops<'_>)> {
     let Some(payload) = take(&mut b, len) else {
         return Err(bad);
     };
-    let ops = Ops(b);
-    #[cfg_attr(verus_only, verus_spec(invariant proof::decode_inv(bytes@, payload@, ops, b@), decreases b.len()))]
+    let ops = b;
+    #[cfg_attr(verus_only, verus_spec(invariant proof::decode_inv(bytes@, payload@, ops@, b@), decreases b.len()))]
     while !b.is_empty() {
         if next_op(&mut b).is_none() {
             return Err(bad);
         }
     }
-    Ok((payload, ops))
+    Ok((payload, Ops(ops)))
 }
 
 #[cfg(test)]
