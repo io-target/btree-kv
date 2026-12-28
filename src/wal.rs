@@ -190,6 +190,7 @@ impl<D: Device> Wal<D> {
                 wal.no_room.set(true);
                 break;
             }
+            // `check_unit` took the unit in this buffer, so its records fill these bytes: that is proved
             let mut rest = &b[HDR..HDR + u32_at(b, 28) as usize];
             for lsn in at.lsn..=unit.last {
                 let len = u32_at(rest, 0) as usize;

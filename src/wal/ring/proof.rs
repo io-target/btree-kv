@@ -298,8 +298,39 @@ pub(in crate::wal) open spec fn check_unit_pre(sh: &Shape, b: &[u8], at: Positio
     &&& u32_in(b, 36) & super::PAD == 0 ==> b.len() >= blocks * sh.bs
 }
 
-/// A unit that `check_unit` returns is the one that the header states: it lies inside the ring, and its last LSN
-/// counts its records from `at.lsn` on and has one after it.
+/// `n` records fill the bytes of `b` from `at` to `end`: each is its length in four bytes, then that many bytes.
+pub(in crate::wal) open spec fn fills(b: &[u8], at: int, end: int, n: nat) -> bool
+    decreases n,
+{
+    if n == 0 {
+        at == end
+    } else {
+        &&& at + 4 + u32_in(b, at) <= end
+        &&& fills(b, at + 4 + u32_in(b, at), end, (n - 1) as nat)
+    }
+}
+
+/// `b` holds a whole unit of `blocks` blocks: the header is the expected one, the checksum is right, the records
+/// that the header counts fill the bytes that it states, and their LSNs fit, with one after the last.
+pub(in crate::wal) open spec fn whole(sh: &Shape, id: u64, b: &[u8], at: Position, blocks: u64) -> bool {
+    &&& blocks_in(sh, id, b, at) == Some(blocks)
+    &&& sealed(b)
+    &&& fills(b, super::HDR as int, super::HDR + u32_in(b, 28), u32_in(b, 24) as nat)
+    &&& 1 <= at.lsn + u32_in(b, 24) <= u64::MAX
+}
+
+/// The loop of `check_unit`: `rest` is the end of the bytes of records, and the records not yet seen fill it if
+/// all records fill all the bytes.
+pub(in crate::wal) open spec fn cutting(b: &[u8], rest: &[u8], n: u64, i: int) -> bool {
+    let end = super::HDR + u32_in(b, 28);
+    &&& n == u32_in(b, 24)
+    &&& super::HDR + rest.len() <= end <= b.len()
+    &&& rest@ =~= b@.subrange(end - rest.len(), end)
+    &&& fills(b, end - rest.len(), end, (n - i) as nat) == fills(b, super::HDR as int, end, n as nat)
+}
+
+/// The contract of `check_unit`: it returns a unit exactly for a whole one. The unit lies inside the ring, and its
+/// last LSN counts its records from `at.lsn` on and has one after it.
 pub(in crate::wal) open spec fn check_unit_post(
     sh: &Shape,
     id: u64,
@@ -308,12 +339,15 @@ pub(in crate::wal) open spec fn check_unit_post(
     blocks: u64,
     r: Option<Unit>,
 ) -> bool {
-    r matches Some(u) ==> {
-        &&& blocks_in(sh, id, b, at) == Some(blocks)
-        &&& u.at == at
-        &&& u.blocks == blocks
-        &&& u.last + 1 == at.lsn + u32_in(b, 24)
-        &&& after_pre(sh, &u)
+    match r {
+        Some(u) => {
+            &&& whole(sh, id, b, at, blocks)
+            &&& u.at == at
+            &&& u.blocks == blocks
+            &&& u.last + 1 == at.lsn + u32_in(b, 24)
+            &&& after_pre(sh, &u)
+        },
+        None => !whole(sh, id, b, at, blocks),
     }
 }
 

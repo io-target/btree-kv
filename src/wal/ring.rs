@@ -128,6 +128,7 @@ impl Shape {
         }
         // the records must fill the unit exactly
         let mut rest = &b[HDR..HDR + bytes];
+        #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::cutting(b, rest, records, it.index@)))]
         for _ in 0..records {
             if rest.len() < 4 || rest.len() - 4 < u32_at(rest, 0) as usize {
                 return None;
