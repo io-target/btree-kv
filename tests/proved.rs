@@ -9,7 +9,7 @@
 
 mod contracts;
 
-use contracts::{WHOLE, functions};
+use contracts::{ASYNC, State, UNREADABLE, WHOLE};
 use std::fs;
 use std::path::Path;
 
@@ -85,5 +85,82 @@ fn the_check_sees_every_function_and_its_contract() {
     }
     for code in ["/// a fn in a comment", "let f: fn(u8) -> u8 = g;", "impl Fn(u8)"] {
         assert_eq!(functions(code), [], "false alarm: {code}");
+    }
+}
+
+/// The functions that ship in a file: (line number, name, has a contract line).
+fn functions(text: &str) -> Vec<(usize, String, bool)> {
+    contracts::functions("", text)
+        .into_iter()
+        .map(|f| (f.line, f.name, f.state == State::Contract))
+        .collect()
+}
+
+#[test]
+fn each_function_is_in_one_state() {
+    let state = |file, code: &str| contracts::functions(file, code).pop().unwrap().state;
+    let contract = r#"#[cfg_attr(feature = "verify", verus_spec(requires proof::pre(p)))]"#;
+    let external = r#"#[cfg_attr(feature = "verify", verus_verify(external))]"#;
+    let external_body = r#"#[cfg_attr(feature = "verify", verus_verify(external_body))]"#;
+    let uring = State::Unreadable(UNREADABLE.iter().find(|e| e.0 == "src/uring.rs").unwrap().2);
+
+    for above in [
+        external,
+        external_body,
+        r#"#[cfg_attr(feature = "verify", vstd::prelude::verus_verify(external))]"#,
+        r#"#[cfg_attr(feature = "verify", verus_verify(external, rlimit(40)))]"#,
+        "#[verifier::external]",
+    ] {
+        for code in ["fn f() {}", "#[inline]\npub async fn f() {}"] {
+            for file in ["src/wal.rs", "src/uring.rs"] {
+                assert_eq!(state(file, &format!("{above}\n{code}")), State::External, "{above}");
+            }
+        }
+    }
+    for above in [
+        "",
+        r#"#[cfg_attr(feature = "verify", verus_verify)]"#,
+        r#"#[cfg_attr(feature = "verify", verus_verify(rlimit(40)))]"#,
+        r#"#[cfg_attr(feature = "verify", verus_verify(external_derive))]"#,
+        "#[verifier::external_type_specification]",
+        "// #[verifier::external]",
+        r#"#[doc = "external"]"#,
+        // the mark of another item
+        "#[verifier::external]\nstruct S;",
+        "#[verifier::external]\nfn other() {}",
+        "#[verifier::external]\n#[cfg(test)]\nfn t() {}",
+    ] {
+        let code = format!("{above}\nfn f() {{}}");
+        assert_eq!(state("src/wal.rs", &code), State::None, "{above}");
+        assert_eq!(state("src/uring.rs", &code), uring, "{above}");
+    }
+    for code in ["async fn f() {}", "    pub(crate) async fn f(&self) {"] {
+        assert_eq!(state("src/wal.rs", code), State::Unreadable(ASYNC), "{code}");
+        assert_eq!(state("src/uring.rs", code), State::Unreadable(ASYNC), "{code}");
+    }
+    for more in [external, external_body, "#[inline]"] {
+        for code in ["fn f() {}", "async fn f() {}"] {
+            let code = format!("{more}\n{contract}\n{code}");
+            assert_eq!(state("src/uring.rs", &code), State::Contract, "{code}");
+            let marked = contracts::functions("", &code).pop().unwrap().external;
+            assert_eq!(marked, more != "#[inline]", "{code}");
+        }
+    }
+}
+
+/// An entry for a function that is gone, or that has a contract by now, is out of date.
+#[test]
+fn the_list_of_what_verus_cannot_read_names_what_is_there() {
+    for &(file, names, reason) in UNREADABLE {
+        let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let functions = contracts::functions(file, &text);
+        for &name in names {
+            assert!(
+                functions
+                    .iter()
+                    .any(|f| (name == "*" || f.name == name) && f.state == State::Unreadable(reason)),
+                "{file}: {name}"
+            );
+        }
     }
 }
