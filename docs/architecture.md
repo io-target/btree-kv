@@ -217,7 +217,8 @@ sequenceDiagram
 is asked at the start of every try, so the first time before any page
 is loaded, and the last time in the very step that applies. A
 batch that the log can never hold fails with `LogFull` or
-`BatchTooLarge`.
+`BatchTooLarge`. One of 4 GiB or more is refused before anything else:
+its lengths, four bytes each, may be cut.
 
 ### 4.2 The rules a commit keeps
 

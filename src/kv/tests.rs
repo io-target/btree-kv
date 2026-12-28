@@ -241,7 +241,7 @@ fn commits_in_flight_are_recovered_in_lsn_order() {
         );
         let mut model = Model::new();
         for (_, b) in &log {
-            for op in b.ops() {
+            for op in b.ops().unwrap() {
                 match op {
                     crate::tree::Op::Put { key, val } => model.insert(key.to_vec(), val.to_vec()),
                     crate::tree::Op::Del { key } => model.remove(key),
@@ -287,6 +287,38 @@ fn a_batch_larger_than_the_log_is_refused() {
     let mut b = s.batch(&[]);
     b.put(b"k", b"v");
     assert_eq!(block_on(s.commit(b)), Ok(1), "the store works on");
+}
+
+/// A batch over its size limit, with a good put and a key that no page takes. It fits in the log, so without the limit
+/// the error is `KeyTooLong`.
+fn over_the_limit(s: &Store<Dev>) -> Batch {
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v").put(&[0; 5000], b"");
+    b.limit(b.as_bytes().len() - 1);
+    b
+}
+
+#[test]
+fn a_commit_refuses_a_batch_that_reaches_the_size_limit() {
+    let s = create(&dev(1));
+    assert_eq!(block_on(s.commit(over_the_limit(&s))), Err(Error::BatchTooLarge));
+    assert_eq!((s.last_lsn(), block_on(s.get(b"k"))), (0, Ok(None)));
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    assert_eq!(block_on(s.commit(b)), Ok(1), "the store works on");
+}
+
+#[test]
+fn an_unlogged_apply_refuses_a_batch_that_reaches_the_size_limit() {
+    let s = create(&dev(1));
+    assert_eq!(
+        block_on(s.apply_unlogged(&over_the_limit(&s))),
+        Err(Error::BatchTooLarge)
+    );
+    assert_eq!(block_on(s.get(b"k")), Ok(None));
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    assert_eq!(block_on(s.apply_unlogged(&b)), Ok(()), "the store works on");
 }
 
 #[test]
@@ -901,6 +933,88 @@ fn state_can_be_put_without_a_log_record() {
     block_on(s.checkpoint()).unwrap();
     let again = open(&Rc::new(d.restart()));
     assert_eq!(block_on(again.get(b"state")).unwrap().as_deref(), Some(&b"1"[..]));
+}
+
+#[test]
+fn a_hook_batch_that_is_too_large_fails_the_checkpoint_and_loses_no_state() {
+    let d = dev(1);
+    let s = create(&d);
+    let sums = Rc::new(RefCell::new(Sums::default()));
+    let too_large = Rc::new(Cell::new(true));
+    let (for_hook, limited) = (sums.clone(), too_large.clone());
+    s.set_checkpoint_hook(move |batch, again| {
+        for_hook.borrow_mut().hook(batch, again);
+        if limited.get() {
+            batch.limit(batch.as_bytes().len() - 1);
+        }
+    });
+    for i in 0..5 {
+        block_on(sum_commit(&d, &s, &sums, 0, i)).unwrap();
+    }
+    assert_eq!(block_on(s.checkpoint()), Err(Error::BatchTooLarge));
+    assert_eq!((s.checkpointed_lsn(), sums.borrow().asked_again), (0, 0));
+    for bucket in 0..BUCKETS {
+        let sum = block_on(s.get(format!("{bucket:02}-sum").as_bytes()));
+        assert_eq!(sum, Ok(None), "nothing was applied");
+    }
+    block_on(sum_commit(&d, &s, &sums, 1, 0)).expect("the store works on");
+    too_large.set(false);
+    // a hook asked with `false` here would forget the sums it gave to the checkpoint that failed
+    block_on(s.checkpoint()).unwrap();
+    assert_eq!((s.checkpointed_lsn(), sums.borrow().asked_again), (6, 1));
+    drop(s);
+    assert_sums_match_keys(&Rc::new(d.restart()), CFG, "after the checkpoint that worked");
+}
+
+#[test]
+fn a_call_that_waits_for_a_refused_checkpoint_gets_the_error_and_run_goes_on() {
+    use crate::io::sim::SimClock;
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    for n in 0..200 {
+        b.put(&key(n), &[1; 100]);
+    }
+    block_on(s.commit(b)).unwrap();
+    block_on(s.checkpoint()).unwrap();
+    // no leaf is in memory: the first ask waits for one, and the second call comes in
+    let s = open(&Rc::new(d.restart()));
+    let asks = Rc::new(Cell::new(0));
+    let asked = asks.clone();
+    s.set_checkpoint_hook(move |batch, _| {
+        asked.set(asked.get() + 1);
+        batch.put(&key(100), b"state");
+        if (2..6).contains(&asked.get()) {
+            batch.limit(0);
+        }
+    });
+    let mut ex = Executor::new(1);
+    for _ in 0..2 {
+        ex.spawn(async { assert_eq!(s.checkpoint().await, Err(Error::BatchTooLarge)) });
+    }
+    ex.run();
+    drop(ex);
+    assert_eq!(
+        asks.get(),
+        3,
+        "one call asked twice, and the one that waited asked once"
+    );
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    assert_eq!(block_on(s.commit(b)), Ok(2));
+    let clock = SimClock::new();
+    clock.set_auto_advance(true);
+    let mut ex = Executor::new(1);
+    ex.spawn(s.run(&clock));
+    ex.spawn(async {
+        while s.checkpointed_lsn() < 2 && asks.get() < 10 {
+            clock.sleep(Duration::from_secs(1)).await;
+        }
+        s.stop();
+    });
+    ex.run();
+    drop(ex);
+    assert_eq!(s.checkpointed_lsn(), 2, "two more were refused, then one worked");
 }
 
 /// Change the superblock in `block` with `edit` and give it a checksum that fits again.

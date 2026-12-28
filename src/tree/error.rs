@@ -13,7 +13,7 @@ pub enum Error {
     Corrupt(String),
     /// A device write failed earlier. The tree must be opened again.
     Poisoned,
-    /// The batch touches more pages than the cache can hold at once.
+    /// The batch touches more pages than the cache can hold at once, or has 4 GiB or more.
     BatchTooLarge,
     /// The device has no room for the change.
     NoSpace,
@@ -33,7 +33,9 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Corrupt(m) => write!(f, "corrupt: {m}"),
             Error::Poisoned => f.write_str("a device write failed earlier; open the tree again"),
-            Error::BatchTooLarge => f.write_str("the batch touches more pages than the cache holds"),
+            Error::BatchTooLarge => {
+                f.write_str("the batch touches more pages than the cache holds, or has 4 GiB or more")
+            }
             Error::NoSpace => f.write_str("no space left on the device"),
             Error::BadBatch(m) => write!(f, "bad batch: {m}"),
             Error::BadConfig(m) => write!(f, "bad configuration: {m}"),

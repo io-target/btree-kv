@@ -812,7 +812,9 @@ With those waits, the whole loop of `Store::commit_with` is:
 flowchart TD
     start(["commit(batch)"]) --> usable{"store usable?"}
     usable -- no --> poisoned([Poisoned])
-    usable -- yes --> dirty{"half the cache<br/>is dirty pages?"}
+    usable -- yes --> size{"batch smaller<br/>than 4 GiB?"}
+    size -- no --> large([BatchTooLarge])
+    size -- yes --> dirty{"half the cache<br/>is dirty pages?"}
     dirty -- yes --> ckpt["checkpoint().await"]
     ckpt --> usable
     dirty -- no --> gate{"room in the log for the record?<br/>(asked again in every try)"}
@@ -1072,6 +1074,10 @@ commits follow while it is written.
   (`4 * cache_pages`) stays as a second guard, for a batch that other tasks keep pushing out.
 - `Tree::check` needs the whole tree in memory, so the limit does not
   apply while it runs.
+
+A batch has one more limit, which does not depend on the cache: with 4 GiB
+or more it is refused with `BatchTooLarge` before it is read, because a
+length in it has four bytes.
 
 ### 12.3 Tests
 
@@ -1772,6 +1778,12 @@ fn hook(&mut self, batch: &mut Batch, again: bool) {
 The puts must be plain state ("the sum is 7"), not steps ("add 2"): a
 batch can be applied and the hook asked once more.
 
+A batch of 4 GiB or more is not applied. The checkpoint fails with
+`BatchTooLarge` before it starts, and the store is not poisoned. The next
+checkpoint asks with `again = true`, as the last answer went into none.
+A call that waited for the refused checkpoint makes one itself, and `run`
+goes on.
+
 ### 23.4 Tests
 
 The caller of the tests keeps a sum per bucket; each batch puts one key
@@ -1785,6 +1797,10 @@ and adds to one sum.
   hook that forgets what it gave when asked again (checked by hand).
 - A put without a log record is visible, is gone after a restart, and
   stays after a checkpoint.
+- A checkpoint refuses the hook's batch, with a small limit in place of
+  4 GiB. No sum is in the tree, a commit works, and the next checkpoint has
+  every sum. A second call that waited gets the error too, and `run` makes
+  the checkpoint once the hook's batch is small enough.
 
 ## 24. Key prefixes in leaves (19a)
 
@@ -4005,7 +4021,7 @@ there the proof of section 44 checks its two callers, `put_pad` and
 | | The bytes and the number of the records fit a `u32` | A group has at most `max_unit` bytes. That is less than 64 blocks, and a block is no larger than a page, at most 32 KiB |
 | | For the round trip: `at.block < blocks` | `Position::START` has block 0, `Shape::after` takes the block modulo `blocks`, and `read_unit` could read the block at a position from the root slot |
 | | For the round trip: a unit of records ends before the ring does, and a pad unit takes the rest of the ring | `State::next_group` says if the unit does not fit, and `next_unit` then writes a pad unit of `blocks - at.block` blocks first, with `State::put_pad` |
-| `with_payload`, `put`, `del`, `del_range` | Each slice is shorter than 4 GiB | **No code checks it.** A longer one has its length cut. `Store::commit` refuses such a batch, because no log unit is that large. `Store::apply_unlogged` and the batch of the checkpoint hook have no such check |
+| `with_payload`, `put`, `del`, `del_range` | Each slice is shorter than 4 GiB | They do not check it, and a longer one has its length cut. But it makes the whole batch 4 GiB or larger, and `Batch::ops`, the only way to the operations, refuses such a batch with `BatchTooLarge`. So no commit, unlogged apply or checkpoint reads it |
 | `put`, `del`, `del_range`, for the round trip | The batch was a payload and whole operations before | `with_payload` and the three keep it so, which is proved. `clear` cuts the buffer where the operations begin. The fields are private |
 
 Test: a wrong body is refused with `postcondition not satisfied`: the

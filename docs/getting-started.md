@@ -171,7 +171,7 @@ before `commit` returns.
 |---|---|
 | Key | 1/8 of a page: 1 KiB |
 | Key plus value | A quarter page minus 32 bytes: about 2 KiB |
-| Batch | Should touch well under half of `cache_pages` pages, else `BatchTooLarge` |
+| Batch | Should touch well under half of `cache_pages` pages, and must be smaller than 4 GiB with its payload, else `BatchTooLarge` |
 | Store size | Fixed at format time |
 | Threads | One thread per store |
 | Transactions | No reads inside a batch, no snapshots. A long scan may see later changes |
@@ -185,7 +185,7 @@ before `commit` returns.
 | `Corrupt("the log is out of LSNs")` from `checkpoint` or `commit` | The device came with a damaged checkpoint that starts the log near the last LSN; the store is poisoned | Open again: every commit that returned `Ok` is there. Copy the data to a new store, without `run`, `checkpoint` or a commit on this one: a checkpoint fails again |
 | `Poisoned` | A device write or a checkpoint failed earlier | Open the store again |
 | `KeyTooLong { .. }`, `EntryTooLarge { .. }` | Over the limits above | Split the value |
-| `BatchTooLarge` | The batch touches too many pages, or is larger than one log unit; nothing changed | A smaller batch |
+| `BatchTooLarge` | The batch touches too many pages, is larger than one log unit, or has 4 GiB or more; nothing changed. From `checkpoint`, it is the batch of the checkpoint hook; from a commit that makes a checkpoint, it can be | A smaller batch. If a batch of the hook or of `apply_unlogged` touched too many pages, the store is poisoned: open it again |
 | `BadBatch(..)` | A put inside an earlier range delete of the batch, or two range deletes that overlap; nothing changed | Fix the batch |
 | `NoSpace` | The device is full | |
 | `LogFull` | The batch does not fit in the log even after a checkpoint | A smaller batch, or a larger `log_blocks` |
