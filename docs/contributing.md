@@ -40,9 +40,9 @@ If the right Verus or its Rust is missing, it says what to install; see
 their own.
 
 A module is *proved whole* when every function that ships in it has a
-contract line. `tests/proved.rs` lists the files of such modules in
-`WHOLE`, and fails with the name of a function that has none. Test code
-under `#[cfg(test)]` is not counted. To add a file:
+contract line. `WHOLE` in `tests/contracts/mod.rs` lists the files of
+such modules, and `tests/proved.rs` fails with the name of a function
+that has none. Test code under `#[cfg(test)]` is not counted. To add a file:
 
 1. Give each of its functions a contract line,
    `#[cfg_attr(feature = "verify", verus_spec(...))]`.
@@ -86,7 +86,7 @@ should fail; if none does, add the test.
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
 | **No `unsafe` in the engine** | Only the `uring` module and the counting allocator of `tests/budget.rs` may use it | `lib.rs` forbids it without the feature `uring`, and so does each example and integration test but `budget.rs`; the lints in `Cargo.toml` deny it everywhere else |
 | **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `tests/layers.rs` |
-| **A module proved whole stays whole** | A new function in a file that `tests/proved.rs` lists comes with its contract line | `tests/proved.rs` |
+| **A module proved whole stays whole** | A new function in a file that `WHOLE` lists comes with its contract line | `tests/proved.rs` |
 | **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature; `vstd` behind the internal feature `verify` | Review |
 
 ### A common mistake

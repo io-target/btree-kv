@@ -1,29 +1,17 @@
 //! A module is proved whole when every function that ships in it has a Verus contract. Verus does not check that: a
 //! function that loses its contract line only makes it verify less. This test does, for the files in `WHOLE`.
 //!
-//! It reads the text of a file, so it needs neither Verus nor the feature `verify`. It relies on the shape that
-//! `cargo fmt` gives the code:
-//!
-//! | What | How it is found |
-//! |---|---|
-//! | A function | The word `fn` and a name, at any depth |
-//! | Its contract line | `#[cfg_attr(feature = "verify", verus_spec(...))]` among its attributes. A bare `verus_spec` states no contract |
-//! | Test code | The item under `#[cfg(test)]`: it ends before the next line with the same indentation that begins something |
+//! It reads the text of a file, as `tests/contracts/mod.rs` says, so it needs neither Verus nor the feature `verify`.
 //!
 //! It says only that a contract is there, not that the contract says enough or that Verus proves the body.
 
 #![forbid(unsafe_code)]
 
+mod contracts;
+
+use contracts::{WHOLE, functions};
 use std::fs;
 use std::path::Path;
-
-/// The files that are proved whole. A module in a file of its own needs its own entry.
-const WHOLE: &[&str] = &[
-    "src/tree/alloc.rs",
-    "src/tree/batch.rs",
-    "src/tree/meta.rs",
-    "src/wal/ring.rs",
-];
 
 #[test]
 fn every_function_of_a_whole_module_has_a_contract_line() {
@@ -98,45 +86,4 @@ fn the_check_sees_every_function_and_its_contract() {
     for code in ["/// a fn in a comment", "let f: fn(u8) -> u8 = g;", "impl Fn(u8)"] {
         assert_eq!(functions(code), [], "false alarm: {code}");
     }
-}
-
-/// The functions that ship in a file: (line number, name, has a contract line).
-fn functions(text: &str) -> Vec<(usize, String, bool)> {
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
-    let mut out = Vec::new();
-    let mut contract = false;
-    // inside test code: the indentation of its `#[cfg(test)]`, and whether the item under it has begun
-    let mut test: Option<(usize, bool)> = None;
-    for (n, line) in text.lines().enumerate() {
-        let indent = line.len() - line.trim_start().len();
-        let code = line.split("//").next().unwrap().trim();
-        if code.is_empty() {
-            continue;
-        }
-        if let Some((at, begun)) = test {
-            // a line that goes on with the item: the end of its arguments or body, or its `where`
-            let goes_on = code.starts_with(['}', ')', ']', '>', '{']) || code.starts_with("where");
-            if indent > at || indent == at && (!begun || goes_on) {
-                test = Some((at, begun || indent == at && !code.starts_with('#')));
-                continue;
-            }
-            test = None;
-        }
-        if code == "#[cfg(test)]" {
-            test = Some((indent, false));
-            contract = false;
-        } else if code.starts_with("#[") {
-            contract |= code.starts_with(r#"#[cfg_attr(feature = "verify", "#) && code.contains("verus_spec(");
-        } else {
-            for (at, _) in code
-                .match_indices("fn ")
-                .filter(|&(at, _)| !code[..at].ends_with(ident))
-            {
-                let name = code[at + 3..].chars().take_while(|&c| ident(c)).collect();
-                out.push((n + 1, name, contract));
-            }
-            contract = false;
-        }
-    }
-    out
 }
