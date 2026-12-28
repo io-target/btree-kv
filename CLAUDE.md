@@ -28,8 +28,9 @@ cargo run --release --example bench
 cargo run --release --features uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
-CI (`.github/workflows/ci.yml`) runs the first five. All must pass
-before a commit; until the change is committed, the dry run needs
+CI (`.github/workflows/ci.yml`) runs the first five and
+`scripts/coverage.sh`, whose page it keeps as an artifact of the run. All
+must pass before a commit; until the change is committed, the dry run needs
 `--allow-dirty`.
 
 ## Architecture

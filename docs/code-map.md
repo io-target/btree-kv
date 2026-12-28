@@ -85,7 +85,7 @@ against the source.
  scripts/tla.sh                checks the TLA+ models, and the traces of the crash tests, with the TLC that
                                scripts/tla.env names
  scripts/coverage.sh           runs examples/coverage.rs, which writes target/coverage.html
- .github/workflows/ci.yml      fmt, clippy, test, with and without all features; a publish dry run; the Verus proof; the TLA+ models
+ .github/workflows/ci.yml      fmt, clippy, test, with and without all features; a publish dry run; the coverage page; the Verus proof; the TLA+ models
 ```
 
 ## 2. Layers
