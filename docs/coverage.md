@@ -1,0 +1,59 @@
+# Coverage of formal verification
+
+Where the Verus contracts, the TLA+ models and the traced tests are, and
+where they are thin.
+
+## Contents
+
+- [1. The page](#1-the-page)
+- [2. The rules, and what checks each](#2-the-rules-and-what-checks-each)
+
+## 1. The page
+
+```sh
+scripts/coverage.sh        # writes target/coverage.html
+```
+
+The page is made from the source, so it is in no commit. It shows where a
+contract is present, not that the proofs pass: `scripts/verus.sh` and
+`scripts/tla.sh` do.
+
+| View | Shows | Filled by |
+|---|---|---|
+| Functions | For each source file, how many shipped functions have a Verus contract | The script, from the source |
+| Models | For each TLA+ model: its rules, its planted mistakes, and which tests are replayed against it | The script, from the model files and the test names |
+| Rules | The table below | By hand; the script checks the names in it |
+| Trusted | Every line of the trusted files and every function marked `external`, by layer | The script, from the source |
+
+## 2. The rules, and what checks each
+
+One row for each rule that spans the code. A cell of a check is empty, or
+names its evidence as `file::name`, with `<br>` between two of them:
+
+| Column | The name is |
+|---|---|
+| Verus proof | A function with a contract, in its source file |
+| TLA+ rule | A rule in the `.cfg` of a model |
+| Traced test | A crash test that `scripts/tla.sh` replays against the model of its layer |
+| Plain test | Any other test |
+| Lint | The lint, with no file. The script does not check it |
+
+`scripts/coverage.sh` fails if a name is not there. It cannot see whether
+the evidence proves the rule: that is the claim of whoever wrote the row.
+The last column says what is still not covered.
+
+| Rule | From | Verus proof | TLA+ rule | Traced test | Plain test | Lint | Not covered |
+|---|---|---|---|---|---|---|---|
+| No change spans an `.await` | `CLAUDE.md` | | | | `src/kv/tests.rs::a_batch_is_visible_before_it_is_durable`<br>`src/kv/tests.rs::commits_in_flight_are_recovered_in_lsn_order`<br>`src/tree/tree.rs::a_batch_is_seen_whole_or_not_at_all`<br>`src/tree/tree.rs::calls_in_flight_keep_the_tree_and_every_checkpoint_whole` | `clippy::await_holding_refcell_ref` | The lint sees a borrow that is held across an `.await`. It does not see two steps that must be one with an `.await` between them, nor state in a `Cell`. The `Kv` model takes apply and append as one step, and the traces cannot show an `.await` between the two: they note a batch only after its append |
+| Visible before durable | `CLAUDE.md` | | `src/kv/model/Kv.cfg::VisibleBeforeDurable` | `src/kv/tests.rs::a_crash_at_any_write_keeps_every_acknowledged_commit` | `src/kv/tests.rs::a_batch_is_visible_before_it_is_durable` | | Only at the size of the model, and for the runs of the traced tests |
+| Apply order = LSN order = WAL order = replay order | `CLAUDE.md` | | `src/kv/model/Kv.cfg::Order`<br>`src/kv/model/Kv.cfg::Recovery`<br>`src/wal/model/Wal.cfg::Replay` | `src/kv/tests.rs::a_crash_with_commits_and_checkpoints_in_flight_keeps_every_acknowledged_commit`<br>`src/wal/tests.rs::a_crash_keeps_every_durable_record_and_only_whole_records` | `src/kv/tests.rs::commits_in_flight_are_recovered_in_lsn_order`<br>`src/wal/tests.rs::records_come_back_in_order_with_their_lsn` | | Only at the size of the models. `Kv` replays by LSN only, and `Wal` has the chain of checksums but no batches: nothing joins the two models. A trace does not show which batch a record holds |
+| Nothing read from the device may panic | `CLAUDE.md` | `src/tree/page.rs::validate`<br>`src/tree/delta.rs::entries`<br>`src/tree/delta.rs::apply`<br>`src/tree/meta.rs::decode`<br>`src/tree/meta.rs::decode_bits`<br>`src/tree/alloc.rs::from_bytes`<br>`src/tree/batch.rs::decode`<br>`src/tree/batch.rs::next`<br>`src/wal/ring.rs::check_header`<br>`src/wal/ring.rs::check_unit`<br>`src/kv.rs::read_superblock`<br>`src/kv.rs::decode_meta` | | | `src/wal/tests.rs::damaged_bytes_end_the_replay_without_a_panic`<br>`src/tree/tree.rs::a_chain_that_names_an_interior_page_is_an_error_not_a_panic`<br>`src/tree/tree.rs::a_damaged_page_is_an_error_for_the_reads_that_need_it` | | `src/tree/tree.rs`, `Wal::open` and `Store::open` have no contract, and in `src/tree/core.rs` only three small functions have one. A page that is valid alone but wrong in its place is held by tests only. `check_header` asks its caller for a block inside the ring, and only the read before it, which the device refuses, sees to that |
+| A failed write or a broken internal rule poisons the store | `CLAUDE.md` | | | `src/wal/tests.rs::a_crash_keeps_every_durable_record_and_only_whole_records` | `src/tree/tree.rs::a_crash_at_any_write_of_a_checkpoint_leaves_the_old_or_the_new_tree` | | The tests see that `tree` refuses calls after a failed write of a checkpoint, and that `wal` refuses a record after a failed write of the log. No test sees the flag of `Store` itself, nor what happens after a broken internal rule. Errors are in neither model |
+| A checkpoint never writes over a page of the latest durable checkpoint | The second research note (#159), section 3.3 | | | | `src/tree/tree.rs::a_crash_at_any_write_of_a_checkpoint_leaves_the_old_or_the_new_tree`<br>`src/tree/tree.rs::heavy_changes_during_checkpoints_keep_every_checkpoint_whole_and_leak_no_page` | | The `Kv` model takes it from `tree`. The proof of the bitmap says that a page it hands out was free; nothing says when a page may become free |
+| The keys of a child lie in the range its parent gives it | #137 | | | | `src/tree/tree.rs::the_check_finds_a_child_that_holds_keys_of_the_next_one`<br>`src/tree/tree.rs::a_put_into_a_leaf_below_the_first_separator_of_a_wrong_page_is_an_error` | | No proof and no model has the order of keys across pages: `validate` checks one page alone |
+| What `open` does after a root slot is damaged | #157 | | | | `src/kv/tests.rs::a_damaged_newest_slot_after_the_log_wrapped_is_an_error`<br>`src/kv/tests.rs::a_damaged_newest_slot_loses_nothing_while_the_log_is_whole`<br>`src/kv/tests.rs::a_damaged_older_slot_does_no_harm`<br>`src/tree/tree.rs::a_damaged_root_slot_falls_back_to_the_other_slot` | | Neither model has damage: `Kv.tla` leaves it out and says so |
+| The device owns its buffers | `CLAUDE.md` | | | | | | The type `Device::Buf` holds it, so the compiler checks it. That the cache holds the buffer itself and not a copy is seen only by reading the code |
+| Zero-copy budget | `CLAUDE.md` | | | | `tests/budget.rs::allocation_budget` | | The test counts allocations, not copies into memory that is there already |
+| No runtime dependency | `CLAUDE.md` | | | | | | Held by reading the code only |
+| Keep sharing possible later | `CLAUDE.md` | | | | | | Held by reading the code only |
+| No `unsafe` outside `uring` and `tests/budget.rs` | `CLAUDE.md` | | | | | `unsafe_code` | Without the feature `uring`, `src/lib.rs` forbids it, and no `allow` gets past that. An `allow` on code that is built only with the feature does |

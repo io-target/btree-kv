@@ -1,5 +1,6 @@
 //! Writes `target/coverage.html`: where the Verus contracts are in the source, what the TLA+ models check, which tests
-//! are replayed against them, and what the proofs trust. Run it with `scripts/coverage.sh`.
+//! are replayed against them, what checks each rule of the project, and what the proofs trust. Run it with
+//! `scripts/coverage.sh`. It fails if the table of the rules, `docs/coverage.md`, names what is not there.
 //!
 //! It only reads files of the repository, so it needs neither Verus nor Java. What a function and a contract line are,
 //! it takes from the parser of the gate, `tests/proved.rs`.
@@ -10,6 +11,7 @@
 mod contracts;
 
 use contracts::{Function, State, WHOLE, functions};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -23,6 +25,23 @@ const STATES: [(&str, &str); 4] = [
     ("unreadable", "that Verus cannot read today"),
     ("none", "with no contract"),
 ];
+
+const RULES: &str = "docs/coverage.md";
+
+/// The columns of the table of the rules.
+const COLUMNS: [&str; 8] = [
+    "Rule",
+    "From",
+    "Verus proof",
+    "TLA+ rule",
+    "Traced test",
+    "Plain test",
+    "Lint",
+    "Not covered",
+];
+
+/// The columns of `COLUMNS` whose names must exist.
+const CHECKED: std::ops::Range<usize> = 2..6;
 
 fn main() -> ExitCode {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -57,6 +76,8 @@ fn page(root: &Path) -> Result<String, String> {
     let mut models_view = String::new();
     let mut trusted_view = String::new();
     let mut total = [0; 4];
+    // for each column of `CHECKED`, what a row may name
+    let mut known: [HashSet<String>; 4] = Default::default();
     for layer in LAYERS {
         let sources = sources_of(root, layer)?;
         let mut rows = String::new();
@@ -68,6 +89,9 @@ fn page(root: &Path) -> Result<String, String> {
                 *sum += n;
             }
             rows += &row(&s.path, &found);
+            // a contract with `external_body` is believed, not proved
+            let proved = found.iter().filter(|f| f.state == State::Contract && !f.external);
+            known[0].extend(proved.map(|f| format!("{}::{}", s.path, f.name)));
         }
         // proof files too: a lemma can be believed without a proof
         for s in &sources {
@@ -80,7 +104,17 @@ fn page(root: &Path) -> Result<String, String> {
         }
         functions_view += &format!("<h3>{layer}</h3><p>{}</p>{}{rows}", in_words(sum), bar(sum));
 
-        models_view += &models_of_layer(layer, &models(root, layer)?, &sources);
+        let models = models(root, layer)?;
+        models_view += &models_of_layer(layer, &models, &sources);
+        for m in &models {
+            known[1].extend(m.rules.iter().map(|rule| format!("{}::{rule}", m.cfg)));
+        }
+        for s in &sources {
+            for test in tests_of(&s.text) {
+                let traced = !models.is_empty() && is_traced(&s.path, layer, test);
+                known[if traced { 2 } else { 3 }].insert(format!("{}::{test}", s.path));
+            }
+        }
 
         trusted_view += &format!("<h3>{layer}</h3>");
         let trusted = format!("src/{layer}/trusted.rs");
@@ -98,6 +132,12 @@ fn page(root: &Path) -> Result<String, String> {
             format!("<p>Marked <code>external</code>:</p><ul>{external}</ul>")
         };
     }
+    let mut others = Vec::new();
+    rust_files(root, "tests", &mut others)?;
+    for s in &others {
+        known[3].extend(tests_of(&s.text).iter().map(|test| format!("{}::{test}", s.path)));
+    }
+    let rules_view = rules_table(&rules(&read(root, RULES)?, &known)?);
     let legend: String = STATES
         .iter()
         .map(|(class, name)| format!("<span><i class=\"{class}\"></i> {name}</span>"))
@@ -115,6 +155,9 @@ fn page(root: &Path) -> Result<String, String> {
          <h2>Models</h2><p>The TLA+ models. A planted mistake is a change that breaks the model, and that TLC must \
          report. A traced test is a crash test whose runs <code>scripts/tla.sh</code> replays against the model of its \
          layer.</p>\n{models_view}\n\
+         <h2>Rules</h2><p>What checks each rule of the project: the table of <code>{RULES}</code>, kept by hand. That \
+         a name in it exists is checked, not that it proves the rule. A rule with a mark has no proof and no model \
+         rule.</p>\n{rules_view}\n\
          <h2>Trusted</h2><p>What the proofs rest on and Verus does not check: the trusted file of each layer, and \
          each function marked <code>external</code> or <code>external_body</code>, in proof files too. An \
          <code>assume</code> or <code>admit</code> inside a proof, and a trait or type that a proof file declares to \
@@ -280,6 +323,68 @@ fn models_of_layer(layer: &str, models: &[Model], sources: &[Source]) -> String 
     out + &format!("<details><summary>{traced_count} of {all} tests are traced</summary>{lists}</details>")
 }
 
+/// The rows of the table of the rules in `text`, as cells of Markdown. The error says which rows name something that
+/// is not in the set of its column in `known`.
+fn rules(text: &str, known: &[HashSet<String>; 4]) -> Result<Vec<Vec<String>>, String> {
+    let cells = |line: &str| -> Vec<String> {
+        let line = line.trim().trim_start_matches('|').trim_end_matches('|');
+        line.split('|').map(|cell| cell.trim().to_string()).collect()
+    };
+    let mut lines = (1..).zip(text.lines()).skip_while(|(_, line)| cells(line) != COLUMNS);
+    if lines.next().is_none() {
+        return Err(format!("{RULES}: no table with the columns {}", COLUMNS.join(", ")));
+    }
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    // the line under the names of the columns is no row; the table ends at an empty line, as on GitHub
+    for (n, line) in lines.skip(1).take_while(|(_, line)| !line.trim().is_empty()) {
+        let row = cells(line);
+        if !line.starts_with('|') {
+            errors.push(format!("{RULES}:{n}: a row begins with `|`"));
+            continue;
+        }
+        if row.len() != COLUMNS.len() {
+            errors.push(format!("{RULES}:{n}: {} cells, not {}", row.len(), COLUMNS.len()));
+            continue;
+        }
+        for (i, known) in CHECKED.zip(known) {
+            for item in row[i].split("<br>").map(str::trim).filter(|item| !item.is_empty()) {
+                let name = item.strip_prefix('`').and_then(|item| item.strip_suffix('`'));
+                if !name.is_some_and(|name| known.contains(name)) {
+                    errors.push(format!("{RULES}:{n}: {}: not there: {item}", COLUMNS[i]));
+                }
+            }
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() && errors.is_empty() {
+        errors.push(format!("{RULES}: the table has no row"));
+    }
+    if errors.is_empty() {
+        Ok(rows)
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+fn rules_table(rows: &[Vec<String>]) -> String {
+    let head: String = COLUMNS.iter().map(|c| format!("<th scope=\"col\">{c}</th>")).collect();
+    let mut out = format!("<div class=\"wide\"><table><tr>{head}</tr>");
+    for row in rows {
+        let formal = !row[2].is_empty() || !row[3].is_empty();
+        out += if formal { "<tr>" } else { "<tr class=\"informal\">" };
+        for (i, cell) in row.iter().enumerate() {
+            let mut html = code(cell).replace("&lt;br&gt;", "<br>");
+            if i == 0 && !formal {
+                html += "<br><b>no proof, no model rule</b>";
+            }
+            out += &format!("<td>{html}</td>");
+        }
+        out += "</tr>";
+    }
+    out + "</table></div>"
+}
+
 fn names_in(root: &Path, dir: &str) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for entry in fs::read_dir(root.join(dir)).map_err(|e| format!("{dir}: {e}"))? {
@@ -412,6 +517,11 @@ details, .empty { margin: .25rem 0; padding: .4rem .8rem; background: var(--pape
 summary { cursor: pointer }
 .empty { color: var(--muted) }
 pre { overflow-x: auto }
+.wide { overflow-x: auto }
+table { border-collapse: collapse; min-width: 90rem }
+th, td { border: 1px solid var(--silver); padding: .4rem .6rem; text-align: left; vertical-align: top }
+.informal td:first-child { border-left: 4px solid var(--accent) }
+.informal b { color: var(--accent) }
 ul { columns: 18rem; margin-top: 0 }
 .bar { display: flex; height: .6rem; margin: .3rem 0 }
 .bar i { min-width: 2px }
@@ -498,6 +608,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_row_that_names_what_is_not_there_fails() {
+        let known = [
+            "src/a.rs::f",
+            "src/a/model/A.cfg::R",
+            "src/a/tests.rs::a_crash_t",
+            "src/a.rs::t",
+        ]
+        .map(|name| HashSet::from([name.to_string()]));
+        let head = format!(
+            "# Title\n\n| A | B |\n|---|---|\n\n| {} |\n|---|\n",
+            COLUMNS.join(" | ")
+        );
+        let good = "| No `x` | #1 | `src/a.rs::f` | `src/a/model/A.cfg::R` | `src/a/tests.rs::a_crash_t` \
+                    | `src/a.rs::t`<br>`src/a.rs::t` | `any::lint` | All `else` |";
+        let empty = "| Rule | #2 | | | | | | |";
+        let table = |row: &str| format!("{head}{empty}\n{row}\n\nMore text.\n");
+
+        let rows = rules(&table(good), &known).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (&rows[0][..2], &rows[1][7][..]),
+            (&["Rule".into(), "#2".into()][..], "All `else`")
+        );
+        let html = rules_table(&rows);
+        assert_eq!(html.matches("no proof, no model rule").count(), 1, "{html}");
+        assert!(
+            html.contains("<code>src/a.rs::t</code><br><code>src/a.rs::t</code>"),
+            "{html}"
+        );
+
+        // the row is line 9
+        for (from, to, column) in [
+            ("`src/a.rs::f`", "`src/a.rs::gone`", "Verus proof"),
+            ("A.cfg::R", "A.cfg::Gone", "TLA+ rule"),
+            ("a_crash_t", "a_crash_gone", "Traced test"),
+            ("`src/a/tests.rs::a_crash_t`", "`src/a.rs::t`", "Traced test"),
+            ("<br>`src/a.rs::t`", "<br>`src/a.rs::gone`", "Plain test"),
+            ("`src/a.rs::f`", "src/a.rs::f", "Verus proof"),
+            ("`src/a.rs::f`", "`src/a.rs::f` in part", "Verus proof"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good);
+            let error = rules(&table(&bad), &known).unwrap_err();
+            let start = format!("docs/coverage.md:9: {column}: not there: ");
+            assert!(error.starts_with(&start) && error.lines().count() == 1, "{to}: {error}");
+        }
+        assert!(
+            rules(&table("| Rule | #3 |"), &known)
+                .unwrap_err()
+                .contains(":9: 2 cells")
+        );
+        let bare = good.trim_start_matches("| ");
+        assert!(
+            rules(&table(bare), &known)
+                .unwrap_err()
+                .contains(":9: a row begins with")
+        );
+        assert!(rules(&head, &known).unwrap_err().contains("no row"));
+        assert!(
+            rules(&table(good).replace("Lint", "Lints"), &known)
+                .unwrap_err()
+                .contains("no table")
+        );
+    }
+
     /// The whole run, on the repository as it is.
     #[test]
     fn the_page_of_the_repository_is_made() {
@@ -507,6 +683,7 @@ mod tests {
             "<code>src/tree/alloc.rs</code>",
             "<h3>uring</h3>",
             "<code>VisibleBeforeDurable</code>",
+            "<code>src/kv/model/Kv.cfg::VisibleBeforeDurable</code>",
             "Seq&lt;u8&gt;", // from a trusted file
         ] {
             assert!(page.contains(part), "{part}");

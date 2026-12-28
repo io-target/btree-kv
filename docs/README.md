@@ -114,6 +114,7 @@ single changes on top of these.
 | [`disk-format.md`](disk-format.md) | Every structure on the device, field by field, with a dumped store | 15 min |
 | [`code-map.md`](code-map.md) | Which file does what, and a reading order through the code | 15 min |
 | [`contributing.md`](contributing.md) | The rules every change must keep, tests, commit style | 10 min |
+| [`coverage.md`](coverage.md) | Which rule is checked by which proof, model or test, and what is not covered | 5 min |
 | [`glossary.md`](glossary.md) | The words used in the code and the docs | look-up |
 | [`improvements.md`](improvements.md) | Research, what was tried and measured on NVMe, and what format 2 took from it | 15 min |
 | [`plan.md`](plan.md) | The agreed design and why each decision was made | 20 min |

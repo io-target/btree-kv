@@ -80,6 +80,7 @@ against the source.
  examples/coverage.rs          writes the page of what the proofs cover (not in the package)
  bench/ceph-rust/kv.rs         the same workload for ceph-rust (not part of the crate)
  docs/                         plan, design, and these guides
+ docs/coverage.md              the rules of the project and what checks each; scripts/coverage.sh checks its names
  scripts/verus.sh              runs the Verus proofs with the release that scripts/verus.env names
  scripts/tla.sh                checks the TLA+ models, and the traces of the crash tests, with the TLC that
                                scripts/tla.env names

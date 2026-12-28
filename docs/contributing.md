@@ -61,6 +61,12 @@ to `UNREADABLE` in `tests/contracts/mod.rs`. For each TLA+ model the page
 has its rules, its planted mistakes, and the tests of the layer that are
 replayed against it, and those that are not.
 
+The page also has the table of [`coverage.md`](coverage.md), which says for
+each rule of the project what checks it. The script fails if a row names a
+proof, a model rule or a test that is not there: a commit that renames or
+removes one changes the row too. A PR that adds a proof or a model rule for
+a row changes the table in a docs commit of its own.
+
 A change to a TLA+ model (`src/*/model/`), to the order in which `kv`
 writes the tree and the log, or to the order of the writes and syncs of
 `wal`, must also pass `scripts/tla.sh`. It checks each model with TLC, then
