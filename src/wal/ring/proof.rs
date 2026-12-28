@@ -1,8 +1,10 @@
 //! What Verus proves about the log: the check of a unit's header, [`Shape::check_header`](super::Shape::check_header),
 //! and of a whole unit, [`Shape::check_unit`](super::Shape::check_unit); the room rule,
 //! [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room); and that every step of
-//! the bookkeeping keeps [`state_ok`], which says that the units are a chain. Only the feature `verify`
-//! compiles this file, and only `cargo verus verify --features verify` reads the contracts: a plain build erases them.
+//! the bookkeeping keeps [`state_ok`], which says that the units are a chain; and which unit
+//! [`State::position_after`](super::State::position_after) and [`State::release`](super::State::release) pick. Only
+//! the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts: a
+//! plain build erases them.
 
 use super::{Error, Group, Lsn, Position, Result, Shape, State, Unit};
 use crate::io::Geometry;
@@ -694,10 +696,12 @@ pub(in crate::wal) open spec fn counted(st: &State) -> bool {
     st.used == total(st.units@, 0)
 }
 
-/// The loop of `release`: some units are gone from the front, and `used` is the blocks of the rest.
-pub(in crate::wal) open spec fn releasing(old: &State, st: &State) -> bool {
+/// The loop of `release`: some units are gone from the front, none of them starts at `pos`, and `used` is the blocks of
+/// the rest.
+pub(in crate::wal) open spec fn releasing(old: &State, st: &State, pos: Position) -> bool {
     let i = old.units@.len() - st.units@.len();
     &&& 0 <= i <= old.units@.len()
+    &&& forall|j: int| 0 <= j < i ==> (#[trigger] old.units@[j]).at != pos
     &&& forall|j: int| 0 <= j < st.units@.len() ==> st.units@[j] == old.units@[i + j]
     &&& st.used == total(old.units@, i)
     &&& st.head == old.head
@@ -710,11 +714,18 @@ pub(in crate::wal) open spec fn released(old: &State, st: &State, i: int) -> boo
     st.units@.len() + i == old.units@.len()
 }
 
-/// The contract of `release`: it keeps `state_ok`, and no more blocks are in use than before.
-pub(in crate::wal) open spec fn release_post(old: &State, st: &State) -> bool {
+/// The contract of `release`: the units before the first one that starts at `pos` are gone, or all if none does. It
+/// keeps `state_ok`, and no more blocks are in use than before.
+pub(in crate::wal) open spec fn release_post(old: &State, st: &State, pos: Position) -> bool {
     &&& forall|sh: &Shape| state_ok(old, sh) ==> #[trigger] state_ok(st, sh)
     &&& st.used <= old.used
-    &&& releasing(old, st)
+    &&& releasing(old, st, pos)
+    &&& stopped(st, pos)
+}
+
+/// Where `release` stops: the oldest unit left starts at `pos`, or no unit is left.
+pub(in crate::wal) open spec fn stopped(st: &State, pos: Position) -> bool {
+    st.units@.len() > 0 ==> st.units@[0].at == pos
 }
 
 // ------------------------------------------------------------ why each step keeps `state_ok`
@@ -900,12 +911,13 @@ proof fn put_unit_is_ready(st: &State, sh: &Shape, b: &[u8], group: &Group, bloc
     taken_counts(group.records@, 0);
 }
 
-pub(in crate::wal) proof fn release_keeps(old: &State, st: &State)
+pub(in crate::wal) proof fn release_keeps(old: &State, st: &State, pos: Position)
     requires
         counted(old),
-        releasing(old, st),
+        releasing(old, st, pos),
+        stopped(st, pos),
     ensures
-        release_post(old, st),
+        release_post(old, st, pos),
 {
     let i = old.units@.len() - st.units@.len();
     total_of_rest(old.units@, st.units@, i, 0);
@@ -937,6 +949,56 @@ proof fn later_is_first(units: Seq<Unit>, lsn: Lsn, i: int)
 {
     if i < units.len() && units[i].last <= lsn {
         later_is_first(units, lsn, i + 1);
+    }
+}
+
+/// Number `j` of a chain starts as many blocks behind number `i` as the units from `i` up to `j` have, round the ring.
+proof fn blocks_between(sh: &Shape, units: Seq<Unit>, head: Position, i: int, j: int)
+    requires
+        chain(sh, units, head),
+        head.block < sh.blocks,
+        0 <= i <= j <= units.len(),
+    ensures
+        start(units, head, j).block == (start(units, head, i).block + total(units, i) - total(units, j)) % sh.blocks as int,
+    decreases j - i,
+{
+    let n = sh.blocks as int;
+    if i < j {
+        blocks_between(sh, units, head, i + 1, j);
+        let rest = total(units, i + 1) - total(units, j);
+        vstd::arithmetic::div_mod::lemma_add_mod_noop_right(rest, units[i].at.block + units[i].blocks, n);
+    } else if j < units.len() {
+        vstd::arithmetic::div_mod::lemma_small_mod(units[j].at.block as nat, n as nat);
+    } else {
+        vstd::arithmetic::div_mod::lemma_small_mod(head.block as nat, n as nat);
+    }
+}
+
+/// Two places of the chain are at the same block only if they are the oldest unit and the head, and the ring is
+/// full. So no two units start at the same position.
+proof fn one_start(st: &State, sh: &Shape, i: int, j: int)
+    requires
+        state_ok(st, sh),
+        0 <= i < j <= st.units@.len(),
+        start(st.units@, st.head, i).block == start(st.units@, st.head, j).block,
+    ensures
+        i == 0,
+        j == st.units@.len(),
+        st.used == sh.blocks,
+{
+    let (units, n) = (st.units@, sh.blocks as int);
+    let b = units[i].at.block as int;
+    let between = total(units, i) - total(units, j);
+    blocks_between(sh, units, st.head, i, j);
+    total_from(units, 0, i);
+    total_from(units, i + 1, j);
+    // 1 <= between <= n, and it is a multiple of n
+    let q: int = if b + between < n { 0 } else { 1 };
+    if between < n {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(b + between, n, q, b + between - q * n);
+    }
+    if 0 < i {
+        total_from(units, 1, i);
     }
 }
 
@@ -1092,6 +1154,10 @@ fn a_position_skips_no_record(st: &State, sh: &Shape, lsn: Lsn) -> (r: Position)
     st.position_after(lsn)
 }
 
+/// What a checkpoint does with the log: the position after `lsn`, then a release up to it. Units that are written
+/// between the two go behind the others; here there are none. `state_ok` still holds, no unit with a record after `lsn`
+/// is given up, and all units before the first of them are. One state is left out: a full ring whose oldest unit has
+/// the position of the head. Then no unit holds a record, and all stay.
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
 fn a_release_keeps_state_ok(st: &mut State, sh: &Shape, lsn: Lsn)
     requires
@@ -1099,9 +1165,19 @@ fn a_release_keeps_state_ok(st: &mut State, sh: &Shape, lsn: Lsn)
     ensures
         state_ok(final(st), sh),
         final(st).used <= old(st).used,
+        final(st).units@.len() >= old(st).units@.len() - later(old(st).units@, lsn, 0),
+        old(st).used < sh.blocks || old(st).units@[0].at != old(st).head ==> final(st).units@.len() == old(st).units@.len()
+            - later(old(st).units@, lsn, 0),
 {
     let pos = st.position_after(lsn);
     st.release(pos);
+    proof {
+        let (i, k) = (later(old(st).units@, lsn, 0), old(st).units@.len() - st.units@.len());
+        later_is_first(old(st).units@, lsn, 0);
+        if k < i {
+            one_start(old(st), sh, k, i);
+        }
+    }
 }
 
 /// A pad unit that was written passes `check_header` with the rest of the ring, which is its block count.

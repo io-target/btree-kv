@@ -301,9 +301,9 @@ impl State {
     }
 
     /// Give the units before `pos` back to the ring.
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::counted(old(self)) ensures proof::release_post(old(self), final(self))))]
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::counted(old(self)) ensures proof::release_post(old(self), final(self), pos)))]
     pub(super) fn release(&mut self, pos: Position) {
-        #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::releasing(old(self), self) invariant_except_break proof::released(old(self), self, it.index@)))]
+        #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::releasing(old(self), self, pos) invariant_except_break proof::released(old(self), self, it.index@) ensures proof::stopped(self, pos)))]
         for _ in 0..self.units.len() {
             if self.units[0].at == pos {
                 break;
@@ -312,7 +312,7 @@ impl State {
             self.units.pop_front();
         }
         #[cfg(feature = "verify")]
-        proof!(proof::release_keeps(old(self), self));
+        proof!(proof::release_keeps(old(self), self, pos));
     }
 }
 
