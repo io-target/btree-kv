@@ -260,10 +260,10 @@ pub(in crate::wal) open spec fn after_post(sh: &Shape, unit: &Unit, crc: u32, r:
     &&& r.prev_crc == crc
 }
 
-/// `b` holds the `blocks` blocks that were read.
+/// `b` holds the `blocks` blocks of the unit, or of a pad unit at least the first: no more of it is read.
 pub(in crate::wal) open spec fn check_unit_pre(sh: &Shape, b: &[u8], at: Position, blocks: u64) -> bool {
     &&& check_header_pre(sh, b, at)
-    &&& b.len() >= blocks * sh.bs
+    &&& u32_in(b, 36) & super::PAD == 0 ==> b.len() >= blocks * sh.bs
 }
 
 /// A unit that `check_unit` returns is the one that the header states: it lies inside the ring, and its last LSN
