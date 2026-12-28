@@ -1,5 +1,6 @@
 //! What Verus proves about the log: the check of a unit's header, [`Shape::check_header`](super::Shape::check_header),
-//! and of a whole unit, [`Shape::check_unit`](super::Shape::check_unit); the room rule,
+//! and of a whole unit, [`Shape::check_unit`](super::Shape::check_unit), which accepts what
+//! [`encode`](super::encode) wrote; the room rule,
 //! [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room); and that every step of
 //! the bookkeeping keeps [`state_ok`], which says that the units are a chain; and which unit
 //! [`State::position_after`](super::State::position_after) and [`State::release`](super::State::release) pick. Only
@@ -1235,36 +1236,57 @@ fn a_release_keeps_state_ok(st: &mut State, sh: &Shape, lsn: Lsn)
     }
 }
 
-/// A pad unit that was written passes `check_header` with the rest of the ring, which is its block count.
+/// Records that lie at their places fill the bytes from the place of record `i` on.
+proof fn written_fills(b: &[u8], records: Seq<Vec<u8>>, i: int)
+    requires
+        0 <= i <= records.len(),
+        forall|j: int| i <= j < records.len() ==> #[trigger] lies(b, records, j),
+    ensures
+        fills(b, place(records, i), super::HDR + taken(records, 0), (records.len() - i) as nat),
+    decreases records.len() - i,
+{
+    if i < records.len() {
+        assert(lies(b, records, i));
+        written_fills(b, records, i + 1);
+    }
+}
+
+/// A pad unit that was written passes `check_unit`, as the unit at the same position with the rest of the ring as
+/// its blocks and no record.
 #[expect(dead_code, reason = "only Verus reads it")]
-fn a_pad_header_passes(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit) -> (r: Option<u64>)
+fn a_pad_round_trips(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit) -> (r: Option<Unit>)
     requires
         check_header_pre(sh, old(b), unit.at),
         unit.blocks == sh.blocks - unit.at.block,
+        1 <= unit.at.lsn,
     ensures
-        r == Some(unit.blocks),
+        r matches Some(u) && u.at == unit.at && u.blocks == unit.blocks && u.last + 1 == unit.at.lsn,
 {
     super::encode(id, b, unit, super::PAD, &[]);
     assert(super::PAD & super::PAD != 0) by (bit_vector);
-    sh.check_header(id, b, unit.at)
+    sh.check_unit(id, b, unit.at, unit.blocks)
 }
 
-/// A unit of records that was written passes `check_header` with its block count: the blocks its records need,
-/// if they fit a unit and the unit ends before the ring does.
+/// A unit of records that was written passes `check_unit`, as the unit at the same position with the same blocks
+/// and the same number of records: if the records fit a unit, the unit has the blocks they need and ends before the
+/// ring does, and the LSNs fit.
 #[expect(dead_code, reason = "only Verus reads it")]
-fn a_unit_header_passes(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit, records: &[Vec<u8>]) -> (r: Option<u64>)
+fn a_unit_round_trips(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit, records: &[Vec<u8>]) -> (r: Option<Unit>)
     requires
         check_header_pre(sh, old(b), unit.at),
         encode_pre(old(b), records),
         taken(records@, 0) <= sh.max_unit,
         unit.blocks == self::unit(sh, taken(records@, 0) as int),
         unit.at.block + unit.blocks <= sh.blocks,
+        old(b).len() >= unit.blocks * sh.bs,
+        1 <= unit.at.lsn + records.len() <= u64::MAX,
     ensures
-        r == Some(unit.blocks),
+        r matches Some(u) && u.at == unit.at && u.blocks == unit.blocks && u.last + 1 == unit.at.lsn + records.len(),
 {
     super::encode(id, b, unit, 0, records);
     assert(0u32 & super::PAD == 0) by (bit_vector);
-    sh.check_header(id, b, unit.at)
+    proof { written_fills(b, records@, 0); }
+    sh.check_unit(id, b, unit.at, unit.blocks)
 }
 
 } // verus!
