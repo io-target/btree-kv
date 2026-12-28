@@ -30,6 +30,8 @@ const FOLD_AT: usize = 75;
 const FOLD_LONGEST: usize = 4096;
 const FOLD_OLDEST: usize = 64;
 
+#[cfg(feature = "verify")]
+mod proof;
 mod scan;
 pub use scan::Cursor;
 
@@ -209,6 +211,7 @@ pub(crate) struct Pos {
     index: usize,
 }
 
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 pub(crate) struct Core<D: Device> {
     pub dev: D,
     psz: usize,
