@@ -53,7 +53,7 @@ against the source.
  src/tree/core/scan.rs         Cursor, one scan step, predecessor
  src/tree/tree.rs              Tree: the async layer
  src/tree/batch.rs             Batch and its byte format
- src/tree/batch/proof.rs       what Verus proves about the decoder (feature `verify`)
+ src/tree/batch/proof.rs       what Verus proves about the batch (feature `verify`)
  src/tree/delta.rs             leaf delta formats
  src/tree/delta/proof.rs       what Verus proves about the decoders of a delta page and `apply` (feature `verify`)
  src/tree/meta.rs              root slot and bitmap page formats
