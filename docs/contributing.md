@@ -40,9 +40,9 @@ If the right Verus or its Rust is missing, it says what to install; see
 their own.
 
 A module is *proved whole* when every function that ships in it has a
-contract line. `tests/proved.rs` lists the files of such modules in
-`WHOLE`, and fails with the name of a function that has none. Test code
-under `#[cfg(test)]` is not counted. To add a file:
+contract line. `WHOLE` in `tests/contracts/mod.rs` lists the files of
+such modules, and `tests/proved.rs` fails with the name of a function
+that has none. Test code under `#[cfg(test)]` is not counted. To add a file:
 
 1. Give each of its functions a contract line,
    `#[cfg_attr(feature = "verify", verus_spec(...))]`.
@@ -50,6 +50,23 @@ under `#[cfg(test)]` is not counted. To add a file:
    Verus proves it.
 3. Add the path of the file to `WHOLE`. A submodule in a file of its own
    needs its own entry.
+
+`scripts/coverage.sh` writes `target/coverage.html`, a page that shows
+for each file which functions have a contract, which do not, and what the
+proofs trust. It reads the source only, in about a second, so it needs
+neither Verus nor Java. It shows that a contract is there, not that the
+proofs pass. An `async fn` is shown as one that Verus cannot read today.
+For any other function that it cannot read, add an entry with the reason
+to `UNREADABLE` in `tests/contracts/mod.rs`. For each TLA+ model the page
+has its rules, its planted mistakes, and the tests of the layer that are
+replayed against it, and those that are not.
+
+The page also has the table of [`coverage.md`](coverage.md), which says for
+each rule of the project what checks it. The script fails if a row names a
+proof, a model rule or a test that is not there: a commit that renames or
+removes one changes the row too. A PR that adds a proof or a model rule for
+a row changes the table in a docs commit of its own. CI runs the script and
+keeps the page as an artifact of the run.
 
 A change to a TLA+ model (`src/*/model/`), to the order in which `kv`
 writes the tree and the log, or to the order of the writes and syncs of
@@ -86,7 +103,7 @@ should fail; if none does, add the test.
 | **Keep sharing possible later** | No `Rc` or other thread-bound types in public signatures | Review |
 | **No `unsafe` in the engine** | Only the `uring` module and the counting allocator of `tests/budget.rs` may use it | `lib.rs` forbids it without the feature `uring`, and so does each example and integration test but `budget.rs`; the lints in `Cargo.toml` deny it everywhere else |
 | **The layers** | `tree` and `wal` must not know each other; no layer names one above it | `tests/layers.rs` |
-| **A module proved whole stays whole** | A new function in a file that `tests/proved.rs` lists comes with its contract line | `tests/proved.rs` |
+| **A module proved whole stays whole** | A new function in a file that `WHOLE` lists comes with its contract line | `tests/proved.rs` |
 | **Few, small dependencies** | Today: `crc32c`; `io-uring` and `libc` behind the feature `uring`; `bytes` behind a feature; `vstd` behind the internal feature `verify` | Review |
 
 ### A common mistake

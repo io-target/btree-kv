@@ -16,6 +16,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # the page of what the proofs and models cover; it fails if docs/coverage.md names what is not there
+      - run: scripts/coverage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: target/coverage.html
+          if-no-files-found: error
       # what crates.io would get: the package is built from its own files; nothing is uploaded
       - run: cargo publish --dry-run
 

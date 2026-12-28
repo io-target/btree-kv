@@ -22,13 +22,15 @@ cargo test --workspace --all-features
 cargo publish --dry-run                     # packages the crate and builds it from the package; uploads nothing
 scripts/verus.sh            # the Verus proofs; checks the Verus release and its Rust first, installs nothing
 scripts/tla.sh              # the TLA+ models, with TLC, and the traces of the crash tests of `kv` and `wal` against them; checks Java, the pinned tla2tools.jar and cargo first, installs nothing
+scripts/coverage.sh         # writes target/coverage.html: where the contracts are, what the models check, what checks each rule, and what is trusted; reads the source only, needs neither Verus nor Java
 cargo test a_crash_tears        # one test, by a part of its name
 cargo run --release --example bench
 cargo run --release --features uring --example bench_uring -- <path> [mode]   # the same on a file or drive; overwrites <path>
 ```
 
-CI (`.github/workflows/ci.yml`) runs the first five. All must pass
-before a commit; until the change is committed, the dry run needs
+CI (`.github/workflows/ci.yml`) runs the first five and
+`scripts/coverage.sh`, whose page it keeps as an artifact of the run. All
+must pass before a commit; until the change is committed, the dry run needs
 `--allow-dirty`.
 
 ## Architecture
@@ -111,6 +113,10 @@ These come from `docs/plan.md` and must hold in every commit:
   If a decision in `docs/plan.md` changes, change the plan too.
   `docs/contributing.md` changes only when the way of working changes
   (a command, a tool, a CI step), not for a feature or a proof.
+- **`docs/coverage.md`** says what checks each rule. A PR that adds a proof
+  or a model rule for one of its rows changes the table in a docs commit of
+  its own, as for `docs/design.md`. A commit that renames or removes what a
+  row names changes the row at once, or `cargo test` fails.
 - **Doc style:** simple English, short paragraphs, tables and diagrams
   before prose.
 - **`README.md` is the crate docs** (`lib.rs` includes it), on GitHub,

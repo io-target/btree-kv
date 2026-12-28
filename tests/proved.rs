@@ -1,29 +1,17 @@
 //! A module is proved whole when every function that ships in it has a Verus contract. Verus does not check that: a
 //! function that loses its contract line only makes it verify less. This test does, for the files in `WHOLE`.
 //!
-//! It reads the text of a file, so it needs neither Verus nor the feature `verify`. It relies on the shape that
-//! `cargo fmt` gives the code:
-//!
-//! | What | How it is found |
-//! |---|---|
-//! | A function | The word `fn` and a name, at any depth |
-//! | Its contract line | `#[cfg_attr(feature = "verify", verus_spec(...))]` among its attributes. A bare `verus_spec` states no contract |
-//! | Test code | The item under `#[cfg(test)]`: it ends before the next line with the same indentation that begins something |
+//! It reads the text of a file, as `tests/contracts/mod.rs` says, so it needs neither Verus nor the feature `verify`.
 //!
 //! It says only that a contract is there, not that the contract says enough or that Verus proves the body.
 
 #![forbid(unsafe_code)]
 
+mod contracts;
+
+use contracts::{ASYNC, State, UNREADABLE, WHOLE};
 use std::fs;
 use std::path::Path;
-
-/// The files that are proved whole. A module in a file of its own needs its own entry.
-const WHOLE: &[&str] = &[
-    "src/tree/alloc.rs",
-    "src/tree/batch.rs",
-    "src/tree/meta.rs",
-    "src/wal/ring.rs",
-];
 
 #[test]
 fn every_function_of_a_whole_module_has_a_contract_line() {
@@ -102,41 +90,77 @@ fn the_check_sees_every_function_and_its_contract() {
 
 /// The functions that ship in a file: (line number, name, has a contract line).
 fn functions(text: &str) -> Vec<(usize, String, bool)> {
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
-    let mut out = Vec::new();
-    let mut contract = false;
-    // inside test code: the indentation of its `#[cfg(test)]`, and whether the item under it has begun
-    let mut test = None;
-    for (n, line) in text.lines().enumerate() {
-        let indent = line.len() - line.trim_start().len();
-        let code = line.split("//").next().unwrap().trim();
-        if code.is_empty() {
-            continue;
-        }
-        if let Some((at, begun)) = test {
-            // a line that goes on with the item: the end of its arguments or body, or its `where`
-            let goes_on = code.starts_with(['}', ')', ']', '>', '{']) || code.starts_with("where");
-            if indent > at || indent == at && (!begun || goes_on) {
-                test = Some((at, begun || indent == at && !code.starts_with('#')));
-                continue;
+    contracts::functions("", text)
+        .into_iter()
+        .map(|f| (f.line, f.name, f.state == State::Contract))
+        .collect()
+}
+
+#[test]
+fn each_function_is_in_one_state() {
+    let state = |file, code: &str| contracts::functions(file, code).pop().unwrap().state;
+    let contract = r#"#[cfg_attr(feature = "verify", verus_spec(requires proof::pre(p)))]"#;
+    let external = r#"#[cfg_attr(feature = "verify", verus_verify(external))]"#;
+    let external_body = r#"#[cfg_attr(feature = "verify", verus_verify(external_body))]"#;
+    let uring = State::Unreadable(UNREADABLE.iter().find(|e| e.0 == "src/uring.rs").unwrap().2);
+
+    for above in [
+        external,
+        external_body,
+        r#"#[cfg_attr(feature = "verify", vstd::prelude::verus_verify(external))]"#,
+        r#"#[cfg_attr(feature = "verify", verus_verify(external, rlimit(40)))]"#,
+        "#[verifier::external]",
+    ] {
+        for code in ["fn f() {}", "#[inline]\npub async fn f() {}"] {
+            for file in ["src/wal.rs", "src/uring.rs"] {
+                assert_eq!(state(file, &format!("{above}\n{code}")), State::External, "{above}");
             }
-            test = None;
-        }
-        if code == "#[cfg(test)]" {
-            test = Some((indent, false));
-            contract = false;
-        } else if code.starts_with("#[") {
-            contract |= code.starts_with(r#"#[cfg_attr(feature = "verify", "#) && code.contains("verus_spec(");
-        } else {
-            for (at, _) in code
-                .match_indices("fn ")
-                .filter(|&(at, _)| !code[..at].ends_with(ident))
-            {
-                let name = code[at + 3..].chars().take_while(|&c| ident(c)).collect();
-                out.push((n + 1, name, contract));
-            }
-            contract = false;
         }
     }
-    out
+    for above in [
+        "",
+        r#"#[cfg_attr(feature = "verify", verus_verify)]"#,
+        r#"#[cfg_attr(feature = "verify", verus_verify(rlimit(40)))]"#,
+        r#"#[cfg_attr(feature = "verify", verus_verify(external_derive))]"#,
+        "#[verifier::external_type_specification]",
+        "// #[verifier::external]",
+        r#"#[doc = "external"]"#,
+        // the mark of another item
+        "#[verifier::external]\nstruct S;",
+        "#[verifier::external]\nfn other() {}",
+        "#[verifier::external]\n#[cfg(test)]\nfn t() {}",
+    ] {
+        let code = format!("{above}\nfn f() {{}}");
+        assert_eq!(state("src/wal.rs", &code), State::None, "{above}");
+        assert_eq!(state("src/uring.rs", &code), uring, "{above}");
+    }
+    for code in ["async fn f() {}", "    pub(crate) async fn f(&self) {"] {
+        assert_eq!(state("src/wal.rs", code), State::Unreadable(ASYNC), "{code}");
+        assert_eq!(state("src/uring.rs", code), State::Unreadable(ASYNC), "{code}");
+    }
+    for more in [external, external_body, "#[inline]"] {
+        for code in ["fn f() {}", "async fn f() {}"] {
+            let code = format!("{more}\n{contract}\n{code}");
+            assert_eq!(state("src/uring.rs", &code), State::Contract, "{code}");
+            let marked = contracts::functions("", &code).pop().unwrap().external;
+            assert_eq!(marked, more != "#[inline]", "{code}");
+        }
+    }
+}
+
+/// An entry for a function that is gone, or that has a contract by now, is out of date.
+#[test]
+fn the_list_of_what_verus_cannot_read_names_what_is_there() {
+    for &(file, names, reason) in UNREADABLE {
+        let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let functions = contracts::functions(file, &text);
+        for &name in names {
+            assert!(
+                functions
+                    .iter()
+                    .any(|f| (name == "*" || f.name == name) && f.state == State::Unreadable(reason)),
+                "{file}: {name}"
+            );
+        }
+    }
 }

@@ -11,8 +11,8 @@ readme = "README.md"
 keywords = ["btree", "key-value", "storage", "async", "io-uring"]
 categories = ["database-implementations", "data-structures", "asynchronous"]
 # What goes to crates.io: the code, the README (also the crate docs), the changelog and the licenses. Not docs/
-# (diagrams), bench/, the TLA+ models or the repo's tooling.
-include = ["/src/", "!/src/*/model/", "/tests/", "/examples/", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+# (diagrams), bench/, the TLA+ models or the repo's tooling, such as the coverage page.
+include = ["/src/", "!/src/*/model/", "/tests/", "/examples/", "!/examples/coverage.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
 [package.metadata.docs.rs]
 # docs.rs builds on Linux, so it shows the io_uring device too.
@@ -53,3 +53,8 @@ libc = { version = "0.2", optional = true }
 [[example]]
 name = "bench_uring"
 required-features = ["uring"]
+
+[[example]]
+name = "coverage"
+# `cargo test` runs its tests
+test = true
