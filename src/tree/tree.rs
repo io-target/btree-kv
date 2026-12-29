@@ -217,12 +217,8 @@ impl<D: Device + Clone> Tree<D> {
             }
             let buf = read(next.addr).await?;
             let (part, after) = meta::decode_bits(buf.as_ref(), next).ok_or_else(bad)?;
-            for run in part.chunks(8) {
-                let run = u64::from_le_bytes(run.try_into().map_err(|_| bad())?);
-                let (addr, len) = crate::tree::alloc::unpack_run(run);
-                if !alloc.toggle(addr, len) {
-                    return Err(bad());
-                }
+            if !alloc.toggle_runs(part) {
+                return Err(bad());
             }
             changes.push(next.addr);
             next = after;
