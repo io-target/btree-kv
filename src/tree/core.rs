@@ -447,6 +447,13 @@ impl<D: Device> Core<D> {
         // the chains, in the order their entries were written
         deltas.sort_by_key(|(at, checkpoint, _)| (*checkpoint, at.addr));
         for (at, checkpoint, entries) in deltas {
+            // else the entries of later checkpoints would be applied before these, and an old value would come back
+            if checkpoint > t.seq {
+                return Err(Error::Corrupt(format!(
+                    "delta page {} is newer than the root slot",
+                    at.addr
+                )));
+            }
             // else the next checkpoint would free it again, or its address would be given out while it is needed
             if !t.alloc.is_set(at.addr) {
                 return Err(Error::Corrupt(format!("delta page {} is not in use", at.addr)));

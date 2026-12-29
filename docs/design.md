@@ -1510,7 +1510,7 @@ stateDiagram-v2
 | A checkpoint writes | Tree pages, then delta pages and directory, then the bitmap or its change list (section 36.1), then the root slot |
 | A leaf is loaded | Its base is checked against its parent; then the chain written for exactly that version is applied. A settled leaf is clean, so it can be evicted and loaded again |
 | A leaf version's address is freed | Its chain dies. A delta page with no live entry is retired |
-| Open | The directory and every delta page are read; entries of free addresses are skipped. A directory that names a page twice, or a free page, is `Corrupt` |
+| Open | The directory and every delta page are read; entries of free addresses are skipped. A directory that names a page twice, a free page, or a page with a checkpoint number above the one of the root slot, is `Corrupt` |
 
 Applying a chain entry first removes every changed key and then inserts
 the puts, so the page never holds more on the way than at the end.
