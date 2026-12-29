@@ -744,6 +744,17 @@ Records appended while a write is in flight wait and go out together in
 the next unit. With 40 tasks committing at once, the tests see fewer than
 20 device writes.
 
+A caller may drop the call that writes, at any `.await` of the write.
+Then the log fails, as after a failed write:
+
+| Question | Answer |
+|---|---|
+| Why not go on? | Nobody knows how much of the unit is on the device |
+| Why not write the unit again? | A device may still write a request whose call was dropped, at any later time (io_uring does), and nothing waits for it. The old write could land after a newer unit is durable in those blocks |
+| Who notes it? | A guard with a `Drop`, `Writing`. It ends the write with the result, or with an error if there is none, and wakes the calls that wait |
+| What do the others see? | A call that waited returns `Io`. In the store, every later call returns `Poisoned` |
+| And after a reopen? | Every record that was durable is there. The dropped unit is there if the device wrote all of it. But the device must have ended the dropped request before the reopen: `open` does not wait for it, and it could land on a newer unit |
+
 ### 9.4 Copies
 
 `append` takes the record buffer by value and keeps it. It is copied
@@ -866,6 +877,12 @@ before `commit` returns.
 
 A test shows all three points: the value is read while the log write is
 in flight, a crash at that moment loses it, and `durable` waits.
+
+A `commit` that is dropped after its batch was applied, such as one with
+a timeout, leaves the batch in the tree. If it was writing the log, the
+store is poisoned (section 9.3). If it only waited for the write of
+another call, its record stays in the log and goes out with a later
+unit.
 
 ### 10.3 Checkpoint
 

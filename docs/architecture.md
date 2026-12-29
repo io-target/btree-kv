@@ -400,6 +400,7 @@ Details: [`design.md`](design.md) sections 12, 15 and 38.
 | A torn log unit | It is not a unit: replay stops there |
 | A bad read of a log unit at open | It is read again. If the unit is there the second time, or its header differs: `Corrupt`, and nothing is written |
 | A device write fails | The store is poisoned; open it again |
+| A call is dropped while it writes the log, such as a `commit` with a timeout | The store is poisoned; open it again, but only when the device has ended all its requests |
 | Any bytes read from the device | Never a panic |
 
 ## 10. Rules that hold in every commit
