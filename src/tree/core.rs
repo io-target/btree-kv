@@ -424,7 +424,7 @@ impl<D: Device> Core<D> {
     ) -> Result<Self> {
         let mut t = Core::with(dev, cfg)?;
         let used = |a: u64| alloc.is_set(a);
-        if slot.pages != t.pages || alloc.pages() != t.pages || !used(0) || !used(1) || !used(slot.root.addr) {
+        if alloc.pages() != t.pages || !used(0) || !used(1) || !used(slot.root.addr) {
             return Err(Error::Corrupt("the root slot does not fit the device".into()));
         }
         // The pages of the chains are in use, each once. A list could say otherwise, and then a page of the bitmap

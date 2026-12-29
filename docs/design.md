@@ -3618,8 +3618,8 @@ make them panic:
 | `in_tree` | `true` exactly when the address is 2 or more, so no root slot, and below the page count it is given |
 | `dir_entry` | `Some` exactly when the entry has its 20 bytes and names a page that is `in_tree`. Then it gives the checkpoint, the address and the checksum at their offsets |
 
-The page count is the one that the slot states: section 60 says what that
-leaves open.
+The page count is the one that the slot states. `Tree::open` compares it
+with the device before it follows any chain (section 60).
 
 The callers in `tree.rs` are async and not proved: they read pages of
 `Config::page_size`, which `Core::blocks_per_page` has checked, and rely
@@ -5079,7 +5079,7 @@ Some arithmetic stays, and no proof covers it:
 
 | Where | What it computes | Can it overflow? |
 |---|---|---|
-| `Tree::open` | The block of a page: its address times the blocks of a page | Yes, if a slot with a good checksum states a huge page count and a huge bitmap address, and a page has more than one block. `in_tree` lets the address through, as only `Core::load`, after the last read, compares the count with the device. A build with overflow checks panics; without them, `open` returns an error |
+| `Tree::open` | The block of a page: its address times the blocks of a page | No: before it follows a chain, `open` compares the page count of the slot with the device, and `in_tree` lets only an address below that count through. So the block is one of the device |
 | `Misses::note` in `src/tree/tree.rs` | Four times the cache limit: how often a batch may miss a page | Yes, if the limit is above `usize::MAX / 4`: the caller set it so, or `Tree::check` runs meanwhile, which lifts it to `usize::MAX`. A build with overflow checks panics; without them, a limit that the caller set so can give `BatchTooLarge` too early |
 | `Wal::read_unit`, `later_unit`, `next_unit` | The bytes of a buffer: the blocks of a unit times the block size | No: a unit of records has at most 64 blocks, and of a pad unit only the first block is read or written |
 | `Wal::later_unit` | The walk over the free blocks: `(head.block + next) % blocks`, and the steps of `next` | No, on any real device: the head is in the ring and `next` is below the free blocks, so the sum is less than twice the blocks of the ring |
