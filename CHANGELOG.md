@@ -16,6 +16,10 @@ The first release on crates.io.
 - A batch of 4 GiB or more is refused with `BatchTooLarge` before it is
   read, by `commit`, by `apply_unlogged`, and by a checkpoint if its hook
   gave the batch. Nothing of it is applied, and the store works on.
+- A call that is dropped while it writes the log, such as a `commit` with
+  a timeout, poisons the store: every later call returns `Poisoned`.
+  Once the device has ended the dropped request, a store that is opened
+  again has every batch whose commit returned.
 - Reads: `get`, `get_with` and `get_le_with` without a copy, and `scan`
   with a `ScanCursor` that can stop and go on.
 - Checkpoints beside commits, and recovery from the last checkpoint plus

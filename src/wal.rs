@@ -44,7 +44,7 @@ pub type Lsn = u64;
 /// Why a log call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The device failed. The log accepts nothing more.
+    /// The device failed, or a write of the log was dropped before it ended. The log accepts nothing more.
     Io(crate::io::Error),
     /// The ring has no room: release old units first.
     Full,
@@ -108,6 +108,30 @@ pub struct Wal<D: Device> {
     /// The ring has no room for the unit at `torn`.
     no_room: Cell<bool>,
     changed: Event,
+}
+
+/// A unit is being written. The `Drop` ends the write with its result and wakes the calls that wait for it.
+///
+/// The write may be dropped at its `.await`, and then there is no result. Nobody knows how much of the unit is on the
+/// device, and a device may still write a request whose call was dropped, at any later time. Another write to these
+/// blocks could land before that one. So the log fails.
+struct Writing<'a, D: Device> {
+    wal: &'a Wal<D>,
+    unit: Unit,
+    result: Option<crate::io::Result<()>>,
+}
+
+impl<D: Device> Drop for Writing<'_, D> {
+    fn drop(&mut self) {
+        let dropped = || {
+            Err(crate::io::Error::Io(
+                "a write of the log was dropped before it ended".into(),
+            ))
+        };
+        let r = self.result.take().unwrap_or_else(dropped);
+        self.wal.st.borrow_mut().end_write(&self.unit, r);
+        self.wal.changed.notify();
+    }
 }
 
 impl<D: Device> fmt::Debug for Wal<D> {
@@ -294,6 +318,11 @@ impl<D: Device> Wal<D> {
         self.st.borrow().free_blocks(&self.shape)
     }
 
+    /// Whether the log has failed: it accepts nothing more.
+    pub fn failed(&self) -> bool {
+        self.st.borrow().failed.is_some()
+    }
+
     /// Would [`Wal::append`] take a record of `len` bytes right now?
     pub fn check_room(&self, len: usize) -> Result<()> {
         let st = self.st.borrow();
@@ -333,6 +362,8 @@ impl<D: Device> Wal<D> {
     ///
     /// One unit is written at a time. A caller that finds a write in flight waits for it; the records appended
     /// meanwhile go out together in the next unit.
+    ///
+    /// If the call that writes is dropped before the write ends, the log fails: see [`Writing`].
     pub async fn durable(&self, lsn: Lsn) -> Result<()> {
         // a record that was never appended cannot become durable: wait for the latest one
         let lsn = lsn.min(self.last_lsn());
@@ -355,9 +386,12 @@ impl<D: Device> Wal<D> {
                 self.changed.wait().await;
                 continue;
             };
-            let r = self.write_unit(pad, unit, buf).await;
-            self.st.borrow_mut().end_write(&unit, r);
-            self.changed.notify();
+            let mut write = Writing {
+                wal: self,
+                unit,
+                result: None,
+            };
+            write.result = Some(self.write_unit(pad, unit, buf).await);
         }
     }
 

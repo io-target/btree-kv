@@ -74,13 +74,14 @@ pub enum Error {
     /// can have, and the store is poisoned.
     Corrupt(String),
     /// The device failed. If it failed a write (of a commit, `durable`, `apply_unlogged` or a checkpoint), the store
-    /// is poisoned: every later call returns [`Error::Poisoned`]. A failed read fails only its own call.
+    /// is poisoned: every later call returns [`Error::Poisoned`]. A failed read fails only its own call. A call that
+    /// waits for the log gets this error too if the call that writes the log is dropped.
     Io(crate::io::Error),
     /// The device does not hold a store of this configuration.
     NotAStore(&'static str),
     /// The configuration is not usable.
     BadConfig(&'static str),
-    /// A write failed earlier. The store must be opened again.
+    /// A write failed earlier, or a call was dropped while it wrote the log. The store must be opened again.
     Poisoned,
 }
 
@@ -644,7 +645,8 @@ impl<D: Device + Clone> Store<D> {
     }
 
     fn usable(&self) -> Result<()> {
-        if self.poisoned.get() {
+        // the log fails with no call of the store to note it, if a commit is dropped while it writes
+        if self.poisoned.get() || self.wal.failed() {
             Err(Error::Poisoned)
         } else {
             Ok(())
@@ -673,6 +675,12 @@ impl<D: Device + Clone> Store<D> {
     /// When the log is full or too many pages are dirty, the call waits for a checkpoint to make room. It never
     /// fails for that reason, unless the batch is larger than the log can ever hold. If that checkpoint fails, the call
     /// returns its error, and the batch is not applied.
+    ///
+    /// Do not drop the call before it returns, as a timeout does. The batch may be applied or not, and if the call was
+    /// writing the log, nobody knows what of the batch is on the device: the store is poisoned, as after a failed write.
+    /// Open the store again only when the device has ended every request of this one, also the dropped one: a write that
+    /// lands later can destroy newer batches. The store then has every batch whose commit returned, and may have this
+    /// one.
     pub async fn commit(&self, batch: Batch) -> Result<Lsn> {
         self.commit_with(batch, |_| ()).await
     }
@@ -748,6 +756,8 @@ impl<D: Device + Clone> Store<D> {
     }
 
     /// Return when the batch with this LSN, and every batch before it, is durable.
+    ///
+    /// If this call is dropped while it writes the log, the store is poisoned, as for [`Store::commit`].
     pub async fn durable(&self, lsn: Lsn) -> Result<()> {
         self.usable()?;
         self.or_poison(self.wal.durable(lsn).await.map_err(Error::from))
@@ -930,6 +940,7 @@ impl<D: Device + Clone> Store<D> {
 
     /// Walk the whole tree and check it. Returns the number of keys.
     pub async fn check(&self) -> Result<usize> {
+        self.usable()?;
         Ok(self.tree.check().await?)
     }
 

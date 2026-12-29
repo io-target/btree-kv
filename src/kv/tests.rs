@@ -147,6 +147,104 @@ fn a_batch_is_visible_before_it_is_durable() {
     );
 }
 
+#[test]
+fn a_check_after_a_failed_log_write_fails() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k1", b"v");
+    d.crash_at_write(1);
+    assert!(matches!(block_on(s.commit(b)), Err(Error::Io(_))));
+    assert_eq!(block_on(s.check()), Err(Error::Poisoned), "`k1` is not durable");
+}
+
+/// A store where the commit of `k1` returned, and the commit of `k2` was dropped while it wrote the log.
+fn with_a_dropped_commit(d: &Dev) -> Store<Dev> {
+    let s = create(d);
+    let mut b = s.batch(&[]);
+    b.put(b"k1", b"v");
+    assert_eq!(block_on(s.commit(b)), Ok(1));
+    let mut b = s.batch(&[]);
+    b.put(b"k2", b"v");
+    let mut commit = Box::pin(s.commit(b));
+    assert!(poll_once(commit.as_mut()).is_none(), "the log write is in flight");
+    drop(commit);
+    s
+}
+
+#[test]
+fn a_commit_that_is_dropped_at_its_log_write_poisons_the_store() {
+    let d = dev(1);
+    let s = with_a_dropped_commit(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k3", b"v");
+    assert_eq!(block_on(s.commit(b)), Err(Error::Poisoned), "a later commit ends");
+    assert_eq!(block_on(s.durable(2)), Err(Error::Poisoned));
+    // `k2` is in the tree and will never be durable
+    assert_eq!(block_on(s.get(b"k2")), Err(Error::Poisoned));
+    assert_eq!(block_on(s.check()), Err(Error::Poisoned));
+}
+
+#[test]
+fn a_checkpoint_after_a_dropped_log_write_fails() {
+    let s = with_a_dropped_commit(&dev(1));
+    assert_eq!(block_on(s.checkpoint()), Err(Error::Poisoned), "it ends");
+}
+
+#[test]
+fn a_checkpoint_that_waits_for_a_dropped_log_write_fails() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k1", b"v");
+    let mut commit = Box::pin(s.commit(b));
+    assert!(poll_once(commit.as_mut()).is_none(), "the log write is in flight");
+    let mut checkpoint = std::pin::pin!(s.checkpoint());
+    for _ in 0..100 {
+        assert!(poll_once(checkpoint.as_mut()).is_none(), "it waits for that write");
+    }
+    drop(commit);
+    assert!(matches!(block_on(checkpoint), Err(Error::Io(_))), "it is woken");
+    assert_eq!(block_on(s.checkpoint()), Err(Error::Poisoned));
+}
+
+#[test]
+fn a_commit_that_waits_for_a_dropped_log_write_fails() {
+    let d = dev(1);
+    let s = create(&d);
+    let batch = |k: &[u8]| {
+        let mut b = s.batch(&[]);
+        b.put(k, b"v");
+        b
+    };
+    let mut first = Box::pin(s.commit(batch(b"k1")));
+    assert!(poll_once(first.as_mut()).is_none(), "the log write is in flight");
+    let mut second = std::pin::pin!(s.commit(batch(b"k2")));
+    assert!(poll_once(second.as_mut()).is_none(), "it waits for that write");
+    drop(first);
+    assert!(matches!(block_on(second), Err(Error::Io(_))), "it is woken");
+    assert_eq!(block_on(s.commit(batch(b"k3"))), Err(Error::Poisoned));
+}
+
+#[test]
+fn a_store_opened_after_a_dropped_log_write_has_every_durable_batch() {
+    let d = dev(1);
+    let s = with_a_dropped_commit(&d);
+    drop(s);
+    // on the same device, and on what a crash leaves of it
+    for d in [d.clone(), Rc::new(d.restart())] {
+        let again = open(&d);
+        assert_eq!(block_on(again.get(b"k1")).unwrap().as_deref(), Some(&b"v"[..]));
+        let mut b = again.batch(&[]);
+        b.put(b"k3", b"v");
+        assert_eq!(
+            block_on(again.commit(b)),
+            Ok(2),
+            "the simulated device drops the write of `k2`"
+        );
+    }
+}
+
 /// The same commits and checkpoints, with a crash at the `nth` write. Returns the device after the crash, the model
 /// after each commit, and how many commits were acknowledged; `None` if no crash happened.
 fn crash_run(nth: u64) -> Option<(Taped, Vec<Model>, usize)> {

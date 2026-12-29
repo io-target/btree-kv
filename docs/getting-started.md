@@ -185,7 +185,7 @@ before `commit` returns.
 | `Corrupt("the log is out of LSNs")` from `checkpoint` or `commit` | The device came with a damaged checkpoint that starts the log near the last LSN; the store is poisoned | Open again: every commit that returned `Ok` is there. Copy the data to a new store, without `run`, `checkpoint` or a commit on this one: a checkpoint fails again |
 | `Corrupt("the tree is out of checkpoint numbers")` from `checkpoint` or `commit` | The device came with a damaged checkpoint whose number is near the highest one; the store is poisoned | The same as for the LSNs |
 | `Corrupt("the tree is too high")` from `checkpoint` or `commit` | The device came with a made-up checkpoint whose tree has about 128 levels, and a put added one; the store is poisoned | The same as for the LSNs |
-| `Poisoned` | A device write or a checkpoint failed earlier | Open the store again |
+| `Poisoned` | A device write or a checkpoint failed earlier, or a call was dropped while it wrote the log, such as a `commit` with a timeout | Open the store again; after a dropped call, only when the device has ended all its requests |
 | `KeyTooLong { .. }`, `EntryTooLarge { .. }` | Over the limits above | Split the value |
 | `BatchTooLarge` | The batch touches too many pages, is larger than one log unit, or has 4 GiB or more; nothing changed. From `checkpoint`, it is the batch of the checkpoint hook; from a commit that makes a checkpoint, it can be | A smaller batch. If a batch of the hook or of `apply_unlogged` touched too many pages, the store is poisoned: open it again |
 | `BadBatch(..)` | A put inside an earlier range delete of the batch, or two range deletes that overlap; nothing changed | Fix the batch |
@@ -193,7 +193,7 @@ before `commit` returns.
 | `LogFull` | The batch does not fit in the log even after a checkpoint | A smaller batch, or a larger `log_blocks` |
 | `NotAStore(..)` | The device holds no store, or one of another `id`, page size or log size | Check the device and the `Config` |
 | `BadConfig(..)` | The `Config` cannot be used: a share out of range, a bad page size, a cache below 64 pages, a log too small; at `open`, also a cache too small to replay a batch of the log | Fix the `Config`; at `open`, the `cache_pages` the store was written with |
-| `Io(..)` | The device failed a call. A failed write (of a commit, `durable`, `apply_unlogged` or a checkpoint) poisons the store; a failed read fails only its own call | After a write: open the store again. After a read: try again |
+| `Io(..)` | The device failed a call. A failed write (of a commit, `durable`, `apply_unlogged` or a checkpoint) poisons the store; a failed read fails only its own call. A call that waited for the log write of a call that was dropped gets it too | After a write: open the store again. After a read: try again |
 
 `Error` is one flat enum, and new variants may come in a minor release:
 keep a `_` arm when you match it.
