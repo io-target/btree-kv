@@ -1769,6 +1769,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_directory_with_a_checkpoint_number_above_the_slot_is_an_error_at_open() {
+        let dev = with_directory(|_, slot, list| list[..8].copy_from_slice(&(slot.seq + 1).to_le_bytes()));
+        let bad = block_on(Tree::open(dev, CFG)).map(|_| ());
+        assert!(
+            matches!(&bad, Err(Error::Corrupt(why)) if why.contains("newer than the root slot")),
+            "{bad:?}"
+        );
+    }
+
+    #[test]
     fn a_dead_child_that_names_a_live_page_does_not_take_it_away() {
         let (mut t, model) = filled(3000, &mut Rng::new(36));
         let mut t = t.reopen();
