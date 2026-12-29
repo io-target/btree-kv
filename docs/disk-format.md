@@ -632,7 +632,7 @@ The directory is a chain (section 2.3). Its payload is a sorted list of
 | `delta_cap = 0` | No delta pages are written: every changed leaf is written whole |
 | A checkpoint adds or retires a delta page | The whole directory is written anew, after the delta pages, since it holds their checksums |
 | No delta page changed | The old directory stays; the new root slot names it again |
-| Open | Follow the directory chain (the total must be a multiple of 20), then read every delta page it lists. Each must be in use in the bitmap (section 6), else `Corrupt` |
+| Open | Follow the directory chain (the total must be a multiple of 20), then read every delta page it lists. Each must be in use in the bitmap (section 6), and its `checkpoint` must not be above the `seq` of the root slot, else `Corrupt` |
 | Order of delta pages at open | Delta pages are taken in the order of the list: by `checkpoint`, then address. That is why an entry carries the checkpoint number |
 
 ### 5.4 Running out of pages
