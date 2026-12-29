@@ -39,6 +39,8 @@ The first release on crates.io.
   default returns at once; a device that wraps another one must pass
   the call on. `UringDevice` waits there for the requests that dropped
   calls left in its ring.
+  A `UringDevice` that is dropped waits for those requests too, so
+  dropping it can take as long as they do.
 - One flat `Error`; `Error`, `io::Error`, `Config` and `Stats` are
   `#[non_exhaustive]`, and `Config::default()` is the place to start.
 - Rust 1.88 or newer.

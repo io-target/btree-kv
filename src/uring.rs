@@ -645,6 +645,21 @@ impl Drop for Orphan<'_> {
     }
 }
 
+/// A request of a dropped call may still be in flight. Closing a ring does not wait for it: a write could land after
+/// the file is opened again, and the kernel would use a buffer that is freed. So the drop blocks until every request has
+/// ended. Only if the ring fails it does not, and then a write can still land later.
+impl Drop for UringDevice {
+    fn drop(&mut self) {
+        while self.slots.get_mut().values().any(|slot| slot.result.is_none()) {
+            if self.drive(true).is_err() {
+                // the ring cannot say when the kernel is done with the buffers: they are never freed
+                std::mem::forget(std::mem::take(self.slots.get_mut()));
+                return;
+            }
+        }
+    }
+}
+
 impl Device for UringDevice {
     type Buf = AlignedBuf;
 
@@ -1212,6 +1227,45 @@ mod tests {
             assert_eq!(done, Poll::Ready(Ok(())), "it does not wait for the later one");
         });
         assert!(d.slots.borrow().is_empty() && d.quiescing.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_device_that_is_dropped_waits_for_the_request_of_a_dropped_call() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // also if the kernel has no memory for the request at first
+        for error in [None, Some(libc::EAGAIN)] {
+            let tmp = Temp::new("drop-pipe");
+            let (d, mut pipe) = on_a_pipe(&tmp);
+            {
+                let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+                assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+            }
+            let written = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    written.store(true, Ordering::Relaxed);
+                    std::io::Write::write_all(&mut pipe, &[7; 4096]).unwrap();
+                });
+                ENTER_ERROR.set(error);
+                drop(d);
+                assert!(written.load(Ordering::Relaxed), "the read was still in flight");
+            });
+            assert_eq!(LIVE.with(Cell::get), 0, "its buffer is freed");
+        }
+    }
+
+    #[test]
+    fn a_device_whose_ring_fails_in_the_drop_leaks_the_buffers_in_flight() {
+        let tmp = Temp::new("drop-fails");
+        let (d, _pipe) = on_a_pipe(&tmp);
+        {
+            let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+            assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+        }
+        ENTER_ERROR.set(Some(libc::EBADF));
+        drop(d);
+        assert_eq!(LIVE.with(Cell::get), 1, "the kernel may still use it");
     }
 
     #[test]
