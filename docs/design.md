@@ -169,6 +169,7 @@ This file describes what is built. It grows with each commit.
 - [57. Verus: the bitmap, proved whole](#57-verus-the-bitmap-proved-whole)
 - [58. Verus: the type that holds the tree's steps](#58-verus-the-type-that-holds-the-trees-steps)
 - [59. Verus: a page that arrives from the device](#59-verus-a-page-that-arrives-from-the-device)
+- [60. Verus: what moved into proved functions, and what stays](#60-verus-what-moved-into-proved-functions-and-what-stays)
 
 ## 1. `io`: the device and the clock
 
@@ -3601,8 +3602,24 @@ damage; the proof covers every content.
 | `Slot::decode` gives `Some(slot)` | Exactly when the checksum, the magic, the version, the feature bits and the page size are right, the meta has at most `MAX_META` bytes and the height is 1 to 255. Each field is the number at its offset |
 | `decode_bits` gives `Some((bits, next))` | Exactly when the page is the one that `named` names. `bits` are the bytes right after the header, at most `bits_per_page` of them |
 
-Section 48 proves that both read back what the encoders wrote. The callers
-in `tree.rs` are async and not proved: they read pages of
+Section 48 proves that both read back what the encoders wrote.
+
+Five small functions beside them check what the slot and the delta
+directory say. They ask nothing of the caller, so no numbers and no bytes
+make them panic:
+
+| Function | Proved |
+|---|---|
+| `Slot::newer` | `true` exactly when the slot has the greater checkpoint number |
+| `Slot::bitmap_counts_ok` | `true` exactly when there are no more change list pages than bitmap pages, and no more bitmap pages than pages |
+| `Slot::delta_count_ok` | `true` exactly when there are no more pages of the delta directory than pages |
+| `in_tree` | `true` exactly when the address is 2 or more, so no root slot, and below the page count it is given |
+| `dir_entry` | `Some` exactly when the entry has its 20 bytes and names a page that is `in_tree`. Then it gives the checkpoint, the address and the checksum at their offsets |
+
+The page count is the one that the slot states: section 60 says what that
+leaves open.
+
+The callers in `tree.rs` are async and not proved: they read pages of
 `Config::page_size`, which `Core::blocks_per_page` has checked, and rely
 on the device to give back a buffer of that length.
 
@@ -3770,7 +3787,7 @@ for the unit.
 `append` asks `check_room` first and has no other way to fail. So after an
 `Ok`, an `append` of that length on the same state is not `Full` and not
 `TooLarge`. `Wal::check_room` and `Wal::append` themselves are not under
-Verus: they hold the `RefCell` and a generic device.
+Verus: they borrow the `RefCell`.
 
 | Part | Where |
 |---|---|
@@ -3791,8 +3808,8 @@ What the proof trusts, besides what section 42 lists:
 | The contract of `usize::div_ceil` in `src/wal/trusted.rs` | `vstd` has none: the quotient, rounded up |
 | `vstd`'s contracts for `VecDeque` (`new`, `iter`, `len`, index, `push_back`, `pop_front`), `Vec::push`, `vec!`, `Option::expect` and `u32::min` | They describe the standard library |
 
-What the callers must keep. They are async or hold the device, so Verus
-does not check them:
+What the callers must keep. They are methods of `Wal`, which are not under
+Verus, so it does not check them:
 
 | Asked of the caller | Why it holds |
 |---|---|
@@ -3853,8 +3870,8 @@ block is whatever the device has. The proof covers `check_header`,
 | On `Some(n)`, the bytes | The header states at most `max_unit` bytes of records, and the header and those bytes fit into `n` blocks |
 | `Some` exactly when | The magic, the log id, the LSN and the checksum of the unit before are the expected ones, and the two rows above can be kept; a pad unit also has no records |
 
-`read_unit` and `open` are not under Verus, because they hold the generic
-device.
+`read_unit`, `later_unit` and `open` are not under Verus, because they are
+async.
 
 `Shape::check_unit` then checks the whole unit: its checksum, and that the
 records fill it. The proof covers every content of the buffer:
@@ -3911,8 +3928,8 @@ of `open`:
 | Asked of the caller | Why it holds |
 |---|---|
 | `shape_ok`: blocks of 512 bytes or more, so that a block holds the header, and at most 64 of them in a unit | `Shape::of` makes it so, which is proved (section 44) |
-| `b` is a whole block, and for `check_unit` all the blocks of the unit, unless it is a pad | `read_unit` allocates them, and relies on the device to give back a buffer of that length |
-| `at.block < blocks` | The first position comes from the root slot, that is, from the device. `read_unit` reads the block at `at.block` first, and a device refuses a block past its end |
+| `b` is a whole block, and for `check_unit` all the blocks of the unit, unless it is a pad | `read_unit` and `later_unit` allocate them, and rely on the device to give back a buffer of that length |
+| `at.block < blocks` | The first position comes from the root slot, that is, from the device. `read_unit` reads the block at `at.block` first, and a device refuses a block past its end. `later_unit` takes the block modulo `blocks` |
 | `deliver` gets a unit and the buffer that `check_unit` took it in | `read_unit` returns the two together, and `open` changes neither |
 
 Test: a wrong body is refused with `postcondition not satisfied`: a
@@ -5038,3 +5055,45 @@ yet.
 
 Test: without the compare of the checksum, Verus says `postcondition not
 satisfied`.
+
+## 60. Verus: what moved into proved functions, and what stays
+
+Verus reads no `async fn` here, and no body that borrows a `RefCell`. So
+checks and arithmetic moved out of such code into functions of bytes and
+plain numbers, each with a contract. `Core::install` is no such code, but has
+no contract yet: its check moved so that the check has one.
+
+| From | To | Functions | Section |
+|---|---|---|---|
+| `Tree::open` | `src/tree/meta.rs` | `Slot::newer`, `Slot::bitmap_counts_ok`, `Slot::delta_count_ok`, `in_tree`, `dir_entry` | 42.3 |
+| `Tree::open` | `src/tree/alloc.rs` | `Bitmap::toggle_runs` | 57 |
+| `Core::install` | `src/tree/page.rs` | `arrives` | 59 |
+| `Wal::open` | `src/wal/ring.rs` | `State::replayed`: it was there before, and now also reads the checksum of the unit | 44 |
+| `Wal` | `src/wal/ring.rs` | `State::end_write`, `free_blocks`, `bytes_written`, `last_lsn` | 44 |
+| `Wal` | `src/wal/ring.rs` | `deliver`, `header_at`, `behind`, `same_header` | 45 |
+| `Store` | `src/kv.rs` | `due`, `log_due`, `replay_reaches`, `never_fits` | 42.4 |
+
+Some arithmetic stays, and no proof covers it:
+
+| Where | What it computes | Can it overflow? |
+|---|---|---|
+| `Tree::open` | The block of a page: its address times the blocks of a page | Yes, if a slot with a good checksum states a huge page count and a huge bitmap address, and a page has more than one block. `in_tree` lets the address through, as only `Core::load`, after the last read, compares the count with the device. A build with overflow checks panics; without them, `open` returns an error |
+| `Misses::note` in `src/tree/tree.rs` | Four times the cache limit: how often a batch may miss a page | Yes, if the limit is above `usize::MAX / 4`: the caller set it so, or `Tree::check` runs meanwhile, which lifts it to `usize::MAX`. A build with overflow checks panics; without them, a limit that the caller set so can give `BatchTooLarge` too early |
+| `Wal::read_unit`, `later_unit`, `next_unit` | The bytes of a buffer: the blocks of a unit times the block size | No: a unit of records has at most 64 blocks, and of a pad unit only the first block is read or written |
+| `Wal::later_unit` | The walk over the free blocks: `(head.block + next) % blocks`, and the steps of `next` | No, on any real device: the head is in the ring and `next` is below the free blocks, so the sum is less than twice the blocks of the ring |
+
+The rest of the arithmetic in the async code is counters, times, and sizes
+from the configuration and the geometry.
+
+`Core::load` is not async, but has no contract either. Damage such as
+this gets past it if the checksums are good:
+
+| Damage | What can happen |
+|---|---|
+| The directory names one delta page twice (#198) | The count of live entries of that page is wrong. If it goes below 0, as when the first entry in use of the page is a restart entry, `open` panics in a build with overflow checks. Where `open` succeeds, a later checkpoint can panic in any build, or give the page up too early: then the next `open` finds old values, with no error |
+| The directory names a delta page that the bitmap has as free (#199) | If nothing in that page is live, the next checkpoint frees it again, and can panic in any build |
+| The root slot has the checkpoint number `u64::MAX` (#200) | The next checkpoint adds 1 to it: a panic in a build with overflow checks. Without them, the number wraps to 0 and the checkpoint returns `Ok`, but an `open` right after it finds the old checkpoint, with no error |
+
+Nor is it proved that the async code calls the proved functions in the right
+order, with the right numbers, and heeds the answer. Only tests look at that,
+and not at every case (section 42.4).
