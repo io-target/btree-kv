@@ -162,13 +162,13 @@ impl State {
         }
     }
 
-    /// Add a unit that the replay found at the head, with its checksum. False: the ring has no room for it.
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::replayed_pre(old(self), shape, unit) ensures proof::replayed_post(old(self), final(self), shape, unit, crc, r)))]
-    pub(super) fn replayed(&mut self, shape: &Shape, unit: Unit, crc: u32) -> bool {
+    /// Add a unit that the replay found at the head. `b` holds its header. False: the ring has no room for it.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::replayed_pre(old(self), shape, unit, b) ensures proof::replayed_post(old(self), final(self), shape, unit, b, r)))]
+    pub(super) fn replayed(&mut self, shape: &Shape, unit: Unit, b: &[u8]) -> bool {
         if unit.blocks > shape.blocks - self.used {
             return false;
         }
-        self.head = shape.after(&unit, crc);
+        self.head = shape.after(&unit, u32_at(b, 0));
         self.next_lsn = self.head.lsn;
         self.durable = unit.last;
         self.push(unit);

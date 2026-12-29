@@ -583,7 +583,8 @@ pub(in crate::wal) open spec fn push_post(old: &State, st: &State, unit: Unit) -
 }
 
 /// The unit starts at the head, has a block and lies inside the ring, and `used` is no more than the ring.
-pub(in crate::wal) open spec fn replayed_pre(st: &State, sh: &Shape, unit: Unit) -> bool {
+pub(in crate::wal) open spec fn replayed_pre(st: &State, sh: &Shape, unit: Unit, b: &[u8]) -> bool {
+    &&& holds(b, 0, 4)
     &&& st.used <= sh.blocks
     &&& after_pre(sh, &unit)
     &&& unit.at == st.head
@@ -593,14 +594,14 @@ pub(in crate::wal) open spec fn replayed_pre(st: &State, sh: &Shape, unit: Unit)
 
 /// What `replayed` does: the unit is in the ring if the ring has room for it, and then the head is behind it and
 /// its last record is the last one of the log. Before the first append, this keeps `state_ok`.
-pub(in crate::wal) open spec fn replayed_post(old: &State, st: &State, sh: &Shape, unit: Unit, crc: u32, r: bool) -> bool {
+pub(in crate::wal) open spec fn replayed_post(old: &State, st: &State, sh: &Shape, unit: Unit, b: &[u8], r: bool) -> bool {
     &&& state_ok(old, sh) && old.groups@.len() == 0 ==> state_ok(st, sh)
     &&& r == (old.used + unit.blocks <= sh.blocks)
     &&& st.groups@ == old.groups@
     &&& if r {
         &&& st.units@ == old.units@.push(unit)
         &&& st.used == old.used + unit.blocks
-        &&& after_post(sh, &unit, crc, st.head)
+        &&& after_post(sh, &unit, u32_in(b, 0), st.head)
         &&& st.next_lsn == st.head.lsn
         &&& st.durable == unit.last
     } else {
@@ -1191,7 +1192,7 @@ fn a_replay_keeps_state_ok(geo: Geometry, id: u64, at: Position, b: &[u8], block
     let mut fits = false;
     if let Some(unit) = sh.check_unit(id, b, st.head, blocks) {
         proof { header_is_enough(&sh, id, b, at, blocks); }
-        fits = st.replayed(&sh, unit, super::u32_at(b, 0));
+        fits = st.replayed(&sh, unit, b);
     }
     Some((sh, st, fits))
 }

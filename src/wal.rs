@@ -182,7 +182,7 @@ impl<D: Device> Wal<D> {
                 break;
             };
             let b = buf.as_ref();
-            if !wal.st.borrow_mut().replayed(&wal.shape, unit, u32_at(b, 0)) {
+            if !wal.st.borrow_mut().replayed(&wal.shape, unit, b) {
                 // Only the first block of a pad is written. So if replay starts at units that were released, the last
                 // pad can reach over them. No unit behind it is durable: that one goes to block 0, in the place of one
                 // that was just read. The log ends here, and this unit is cleared as a torn one is.
