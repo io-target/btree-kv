@@ -331,6 +331,8 @@ pub struct UringDevice {
     ring: RefCell<IoUring>,
     slots: RefCell<HashMap<u64, Slot>>,
     next_id: Cell<u64>,
+    /// The tasks in [`Device::quiesce`], each under an id of its own: woken when a request completes.
+    quiescing: RefCell<HashMap<u64, Waker>>,
 }
 
 impl std::fmt::Debug for UringDevice {
@@ -451,6 +453,7 @@ impl UringDevice {
             ring: RefCell::new(ring),
             slots: RefCell::default(),
             next_id: Cell::new(1),
+            quiescing: RefCell::default(),
         })
     }
 
@@ -535,7 +538,13 @@ impl UringDevice {
         }
         let mut slots = self.slots.borrow_mut();
         let mut wake = Vec::new();
-        for cqe in ring.completion() {
+        // looked at once: a completion that comes after `is_empty` must not be taken without the wake-ups
+        let completions = ring.completion();
+        if !completions.is_empty() {
+            // a request ended: every task in `quiesce` looks again
+            wake.extend(self.quiescing.borrow_mut().drain().map(|(_, waker)| waker));
+        }
+        for cqe in completions {
             let id = cqe.user_data();
             let Some(slot) = slots.get_mut(&id) else {
                 continue;
@@ -678,6 +687,25 @@ impl Device for UringDevice {
             // every completed write is durable already
             Durability::WriteThrough | Durability::Fua => Ok(()),
         }
+    }
+
+    /// Requests of dropped calls too: such a request stays in the ring, and one that the kernel does not have yet is
+    /// handed to it here. A ring error ends the wait with that error, and requests may then still be in flight.
+    async fn quiesce(&self) -> Result<()> {
+        // only what was started before: other tasks may go on using the device
+        let before = self.next_id.get();
+        self.next_id.set(before + 1);
+        poll_fn(|cx| {
+            self.drive(false)?;
+            let slots = self.slots.borrow();
+            if !slots.iter().any(|(id, slot)| *id < before && slot.result.is_none()) {
+                return Poll::Ready(Ok(()));
+            }
+            // a completion wakes the task; an executor that sleeps then calls `wait`, which takes it
+            self.quiescing.borrow_mut().insert(before, cx.waker().clone());
+            Poll::Pending
+        })
+        .await
     }
 
     /// The bytes as a write buffer with no copy, if they lie at an aligned address and are whole blocks.
@@ -1109,6 +1137,81 @@ mod tests {
             };
             assert_eq!((r, buf.as_ref()), (Ok(()), &[7; 4096][..]));
         });
+    }
+
+    /// A device on a new pipe, with a second handle to write to it: a read stays in flight until the test writes.
+    fn on_a_pipe(tmp: &Temp) -> (UringDevice, File) {
+        let made = std::process::Command::new("mkfifo").arg(&tmp.0).status().unwrap();
+        assert!(made.success());
+        let d = UringDevice::open(&tmp.0, 4096, 64).unwrap();
+        let pipe = d.file.try_clone().unwrap();
+        (d, pipe)
+    }
+
+    #[test]
+    fn quiesce_hands_the_request_of_a_dropped_call_to_the_kernel_and_waits_for_it() {
+        let tmp = Temp::new("quiesce");
+        let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+        let before = d.kernel_calls();
+        {
+            let mut w = std::pin::pin!(d.write_at(0, filled(1, 4096)));
+            assert!(crate::io::sim::poll_once(w.as_mut()).is_none());
+        }
+        // dropped after the poll that put it in the ring: the kernel does not have it yet
+        assert_eq!((d.slots.borrow().len(), d.kernel_calls()), (1, before));
+        block_on(d.quiesce()).unwrap();
+        assert!(d.slots.borrow().is_empty() && d.quiescing.borrow().is_empty());
+        let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
+        assert_eq!((r, buf.as_ref()), (Ok(()), &[1; 4096][..]));
+    }
+
+    #[test]
+    fn quiesce_sleeps_until_a_dropped_request_has_ended_and_no_later_one() {
+        let tmp = Temp::new("quiesce-pipe");
+        let (d, mut pipe) = on_a_pipe(&tmp);
+        {
+            let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+            assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+        }
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let woken = Arc::new(Woken(false.into()));
+        let waker = Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut quiesce = std::pin::pin!(d.quiesce());
+        let early = [(); 3].map(|()| quiesce.as_mut().poll(&mut cx).is_ready());
+        let wakers = d.quiescing.borrow().len();
+        // a request that is started now, and never ends
+        let later = d.next_id.replace(d.next_id.get() + 1);
+        let slot = Slot {
+            buf: AlignedBuf::new(0),
+            result: None,
+            waker: None,
+            orphan: false,
+        };
+        d.slots.borrow_mut().insert(later, slot);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::io::Write::write_all(&mut pipe, &[7; 4096]).unwrap();
+            });
+            // an executor that sleeps: `wait` returns when the read has ended
+            let waited = d.wait();
+            let woken = woken.0.load(std::sync::atomic::Ordering::Relaxed);
+            let done = quiesce.as_mut().poll(&mut cx);
+            // before a check can fail: a device that is dropped waits for it
+            d.slots.borrow_mut().remove(&later);
+            waited.unwrap();
+            assert_eq!(early, [false; 3], "the pipe was empty");
+            assert_eq!(wakers, 1, "one waker for one task");
+            assert!(woken, "the task was woken");
+            assert_eq!(done, Poll::Ready(Ok(())), "it does not wait for the later one");
+        });
+        assert!(d.slots.borrow().is_empty() && d.quiescing.borrow().is_empty());
     }
 
     #[test]
