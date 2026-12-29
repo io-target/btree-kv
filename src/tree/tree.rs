@@ -1661,8 +1661,9 @@ pub(crate) mod tests {
         open(dev.clone()).check().unwrap();
     }
 
-    #[test]
-    fn a_directory_that_names_a_delta_page_twice_is_an_error_at_open() {
+    /// A device whose latest checkpoint has a delta page, after `change` changed the entries of its directory. Every
+    /// checksum is good.
+    fn with_directory(change: impl FnOnce(&SimDevice, &Slot, &mut Vec<u8>)) -> Rc<SimDevice> {
         let (mut t, _) = filled(3000, &mut Rng::new(34));
         t.flush();
         t.put(&key(1, 8), b"one").unwrap();
@@ -1676,13 +1677,20 @@ pub(crate) mod tests {
             .unwrap();
         let page = read(slot.deltas.addr);
         let (list, next) = meta::decode_bits(page.as_ref(), slot.deltas).unwrap();
-        let twice = [list, &list[..meta::DIR_ENTRY]].concat();
+        let mut list = list.to_vec();
+        change(&dev, &slot, &mut list);
         let mut buf = dev.alloc(PSZ);
-        slot.deltas.crc = meta::encode_bits(buf.as_mut(), slot.deltas.addr, next, &twice);
+        slot.deltas.crc = meta::encode_bits(buf.as_mut(), slot.deltas.addr, next, &list);
         block_on(dev.write_at(slot.deltas.addr, buf)).0.unwrap();
         let mut buf = dev.alloc(PSZ);
         slot.encode(buf.as_mut());
         block_on(dev.write_at(at, buf)).0.unwrap();
+        dev
+    }
+
+    #[test]
+    fn a_directory_that_names_a_delta_page_twice_is_an_error_at_open() {
+        let dev = with_directory(|_, _, list| list.extend_from_within(..meta::DIR_ENTRY));
         let bad = block_on(Tree::open(dev, CFG)).map(|_| ());
         assert!(
             matches!(&bad, Err(Error::Corrupt(why)) if why.contains("named twice")),
@@ -1742,33 +1750,17 @@ pub(crate) mod tests {
 
     #[test]
     fn a_directory_that_names_a_free_delta_page_is_an_error_at_open() {
-        let (mut t, _) = filled(3000, &mut Rng::new(34));
-        t.flush();
-        t.put(&key(1, 8), b"one").unwrap();
-        t.flush();
-        let dev = t.dev();
-        let read = |page: u64| block_on(dev.read_at(page, dev.alloc(PSZ))).1;
-        let (at, mut slot) = [0, 1]
-            .into_iter()
-            .filter_map(|a| Some((a, Slot::decode(read(a).as_ref())?)))
-            .max_by_key(|(_, s)| s.seq)
-            .unwrap();
-        // a good delta page without entries, at an address that the tree never used
-        let free = slot.pages - 1;
-        let mut buf = dev.alloc(PSZ);
-        let used = delta::start(buf.as_mut());
-        let crc = delta::seal(buf.as_mut(), free, used);
-        block_on(dev.write_at(free, buf)).0.unwrap();
-        // the directory names it too
-        let page = read(slot.deltas.addr);
-        let (list, next) = meta::decode_bits(page.as_ref(), slot.deltas).unwrap();
-        let more = [list, &slot.seq.to_le_bytes(), &free.to_le_bytes(), &crc.to_le_bytes()].concat();
-        let mut buf = dev.alloc(PSZ);
-        slot.deltas.crc = meta::encode_bits(buf.as_mut(), slot.deltas.addr, next, &more);
-        block_on(dev.write_at(slot.deltas.addr, buf)).0.unwrap();
-        let mut buf = dev.alloc(PSZ);
-        slot.encode(buf.as_mut());
-        block_on(dev.write_at(at, buf)).0.unwrap();
+        let mut free = 0;
+        let dev = with_directory(|dev, slot, list| {
+            // a good delta page without entries, at an address that the tree never used
+            free = slot.pages - 1;
+            let mut buf = dev.alloc(PSZ);
+            let used = delta::start(buf.as_mut());
+            let crc = delta::seal(buf.as_mut(), free, used);
+            block_on(dev.write_at(free, buf)).0.unwrap();
+            // the directory names it too
+            list.extend([&slot.seq.to_le_bytes()[..], &free.to_le_bytes(), &crc.to_le_bytes()].concat());
+        });
         let bad = block_on(Tree::open(dev, CFG)).map(|_| ());
         assert!(
             matches!(&bad, Err(Error::Corrupt(why)) if *why == format!("delta page {free} is not in use")),
