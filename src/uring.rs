@@ -517,8 +517,9 @@ impl UringDevice {
             {
                 return Err(io(e));
             }
-        } else if new {
-            // only new requests need the kernel: completions are read from memory the ring shares with it
+        } else if new || ring.submission().cq_overflow() {
+            // Completions are read from memory the ring shares with the kernel. So only new requests need a call, and
+            // completions that had no room there: the kernel keeps them until it is called.
             ring.submit().map_err(io)?;
         }
         let mut slots = self.slots.borrow_mut();
@@ -1123,6 +1124,31 @@ mod tests {
         drop(buf);
         // a buffer for anything else is zeroed, as before
         assert_eq!(d.alloc(8192).as_ref(), &[0; 8192][..]);
+    }
+
+    #[test]
+    fn a_poll_takes_completions_that_had_no_room_in_the_ring() {
+        let tmp = Temp::new("overflow");
+        let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+        // three times the 256 requests that the ring takes at once: it has room for 512 completions
+        for _ in 0..3 {
+            for _ in 0..256 {
+                let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+                assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+            }
+            // to the kernel, and no completion is taken
+            assert_eq!(d.ring.borrow().submit().unwrap(), 256);
+        }
+        let start = std::time::Instant::now();
+        let in_time = || assert!(start.elapsed().as_secs() < 60, "completions are left");
+        while !d.ring.borrow_mut().submission().cq_overflow() {
+            in_time();
+            std::thread::yield_now();
+        }
+        while !d.slots.borrow().is_empty() {
+            in_time();
+            d.poll().unwrap();
+        }
     }
 
     #[test]
