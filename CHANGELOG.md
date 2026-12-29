@@ -18,8 +18,7 @@ The first release on crates.io.
   gave the batch. Nothing of it is applied, and the store works on.
 - A call that is dropped while it writes the log, such as a `commit` with
   a timeout, poisons the store: every later call returns `Poisoned`.
-  Once the device has ended the dropped request, a store that is opened
-  again has every batch whose commit returned.
+  A store that is opened again has every batch whose commit returned.
 - Reads: `get`, `get_with` and `get_le_with` without a copy, and `scan`
   with a `ScanCursor` that can stop and go on.
 - Checkpoints beside commits, and recovery from the last checkpoint plus
@@ -41,6 +40,8 @@ The first release on crates.io.
   calls left in its ring.
   A `UringDevice` that is dropped waits for those requests too, so
   dropping it can take as long as they do.
+  `Store::open` and `Store::create` call `quiesce` first, so the write
+  of a dropped `commit` cannot land on a later one.
 - One flat `Error`; `Error`, `io::Error`, `Config` and `Stats` are
   `#[non_exhaustive]`, and `Config::default()` is the place to start.
 - Rust 1.88 or newer.
