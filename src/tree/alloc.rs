@@ -182,8 +182,12 @@ impl Bitmap {
 
     /// Turn the bits of every run of a change list over: `bytes` has 8 bytes for each, as [`run`] packs it. `false`: a
     /// run is not whole, or not all its pages are pages of the map. The runs before it are turned over then.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(*old(self)) ensures proof::toggle_runs_post(*old(self), *final(self), bytes, r)))]
     pub(super) fn toggle_runs(&mut self, bytes: &[u8]) -> bool {
+        #[cfg_attr(verus_only, verus_spec(it => invariant proof::toggle_runs_inv(*old(self), *self, bytes, it.seq(), it.index())))]
         for run in bytes.chunks(8) {
+            #[cfg(feature = "verify")]
+            proof!(proof::reading_a_run(*old(self), *self, bytes, it.seq(), it.index()));
             if run.len() != 8 {
                 return false;
             }

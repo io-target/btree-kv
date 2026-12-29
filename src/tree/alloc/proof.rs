@@ -498,6 +498,19 @@ fn from_bytes_keeps_its_contract(bytes: &[u8], pages: u64) {
     }
 }
 
+// `toggle_runs` takes any bytes, and the map that it leaves is a valid one, also after a bad run.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn toggle_runs_keeps_its_contract(m: &mut Bitmap, bytes: &[u8])
+    requires
+        inv(*old(m)),
+{
+    let ghost before = *m;
+    let ok = m.toggle_runs(bytes);
+    assert(ok == runs_fit(bytes@, before.pages));
+    assert(ok ==> runs_toggled(before, *m, words_in(bytes@)));
+    let free = m.free();
+}
+
 // Uses each contract of `Changes`, as `contracts_are_kept` does for the map, and states what they are for: `direct` is
 // the bitmap that `c` is on `base`. The same calls go to both, the short way through `c` and `apply` and the long way
 // to `direct`, and give the same words and the same count. `calls` are the pages of the calls, in order: whether a page
@@ -1321,6 +1334,74 @@ pub open(super) spec fn turned(runs: Seq<u64>, a: int) -> bool
         false
     } else {
         turned(runs.drop_last(), a) != in_run(runs.last(), a)
+    }
+}
+
+/// `bytes` are runs for a map of `pages` pages: 8 bytes for each, and none ends past the last page.
+pub open(super) spec fn runs_fit(bytes: Seq<u8>, pages: u64) -> bool {
+    &&& bytes.len() % 8 == 0
+    &&& forall|i: int| 0 <= i < bytes.len() / 8 ==> run_fits(#[trigger] words_in(bytes)[i], pages)
+}
+
+pub open(super) spec fn run_fits(run: u64, pages: u64) -> bool {
+    unpacked(run).0 + unpacked(run).1 <= pages
+}
+
+/// The pages in use in `new` are those of `old`, with the pages of each of `runs` turned over: a page in two of them is
+/// as it was. Nothing else changed but the count and the notes of what changed.
+pub open(super) spec fn runs_toggled(old: Bitmap, new: Bitmap, runs: Seq<u64>) -> bool {
+    &&& inv(new)
+    &&& (new.pages, new.hint) == (old.pages, old.hint)
+    &&& forall|a: int| #[trigger] in_use(new).contains(a) == (in_use(old).contains(a) != turned(runs, a))
+    &&& notes_grow(old, new)
+}
+
+/// For any bytes. `true`: exactly when they are runs for this map, and then each of them is turned over. `false`: the map
+/// is still a valid one of as many pages, and nothing is said of which are in use.
+pub open(super) spec fn toggle_runs_post(old: Bitmap, new: Bitmap, bytes: &[u8], r: bool) -> bool {
+    &&& r == runs_fit(bytes@, old.pages)
+    &&& if r { runs_toggled(old, new, words_in(bytes@)) } else { inv(new) && new.pages == old.pages }
+}
+
+/// In the loop of `toggle_runs`, after `n` runs: they fit, and their pages are turned over. `seq` is `bytes` in pieces
+/// of 8, the last one shorter if they do not come out even.
+pub open(super) spec fn toggle_runs_inv(old: Bitmap, m: Bitmap, bytes: &[u8], seq: Seq<&[u8]>, n: int) -> bool {
+    &&& seq.len() == (bytes.len() + 7) / 8
+    &&& forall|i: int| 0 <= i < seq.len() ==> (#[trigger] seq[i])@ == bytes@.subrange(
+        i * 8,
+        if i * 8 + 8 <= bytes.len() { i * 8 + 8 } else { bytes.len() as int },
+    )
+    &&& 0 <= n <= bytes.len() / 8
+    &&& forall|i: int| 0 <= i < n ==> run_fits(#[trigger] words_in(bytes@)[i], old.pages)
+    &&& runs_toggled(old, m, words_in(bytes@).take(n))
+    // after the last run, these are all of them
+    &&& n == bytes.len() / 8 ==> words_in(bytes@).take(n) =~= words_in(bytes@)
+}
+
+/// One turn of the loop of `toggle_runs`: a piece of 8 bytes reads as the next run, and with its pages turned over the
+/// loop goes on. A shorter piece is not a run.
+pub(super) proof fn reading_a_run(old: Bitmap, m: Bitmap, bytes: &[u8], seq: Seq<&[u8]>, n: int)
+    requires
+        toggle_runs_inv(old, m, bytes, seq, n),
+        n < seq.len(),
+    ensures
+        seq[n].len() == 8 <==> n < bytes.len() / 8,
+        seq[n].len() != 8 ==> bytes.len() % 8 != 0,
+        seq[n].len() == 8 ==> word_in(seq[n]@, 0) == words_in(bytes@)[n],
+        forall|new: Bitmap|
+            seq[n].len() == 8 && #[trigger] toggled(
+                m,
+                new,
+                unpacked(words_in(bytes@)[n]).0,
+                unpacked(words_in(bytes@)[n]).0 + unpacked(words_in(bytes@)[n]).1,
+            ) ==> runs_toggled(old, new, words_in(bytes@).take(n + 1)),
+{
+    let runs = words_in(bytes@);
+    if seq[n].len() == 8 {
+        assert(runs.take(n + 1) =~= runs.take(n).push(runs[n]));
+        assert forall|a: int| #[trigger] turned(runs.take(n + 1), a) == (turned(runs.take(n), a) != in_run(runs[n], a)) by {
+            one_more_run(runs.take(n), runs[n], a);
+        }
     }
 }
 
