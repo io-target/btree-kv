@@ -304,9 +304,7 @@ impl<D: Device> Wal<D> {
 
     /// Blocks of the ring that are free.
     pub fn free_blocks(&self) -> u64 {
-        let st = self.st.borrow();
-        debug_assert_eq!(st.used, st.units.iter().map(|u| u.blocks).sum::<u64>());
-        self.shape.blocks - st.used
+        self.st.borrow().free_blocks(&self.shape)
     }
 
     /// Would [`Wal::append`] take a record of `len` bytes right now?
@@ -328,12 +326,12 @@ impl<D: Device> Wal<D> {
 
     /// Bytes written to the device so far.
     pub fn bytes_written(&self) -> u64 {
-        self.st.borrow().written * self.shape.bs as u64
+        self.st.borrow().bytes_written(&self.shape)
     }
 
     /// The LSN of the latest record appended; 0 if there is none.
     pub fn last_lsn(&self) -> Lsn {
-        self.st.borrow().next_lsn - 1
+        self.st.borrow().last_lsn()
     }
 
     /// The latest LSN that is durable.
@@ -371,13 +369,7 @@ impl<D: Device> Wal<D> {
                 continue;
             };
             let r = self.write_unit(pad, unit, buf).await;
-            let mut st = self.st.borrow_mut();
-            st.writing = false;
-            match r {
-                Ok(()) => st.durable = unit.last,
-                Err(e) => st.failed = Some(Error::Io(e)),
-            }
-            drop(st);
+            self.st.borrow_mut().end_write(&unit, r);
             self.changed.notify();
         }
     }

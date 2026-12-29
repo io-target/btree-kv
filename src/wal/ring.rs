@@ -289,6 +289,46 @@ impl State {
         unit
     }
 
+    /// The write of `unit` has ended with `r`: its records are durable, or the log has failed.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(ensures proof::end_write_post(old(self), final(self), unit, r)))]
+    pub(super) fn end_write(&mut self, unit: &Unit, r: crate::io::Result<()>) {
+        self.writing = false;
+        match r {
+            Ok(()) => self.durable = unit.last,
+            Err(e) => self.failed = Some(Error::Io(e)),
+        }
+    }
+
+    /// Blocks of the ring that are free.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::state_ok(self, shape) ensures proof::free_blocks_post(self, shape, r)))]
+    pub(super) fn free_blocks(&self, shape: &Shape) -> u64 {
+        debug_assert_eq!(self.used, self.total_blocks());
+        shape.blocks - self.used
+    }
+
+    /// Blocks of all units in the ring, added up. Only a debug build runs it, to check `used`.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::counted(self) ensures proof::total_blocks_post(self, r)))]
+    fn total_blocks(&self) -> u64 {
+        let mut sum = 0;
+        #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::summing(self, it.index@, sum)))]
+        for u in self.units.iter() {
+            sum += u.blocks;
+        }
+        sum
+    }
+
+    /// Bytes written to the device so far.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::bytes_written_pre(self, shape) ensures proof::bytes_written_post(self, shape, r)))]
+    pub(super) fn bytes_written(&self, shape: &Shape) -> u64 {
+        self.written * shape.bs as u64
+    }
+
+    /// The LSN of the latest record appended; 0 if there is none.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::last_lsn_pre(self) ensures proof::last_lsn_post(self, r)))]
+    pub(super) fn last_lsn(&self) -> Lsn {
+        self.next_lsn - 1
+    }
+
     /// Where the unit that holds record `lsn + 1` starts, or the head if that record is not in the ring yet.
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::position_after_post(self, lsn, r)))]
     pub(super) fn position_after(&self, lsn: Lsn) -> Position {
