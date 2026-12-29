@@ -34,6 +34,10 @@ The first release on crates.io.
 - Devices: `io::file::FileDevice`, `sim::SimDevice` with faults and crashes
   for tests, and `uring::UringDevice` with the feature `uring` (Linux).
   Its `open_with` syncs the file once in the modes `WriteThrough` and `Fua`.
+- `io::Device::quiesce` returns when every request that was started
+  before it has ended, also the request of a call that was dropped. The
+  default returns at once; a device that wraps another one must pass
+  the call on.
 - One flat `Error`; `Error`, `io::Error`, `Config` and `Stats` are
   `#[non_exhaustive]`, and `Config::default()` is the place to start.
 - Rust 1.88 or newer.
