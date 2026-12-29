@@ -172,10 +172,10 @@ And in `tree.rs`:
 
 | File | Lines | Key items | Notes |
 |---|---|---|---|
-| `wal.rs` | 423 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
-| `wal/ring.rs` | 427 | `Shape`, `State`, `Unit`, `encode` | The bookkeeping of the ring, the check of a unit and its encoder. Nothing waits. Proved whole |
-| `wal/ring/proof.rs` | 1373 | | What Verus proves about the methods of `State` and `Shape`: the room rule, `state_ok` with the chain of units, which unit `position_after` and `release` pick, what the end of a write changes, the numbers that the getters give, and the check of a unit |
-| `wal/tests.rs` | 690 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
+| `wal.rs` | 410 | `Wal`, `Lsn`, `Position`, `Error` | `append` (no wait), `durable` (group commit), `open` (replay), `position_after`, `release`, `check_room`, `free_blocks`, `last_lsn` |
+| `wal/ring.rs` | 464 | `Shape`, `State`, `Unit`, `encode`, `deliver` | The bookkeeping of the ring, the check of a unit, its encoder, and the cut of its records at replay. Nothing waits. Proved whole |
+| `wal/ring/proof.rs` | 1528 | | What Verus proves about the methods of `State` and `Shape`: the room rule, `state_ok` with the chain of units, which unit `position_after` and `release` pick, what the end of a write changes, the numbers that the getters give, the check of a unit, and the cut of its records |
+| `wal/tests.rs` | 835 | | Replay order, crashes, wrap-around, full ring, foreign log, damaged bytes |
 
 ### 3.4 `kv`
 

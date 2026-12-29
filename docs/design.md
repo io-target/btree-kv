@@ -3755,7 +3755,7 @@ for the unit.
 | Method | Its contract says |
 |---|---|
 | `State::new` | `state_ok`, for a head inside the ring |
-| `State::replayed` | It keeps `state_ok`, as long as nothing waits. The unit, which starts at the head, goes in exactly when the ring has room for it |
+| `State::replayed` | It keeps `state_ok`, as long as nothing waits. The unit, which starts at the head, goes in exactly when the ring has room for it. The head then chains to the checksum in the bytes of the unit |
 | `State::append` | It keeps `state_ok`, for a record that `check_room` took |
 | `State::next_group`, `put_pad`, `put_unit` | The steps above |
 | `State::push` | Its unit is the last one in the ring, and `used` counts its blocks. The head has moved before, so its callers prove the chain |
@@ -3799,7 +3799,7 @@ does not check them:
 | `Shape::of`: the device has fewer than `u64::MAX - 128` blocks | No device is that large |
 | `Shape::of`: a block has at most 16 MiB, so that the bytes of a unit fit their 32-bit field | `Store` gives the log a device only after the tree took the block size, and a block is no larger than a page, at most 32 KiB |
 | `State::new`: the LSN is 1 or more, and the block is in the ring | `Position::START` is so. `decode_meta` refuses the LSN 0, and `read_unit` fails at a block past the end, so `open` gives no log back |
-| `State::replayed`: the unit is one that `check_unit` returned for the head | `open` calls the two in this order |
+| `State::replayed`: the unit is one that `check_unit` returned for the head, and `b` is the buffer it was in | `open` calls the two in this order, on what `read_unit` returned |
 | `State::append`: `check_room` was `Ok` for this record on this state | `Wal::append` calls the two with no `.await` between them |
 | `next_group`, then `put_pad` if it says so, then `put_unit`, with a group waiting and buffers of one block and of the blocks of the unit | `Wal::next_unit` does this with no `.await` between them. `durable` calls it only for a record that is not durable while no write is in flight, and relies on the device to give buffers of the length asked for |
 | An LSN is left for each record, and `written` does not overflow, nor does the same in bytes | A checkpoint refuses an LSN above 2^63 (section 48), and `written` counts from `open` on: no run writes 2^64 bytes to its log |
@@ -3867,9 +3867,31 @@ records fill it. The proof covers every content of the buffer:
 | On `Some(unit)`, the next one | There is an LSN after its last one, as `Shape::after` needs |
 
 Records fill a run of bytes if each is four bytes of length and then that many
-bytes, one behind the other, and the last ends where the run ends. `open`
-relies on this when it cuts the records out. Section 48 proves that a unit
-that `encode` wrote is whole.
+bytes, one behind the other, and the last ends where the run ends. Section 48
+proves that a unit that `encode` wrote is whole.
+
+At replay, `deliver` cuts the records of a unit and hands each to the
+caller's function `f`. It asks for a unit that `check_unit` returned for the
+same bytes, so the cut rests on the table above and assumes no bound:
+
+| Proved of `deliver` | |
+|---|---|
+| Always | No panic, no index out of bounds, and the loop ends |
+| What `f` gets | Only records of the unit, each with its own LSN |
+| At the end | `f` has taken every record of the unit |
+
+The contract does not name the order of the calls, nor how often `f` gets a
+record. The loop counts the LSNs up, and the tests see that each record comes
+once and in order. Verus takes what `f` asks for and gives as fixed: it
+does not depend on what `f` keeps between two calls.
+
+Three small functions read the header for `read_unit` and `later_unit`:
+
+| Function | Proved, for a buffer that holds a header |
+|---|---|
+| `header_at` | The position has the block given, and the LSN and the checksum that the header states |
+| `behind` | The blocks of the unit behind its first, or 0 for a pad unit. It asks for a unit of at least one block, as `check_header` returns. After that, a skip over them ends inside the ring |
+| `same_header` | True exactly when the two headers have the same bytes |
 
 `read_unit` reads a unit of more than one block, unless it is a pad, a
 second time, as a whole, and takes the number of bytes from that second
@@ -3877,27 +3899,30 @@ read. `check_unit` calls `check_header` on that read too, and takes the
 unit only if it covers the same `n` blocks. So the proof holds for both
 reads, and the number of bytes fits the buffer before it is used (#42).
 
-The contracts and the lemma are in `src/wal/ring/proof.rs`, as in section
-44. `check_unit` has two lines in its body: one calls the lemma, one names
-the invariant of its loop.
+The contracts and the lemmas are in `src/wal/ring/proof.rs`, as in section
+44. `check_unit` and `deliver` have two lines in their bodies: one calls a
+lemma, one names the invariant of the loop.
 The proof trusts what sections 42 and 44 list for the operations used, and
-`vstd`'s contracts for `from_le_bytes`, `checked_add`, `checked_sub` and a
-`for` over a range. It also relies on what `check_header_pre` and
-`check_unit_pre` ask of the caller. The last row is what `open` does with the
-unit it gets:
+`vstd`'s contracts for `from_le_bytes`, `checked_add`, `checked_sub`, `==`
+of two slices and a `for` over a range, also one with `..=`. It also relies on what `check_header_pre` and
+`check_unit_pre` ask of the caller. The last row is what `deliver` asks
+of `open`:
 
 | Asked of the caller | Why it holds |
 |---|---|
 | `shape_ok`: blocks of 512 bytes or more, so that a block holds the header, and at most 64 of them in a unit | `Shape::of` makes it so, which is proved (section 44) |
 | `b` is a whole block, and for `check_unit` all the blocks of the unit, unless it is a pad | `read_unit` allocates them, and relies on the device to give back a buffer of that length |
 | `at.block < blocks` | The first position comes from the root slot, that is, from the device. `read_unit` reads the block at `at.block` first, and a device refuses a block past its end |
-| `open` cuts the records out of the buffer that `check_unit` took, as many as the unit counts | `read_unit` returns the unit together with that buffer. The contract of `check_unit` says that the records fill it, so no cut goes past the end |
+| `deliver` gets a unit and the buffer that `check_unit` took it in | `read_unit` returns the two together, and `open` changes neither |
 
 Test: a wrong body is refused with `postcondition not satisfied`: a
 `check_header` without `blocks <= to_end`, or without the check against
 `max_unit`; a `check_unit` that does not compare the checksum, does not ask
 that `rest` is empty at the end, takes `<=` for `<` where it compares the
-length of a record, or refuses everything.
+length of a record, or refuses everything. So is a `behind` that
+counts the blocks of a pad unit, a `same_header` that compares fewer bytes, and a
+`header_at` that reads another field. A `deliver` that leaves out the last record,
+or gives `f` another LSN or other bytes, breaks the invariant of its loop.
 
 ## 46. TLA+: a model of commit, checkpoint, crash and replay
 
@@ -4086,8 +4111,10 @@ of `u32_at` and `u64_at`. With all the slice copies in the body of
 The contract of `wal::encode` also says where each record of a log unit lies,
 with its length and its bytes.
 
-Not proved: that `Wal::open` hands out these same records, because Verus does
-not read it; the async code that carries the bytes to the device and back.
+Not proved: that `Wal::open` hands out these same records. `deliver` is proved
+(section 45), but no lemma ties the records it finds in the bytes to the ones that
+`encode` wrote, and Verus does not read `open`. Nor is the async code that carries
+the bytes to the device and back.
 
 What it trusts, besides what the sections above list:
 

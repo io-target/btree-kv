@@ -162,13 +162,13 @@ impl State {
         }
     }
 
-    /// Add a unit that the replay found at the head, with its checksum. False: the ring has no room for it.
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::replayed_pre(old(self), shape, unit) ensures proof::replayed_post(old(self), final(self), shape, unit, crc, r)))]
-    pub(super) fn replayed(&mut self, shape: &Shape, unit: Unit, crc: u32) -> bool {
+    /// Add a unit that the replay found at the head. `b` holds its header. False: the ring has no room for it.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::replayed_pre(old(self), shape, unit, b) ensures proof::replayed_post(old(self), final(self), shape, unit, b, r)))]
+    pub(super) fn replayed(&mut self, shape: &Shape, unit: Unit, b: &[u8]) -> bool {
         if unit.blocks > shape.blocks - self.used {
             return false;
         }
-        self.head = shape.after(&unit, crc);
+        self.head = shape.after(&unit, u32_at(b, 0));
         self.next_lsn = self.head.lsn;
         self.durable = unit.last;
         self.push(unit);
@@ -392,6 +392,43 @@ pub(super) fn u64_at(b: &[u8], at: usize) -> u64 {
         b[at + 6],
         b[at + 7],
     ])
+}
+
+/// What the header in `b`, read from `block`, says of itself: only its place in the chain is not known.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, 0, HDR as int) ensures proof::header_at_post(b, block, r)))]
+pub(super) fn header_at(b: &[u8], block: u64) -> Position {
+    Position {
+        block,
+        lsn: u64_at(b, 16),
+        prev_crc: u32_at(b, 32),
+    }
+}
+
+/// Blocks behind the first that a unit of `blocks` blocks has on the device, by the header in `b`. 0 for a pad
+/// unit: only its first block is written.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::behind_pre(b, blocks) ensures proof::behind_post(b, blocks, r)))]
+pub(super) fn behind(b: &[u8], blocks: u64) -> u64 {
+    if u32_at(b, 36) & PAD != 0 { 0 } else { blocks - 1 }
+}
+
+/// Do `a` and `b` start with the same header?
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::same_header_pre(a, b) ensures proof::same_header_post(a, b, r)))]
+pub(super) fn same_header(a: &[u8], b: &[u8]) -> bool {
+    a[..HDR] == b[..HDR]
+}
+
+/// Give `f` every record of `unit`, which `check_unit` took in `b`, in order, with its LSN.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::deliver_pre(b, unit, *old(f)) ensures proof::deliver_post(b, unit, *final(f))))]
+pub(super) fn deliver(b: &[u8], unit: &Unit, f: &mut impl FnMut(Lsn, &[u8])) {
+    #[cfg(feature = "verify")]
+    proof!(proof::checked_is_enough(b, unit));
+    let mut rest = &b[HDR..HDR + u32_at(b, 28) as usize];
+    #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::delivering(b, rest, unit, it.index@, it.seq().len(), *f)))]
+    for lsn in unit.at.lsn..=unit.last {
+        let len = u32_at(rest, 0) as usize;
+        f(lsn, &rest[4..4 + len]);
+        rest = &rest[4 + len..];
+    }
 }
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(b), at, 4) ensures proof::put_u32_post(old(b), final(b), at, v)))]

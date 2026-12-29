@@ -31,11 +31,11 @@ mod ring;
 mod trusted;
 
 pub use ring::MAX_UNIT_BLOCKS;
-use ring::{HDR, PAD, Shape, State, Unit, u32_at, u64_at};
+use ring::{Shape, State, Unit, behind, deliver, header_at, same_header};
 #[cfg(test)]
 use {
     crate::io::crc32c,
-    ring::{encode, put_u32},
+    ring::{HDR, PAD, encode, put_u32, u32_at, u64_at},
 };
 
 /// The number of a record: 1 for the first record ever appended, then counting up.
@@ -181,8 +181,7 @@ impl<D: Device> Wal<D> {
             let Some((unit, buf)) = wal.read_unit(at).await? else {
                 break;
             };
-            let b = buf.as_ref();
-            if !wal.st.borrow_mut().replayed(&wal.shape, unit, u32_at(b, 0)) {
+            if !wal.st.borrow_mut().replayed(&wal.shape, unit, buf.as_ref()) {
                 // Only the first block of a pad is written. So if replay starts at units that were released, the last
                 // pad can reach over them. No unit behind it is durable: that one goes to block 0, in the place of one
                 // that was just read. The log ends here, and this unit is cleared as a torn one is.
@@ -191,12 +190,7 @@ impl<D: Device> Wal<D> {
                 break;
             }
             // `check_unit` took the unit in this buffer, so its records fill these bytes: that is proved
-            let mut rest = &b[HDR..HDR + u32_at(b, 28) as usize];
-            for lsn in at.lsn..=unit.last {
-                let len = u32_at(rest, 0) as usize;
-                f(lsn, &rest[4..4 + len]);
-                rest = &rest[4 + len..];
-            }
+            deliver(buf.as_ref(), &unit, &mut f);
         }
         Ok(wal)
     }
@@ -216,9 +210,9 @@ impl<D: Device> Wal<D> {
             return if fits { Err(differ()) } else { Ok(None) };
         };
         let mut same = true;
-        if blocks > 1 && u32_at(buf.as_ref(), 36) & PAD == 0 {
+        if behind(buf.as_ref(), blocks) > 0 {
             let whole = self.read(at.block, blocks as usize * self.shape.bs).await?;
-            same = whole.as_ref()[..HDR] == buf.as_ref()[..HDR];
+            same = same_header(whole.as_ref(), buf.as_ref());
             buf = whole;
         }
         if let Some(unit) = self.shape.check_unit(self.id, buf.as_ref(), at, blocks) {
@@ -228,7 +222,7 @@ impl<D: Device> Wal<D> {
             // only the header is compared: what is behind it in a torn unit may never have been written, and may give
             // other bytes each time
             let again = self.read(at.block, buf.as_ref().len()).await?;
-            let same = again.as_ref()[..HDR] == buf.as_ref()[..HDR];
+            let same = same_header(again.as_ref(), buf.as_ref());
             if same && self.shape.check_unit(self.id, again.as_ref(), at, blocks).is_none() {
                 self.torn.set(Some(at.block));
                 return Ok(None);
@@ -259,17 +253,12 @@ impl<D: Device> Wal<D> {
             next += 1;
             let mut buf = self.read(block, self.shape.bs).await?;
             let b = buf.as_ref();
-            // what the header says of itself: only its place in the chain is not known here
-            let at = Position {
-                block,
-                lsn: u64_at(b, 16),
-                prev_crc: u32_at(b, 32),
-            };
+            let at = header_at(b, block);
             let Some(blocks) = self.shape.check_header(self.id, b, at) else {
                 continue;
             };
-            let pad = u32_at(b, 36) & PAD != 0;
-            if blocks > 1 && !pad {
+            let more = behind(b, blocks);
+            if more > 0 {
                 buf = self.read(block, blocks as usize * self.shape.bs).await?;
             }
             let Some(unit) = self.shape.check_unit(self.id, buf.as_ref(), at, blocks) else {
@@ -279,10 +268,8 @@ impl<D: Device> Wal<D> {
             if unit.last >= head.lsn {
                 return Ok(Some(at.lsn));
             }
-            if !pad {
-                // not into its records: a value can look like a unit
-                next += blocks - 1;
-            }
+            // not into its records: a value can look like a unit
+            next += more;
         }
         Ok(None)
     }
