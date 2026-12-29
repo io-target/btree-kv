@@ -4798,6 +4798,7 @@ is the same set, seen through its base.
 |---|---|
 | `new` | No page is in use |
 | `set`, `clear`, `toggle` | Exactly the named pages change. `toggle` gives `false` for a run that ends outside the map, and changes nothing |
+| `toggle_runs` | For any bytes, no index is out of range. `true` exactly for whole runs of pages of the map, and then each run is turned over. After `false` the map is still a valid one of the same size |
 | `alloc` | A free page of the map, which is in use then. `None` only if every page is in use |
 | `first_free` | A free page of the map. `None` only if every page in the words it was given is in use |
 | `is_set`, `free`, `pages`, `eq` | What the model says. Two maps are equal if they have the same size and the same words |
@@ -4873,6 +4874,8 @@ Test: a wrong body and a weaker contract are refused.
 | `mark` sets no mark, or does not list the word; `take_changed` does not empty the list | `postcondition not satisfied` |
 | `take_changed` leaves a mark, or takes another word | `invariant not satisfied at end of loop body` |
 | `eq` does not compare the number of pages | `postcondition not satisfied` |
+| `toggle_runs` does not look at the length of the last run | `precondition not satisfied`, at `u64_at` |
+| `toggle_runs` goes on after a run that `toggle` refuses | `invariant not satisfied at end of loop body` |
 | `to_bytes` or `Changes::to_bytes` writes another word | `invariant not satisfied at end of loop body` |
 | `from_bytes` does not check the last word | `precondition not satisfied`, at a hint |
 | `from_bytes` refuses a last word with any bit set | `postcondition not satisfied` |
