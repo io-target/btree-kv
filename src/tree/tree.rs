@@ -532,6 +532,8 @@ impl<D: Device + Clone> Tree<D> {
         self.usable()?;
         while self.flushing.replace(true) {
             self.changed.wait().await;
+            // the one this call waited for may have failed
+            self.usable()?;
         }
         let r = self.freeze_and_write(hook, at_freeze).await;
         if r.is_err() {
@@ -4341,6 +4343,21 @@ pub(crate) mod tests {
             assert!(t.0.loading.borrow().len() > 1, "it reads many pages at a time");
         }
         assert_eq!(block_on(t.0.check()), Ok(6000));
+    }
+
+    #[test]
+    fn a_checkpoint_that_waited_for_one_that_failed_is_refused() {
+        let mut t = tree();
+        for n in 0..200 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        t.dev().crash_at_write(3);
+        let mut first = std::pin::pin!(t.0.checkpoint(&[]));
+        let mut next = std::pin::pin!(t.0.checkpoint(&[]));
+        assert_eq!(poll_once(first.as_mut()), None);
+        assert_eq!(poll_once(next.as_mut()), None);
+        assert!(matches!(block_on(first), Err(Error::Io(_))));
+        assert_eq!(block_on(next), Err(Error::Poisoned));
     }
 
     #[test]
