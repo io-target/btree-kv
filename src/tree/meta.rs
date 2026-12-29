@@ -55,6 +55,10 @@ pub const MAX_META: usize = 256;
 /// The highest checkpoint number: a checkpoint adds 1 to the one before it, and that must not overflow. A tree counts
 /// from 1 and never gets there.
 pub(super) const MAX_SEQ: u64 = u64::MAX - 1;
+/// The most levels a root slot may state. A split leaves room in both halves, at every level, so each level more takes
+/// a multiple of the puts: no tree gets near this. A slot that lies has room above it, in the `u8`, for the splits.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
+pub(super) const MAX_HEIGHT: u8 = 128;
 /// Bytes of one entry of the delta directory: checkpoint, address, checksum.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 pub(super) const DIR_ENTRY: usize = 20;
@@ -188,7 +192,7 @@ impl Slot {
         }
         let meta_len = u32_at(p, 104) as usize;
         let height = u8::try_from(u32_at(p, 44)).ok()?;
-        if u32_at(p, 12) as usize != p.len() || meta_len > MAX_META || height == 0 {
+        if u32_at(p, 12) as usize != p.len() || meta_len > MAX_META || height == 0 || height > MAX_HEIGHT {
             return None;
         }
         let (bitmap, bitmap_pages) = chain_at(p, 56);
@@ -308,6 +312,16 @@ mod tests {
         slot().encode(&mut p);
         assert_eq!(Slot::decode(&p), Some(slot()));
         assert_eq!(Slot::decode(&vec![0; 4096]), None, "a page of zeroes is not a slot");
+    }
+
+    #[test]
+    fn a_height_that_no_tree_has_is_refused() {
+        let mut p = vec![0; 4096];
+        for height in 0..=u8::MAX {
+            let slot = Slot { height, ..slot() };
+            slot.encode(&mut p);
+            assert_eq!(Slot::decode(&p), (1..=MAX_HEIGHT).contains(&height).then_some(slot));
+        }
     }
 
     #[test]
