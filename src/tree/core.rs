@@ -447,6 +447,10 @@ impl<D: Device> Core<D> {
         // the chains, in the order their entries were written
         deltas.sort_by_key(|(at, checkpoint, _)| (*checkpoint, at.addr));
         for (at, checkpoint, entries) in deltas {
+            // else the next checkpoint would free it again, or its address would be given out while it is needed
+            if !t.alloc.is_set(at.addr) {
+                return Err(Error::Corrupt(format!("delta page {} is not in use", at.addr)));
+            }
             let page = DeltaPage {
                 crc: at.crc,
                 checkpoint,

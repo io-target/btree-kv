@@ -1705,6 +1705,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_directory_that_names_a_free_delta_page_is_an_error_at_open() {
+        let (mut t, _) = filled(3000, &mut Rng::new(34));
+        t.flush();
+        t.put(&key(1, 8), b"one").unwrap();
+        t.flush();
+        let dev = t.dev();
+        let read = |page: u64| block_on(dev.read_at(page, dev.alloc(PSZ))).1;
+        let (at, mut slot) = [0, 1]
+            .into_iter()
+            .filter_map(|a| Some((a, Slot::decode(read(a).as_ref())?)))
+            .max_by_key(|(_, s)| s.seq)
+            .unwrap();
+        // a good delta page without entries, at an address that the tree never used
+        let free = slot.pages - 1;
+        let mut buf = dev.alloc(PSZ);
+        let used = delta::start(buf.as_mut());
+        let crc = delta::seal(buf.as_mut(), free, used);
+        block_on(dev.write_at(free, buf)).0.unwrap();
+        // the directory names it too
+        let page = read(slot.deltas.addr);
+        let (list, next) = meta::decode_bits(page.as_ref(), slot.deltas).unwrap();
+        let more = [list, &slot.seq.to_le_bytes(), &free.to_le_bytes(), &crc.to_le_bytes()].concat();
+        let mut buf = dev.alloc(PSZ);
+        slot.deltas.crc = meta::encode_bits(buf.as_mut(), slot.deltas.addr, next, &more);
+        block_on(dev.write_at(slot.deltas.addr, buf)).0.unwrap();
+        let mut buf = dev.alloc(PSZ);
+        slot.encode(buf.as_mut());
+        block_on(dev.write_at(at, buf)).0.unwrap();
+        let bad = block_on(Tree::open(dev, CFG)).map(|_| ());
+        assert!(
+            matches!(&bad, Err(Error::Corrupt(why)) if *why == format!("delta page {free} is not in use")),
+            "{bad:?}"
+        );
+    }
+
+    #[test]
     fn a_dead_child_that_names_a_live_page_does_not_take_it_away() {
         let (mut t, model) = filled(3000, &mut Rng::new(36));
         let mut t = t.reopen();
