@@ -12,6 +12,9 @@
 //!
 //! chain page (bitmap, change list, delta directory):
 //! 0 crc u32 | 4 magic u32 | 8 self addr u64 | 16 next addr u64 | 24 next crc u32 | 28 len u32 | 32 bytes
+//!
+//! entry of the delta directory:
+//! 0 checkpoint u64 | 8 delta page addr u64 | 16 delta page crc u32
 //! ```
 //!
 //! The checksum of a page is over its bytes from 4 to the end. The pages of a chain name each other: the slot names
@@ -130,6 +133,21 @@ pub(crate) struct Slot {
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
 impl Slot {
+    /// Whether this slot is of a later checkpoint than `other`.
+    pub(super) fn newer(&self, other: &Slot) -> bool {
+        self.seq > other.seq
+    }
+
+    /// Whether the bitmap and its change lists can be as long as the slot says.
+    pub(super) fn bitmap_counts_ok(&self) -> bool {
+        u64::from(self.bitmap_pages) <= self.pages && self.change_pages <= self.bitmap_pages
+    }
+
+    /// Whether the delta directory can be as long as the slot says.
+    pub(super) fn delta_count_ok(&self) -> bool {
+        u64::from(self.delta_pages) <= self.pages
+    }
+
     /// Write the slot into the page `p`.
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::encode_pre(self, old(p)) ensures proof::encode_post(self, old(p), final(p))))]
     pub fn encode(&self, p: &mut [u8]) {
@@ -224,6 +242,27 @@ pub(crate) fn decode_bits(p: &[u8], named: ChildRef) -> Option<(&[u8], ChildRef)
         crc: u32_at(p, 24),
     };
     Some((&p[BITS_HDR..BITS_HDR + len], next))
+}
+
+/// Whether `addr` is a page of a tree of `pages` pages: below `pages`, and not a root slot.
+pub(super) fn in_tree(addr: u64, pages: u64) -> bool {
+    addr >= 2 && addr < pages
+}
+
+/// Read the entry `e` of the delta directory of a tree of `pages` pages: the checkpoint of a delta page, and the page.
+/// `None`: it is not a whole entry, or it names no page of the tree.
+pub(super) fn dir_entry(e: &[u8], pages: u64) -> Option<(u64, ChildRef)> {
+    if e.len() != DIR_ENTRY {
+        return None;
+    }
+    let at = ChildRef {
+        addr: u64_at(e, 8),
+        crc: u32_at(e, 16),
+    };
+    if !in_tree(at.addr, pages) {
+        return None;
+    }
+    Some((u64_at(e, 0), at))
 }
 
 #[cfg(test)]

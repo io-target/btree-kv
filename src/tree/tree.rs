@@ -185,7 +185,7 @@ impl<D: Device + Clone> Tree<D> {
             let found = Slot::decode(read(addr).await?.as_ref());
             lone_slot |= found.is_none();
             if let Some(found) = found
-                && slot.as_ref().is_none_or(|s| found.seq > s.seq)
+                && slot.as_ref().is_none_or(|s| found.newer(s))
             {
                 slot = Some(found);
             }
@@ -194,12 +194,12 @@ impl<D: Device + Clone> Tree<D> {
         let bad = || Error::Corrupt("the bitmap of the checkpoint is damaged".into());
         // No writer makes more bitmap pages than the device has pages, or lists longer than the bitmap. A slot that
         // says so could send this around a chain that names itself.
-        if u64::from(slot.bitmap_pages) > slot.pages || slot.change_pages > slot.bitmap_pages {
+        if !slot.bitmap_counts_ok() {
             return Err(bad());
         }
         let (mut bits, mut chain, mut next) = (Vec::new(), Vec::new(), slot.bitmap);
         for _ in 0..slot.bitmap_pages {
-            if next.addr < 2 || next.addr >= slot.pages {
+            if !meta::in_tree(next.addr, slot.pages) {
                 return Err(bad());
             }
             let buf = read(next.addr).await?;
@@ -212,7 +212,7 @@ impl<D: Device + Clone> Tree<D> {
         // the change lists written since that bitmap: the bits of every run in them are turned over
         let (mut changes, mut next) = (Vec::new(), slot.changes);
         for _ in 0..slot.change_pages {
-            if next.addr < 2 || next.addr >= slot.pages {
+            if !meta::in_tree(next.addr, slot.pages) {
                 return Err(bad());
             }
             let buf = read(next.addr).await?;
@@ -227,12 +227,12 @@ impl<D: Device + Clone> Tree<D> {
         changes.reverse();
         // the delta directory, then every delta page it names
         let bad = || Error::Corrupt("the delta pages of the checkpoint are damaged".into());
-        if u64::from(slot.delta_pages) > slot.pages {
+        if !slot.delta_count_ok() {
             return Err(bad());
         }
         let (mut list, mut dir, mut next) = (Vec::new(), Vec::new(), slot.deltas);
         for _ in 0..slot.delta_pages {
-            if next.addr < 2 || next.addr >= slot.pages {
+            if !meta::in_tree(next.addr, slot.pages) {
                 return Err(bad());
             }
             let buf = read(next.addr).await?;
@@ -243,18 +243,7 @@ impl<D: Device + Clone> Tree<D> {
         }
         let mut deltas = Vec::new();
         for e in list.chunks(meta::DIR_ENTRY) {
-            if e.len() != meta::DIR_ENTRY {
-                return Err(bad());
-            }
-            let (c, a, crc) = (&e[..8], &e[8..16], &e[16..]);
-            let checkpoint = u64::from_le_bytes(c.try_into().map_err(|_| bad())?);
-            let at = ChildRef {
-                addr: u64::from_le_bytes(a.try_into().map_err(|_| bad())?),
-                crc: u32::from_le_bytes(crc.try_into().map_err(|_| bad())?),
-            };
-            if at.addr < 2 || at.addr >= slot.pages {
-                return Err(bad());
-            }
+            let (checkpoint, at) = meta::dir_entry(e, slot.pages).ok_or_else(bad)?;
             let buf = read(at.addr).await?;
             let found = delta::entries(buf.as_ref(), at).ok_or_else(bad)?;
             let entries = found
