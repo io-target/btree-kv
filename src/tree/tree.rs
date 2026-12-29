@@ -63,7 +63,7 @@ pub struct Tree<D: Device> {
     poisoned: Cell<bool>,
     /// True if `open` found only one valid root slot.
     lone_slot: bool,
-    /// Notified when a page arrived, a write ended or a flush ended.
+    /// Notified when a read of a page ended or was dropped, a write ended or a flush ended.
     changed: Event,
     /// Pages read from and written to the device.
     reads: Cell<u64>,
@@ -119,6 +119,17 @@ impl<D: Device> Drop for NoLimit<'_, D> {
         if let Ok(mut core) = self.0.try_borrow_mut() {
             core.make_room();
         }
+    }
+}
+
+/// A read of the page at this address is in flight. The read may be dropped at its `.await`: so the address leaves
+/// `Tree::loading` in the `Drop`, and a call that waits for the page is woken and reads it itself.
+struct Loading<'a, D: Device>(&'a Tree<D>, u64);
+
+impl<D: Device> Drop for Loading<'_, D> {
+    fn drop(&mut self) {
+        self.0.loading.borrow_mut().remove(&self.1);
+        self.0.changed.notify();
     }
 }
 
@@ -324,14 +335,11 @@ impl<D: Device + Clone> Tree<D> {
             self.changed.wait().await;
             return Ok(());
         }
+        let _loading = Loading(self, addr);
         let (r, buf) = self.dev.read_at(block, self.dev.alloc_for_read(psz)).await;
         self.reads.set(self.reads.get() + 1);
-        self.loading.borrow_mut().remove(&addr);
-        let r = r
-            .map_err(Error::Io)
-            .and_then(|()| self.core.borrow_mut().install(want, buf));
-        self.changed.notify();
-        r
+        r.map_err(Error::Io)
+            .and_then(|()| self.core.borrow_mut().install(want, buf))
     }
 
     /// Call `f` with the value of `key`, which lies in a page of the tree. `None`: there is no such key.
@@ -4200,6 +4208,8 @@ pub(crate) mod tests {
         // room is made later, here by a checkpoint
         block_on(t.0.checkpoint(&[])).unwrap();
         assert!(t.0.pages_in_memory() <= 64, "{} pages", t.0.pages_in_memory());
+        // the pages it was reading can be read again
+        assert_eq!(block_on(t.0.check()), Ok(6000));
     }
 
     #[test]
@@ -4214,6 +4224,42 @@ pub(crate) mod tests {
         assert_eq!(block_on(second), Ok(6000));
         assert_eq!(t.0.core.borrow().cache_pages(), 64);
         assert!(t.0.pages_in_memory() <= 64, "{} pages", t.0.pages_in_memory());
+    }
+
+    #[test]
+    fn a_read_that_is_dropped_leaves_its_page_to_the_next_call() {
+        let (t, k) = (larger_than_its_cache(), key(0, 8));
+        {
+            let mut get = std::pin::pin!(t.0.get(&k));
+            assert_eq!(poll_once(get.as_mut()), None, "it reads a page");
+        }
+        assert!(block_on(t.0.get(&k)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_read_that_is_dropped_wakes_the_call_that_waits_for_its_page() {
+        let (t, k) = (larger_than_its_cache(), key(0, 8));
+        let mut waits = std::pin::pin!(t.0.get(&k));
+        {
+            let mut reads = std::pin::pin!(t.0.get(&k));
+            assert_eq!(poll_once(reads.as_mut()), None);
+            assert_eq!(poll_once(waits.as_mut()), None);
+            assert_eq!(t.0.reads.get(), 0, "one call reads the page, and no read has ended");
+        }
+        assert!(block_on(waits).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_check_that_is_dropped_leaves_its_pages_to_the_next_check() {
+        let t = larger_than_its_cache();
+        {
+            let mut check = std::pin::pin!(t.0.check());
+            while t.0.pages_in_memory() <= 64 {
+                assert_eq!(poll_once(check.as_mut()), None);
+            }
+            assert!(t.0.loading.borrow().len() > 1, "it reads many pages at a time");
+        }
+        assert_eq!(block_on(t.0.check()), Ok(6000));
     }
 
     #[test]
