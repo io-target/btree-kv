@@ -289,6 +289,31 @@ impl State {
         unit
     }
 
+    /// The write of `unit` has ended with `r`: its records are durable, or the log has failed.
+    pub(super) fn end_write(&mut self, unit: &Unit, r: crate::io::Result<()>) {
+        self.writing = false;
+        match r {
+            Ok(()) => self.durable = unit.last,
+            Err(e) => self.failed = Some(Error::Io(e)),
+        }
+    }
+
+    /// Blocks of the ring that are free.
+    pub(super) fn free_blocks(&self, shape: &Shape) -> u64 {
+        debug_assert_eq!(self.used, self.units.iter().map(|u| u.blocks).sum::<u64>());
+        shape.blocks - self.used
+    }
+
+    /// Bytes written to the device so far.
+    pub(super) fn bytes_written(&self, shape: &Shape) -> u64 {
+        self.written * shape.bs as u64
+    }
+
+    /// The LSN of the latest record appended; 0 if there is none.
+    pub(super) fn last_lsn(&self) -> Lsn {
+        self.next_lsn - 1
+    }
+
     /// Where the unit that holds record `lsn + 1` starts, or the head if that record is not in the ring yet.
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::position_after_post(self, lsn, r)))]
     pub(super) fn position_after(&self, lsn: Lsn) -> Position {
