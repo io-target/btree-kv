@@ -404,7 +404,7 @@ a count of pages.
 | 24 | 8 | `incompat` | Feature bits of the tree's format. No bit is defined; a slot with any bit set is refused |
 | 32 | 8 | `root addr` | Address of the root page |
 | 40 | 4 | `root crc` | Checksum the root page must have |
-| 44 | 4 | `height` | Levels of the tree; 1 when the root is a leaf. 1 to 255 |
+| 44 | 4 | `height` | Levels of the tree; 1 when the root is a leaf. 1 to 128: no real tree gets near that. A slot with another height is not a valid slot, and a checkpoint that would have to write one fails |
 | 48 | 8 | `pages` | Pages of the tree area, fixed at format. At open it must equal what the device gives |
 | 56 | 8 | `bitmap addr` | First page of the bitmap chain |
 | 64 | 4 | `bitmap crc` | Its checksum |
