@@ -242,8 +242,8 @@ impl<D: Device + Clone> Tree<D> {
             next = after;
         }
         let mut deltas = Vec::new();
-        for e in list.chunks(20) {
-            if e.len() != 20 {
+        for e in list.chunks(meta::DIR_ENTRY) {
+            if e.len() != meta::DIR_ENTRY {
                 return Err(bad());
             }
             let (c, a, crc) = (&e[..8], &e[8..16], &e[16..]);

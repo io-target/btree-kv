@@ -49,6 +49,8 @@ const BITS_HDR: usize = 32;
 /// Longest caller meta a root slot carries.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 pub const MAX_META: usize = 256;
+/// Bytes of one entry of the delta directory: checkpoint, address, checksum.
+pub(super) const DIR_ENTRY: usize = 20;
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(p, at, 4) ensures proof::u32_post(p, at, r)))]
 pub(super) fn u32_at(p: &[u8], at: usize) -> u32 {

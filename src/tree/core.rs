@@ -139,9 +139,6 @@ fn first_key(p: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// Bytes of one entry of the directory of delta pages: checkpoint, address, checksum.
-const DIR_ENTRY: usize = 20;
-
 /// What a delta page read at open holds: where it is, and its entries (base and changes).
 pub(crate) type LoadedDeltas = Vec<(ChildRef, u64, Vec<Pending>)>;
 
@@ -1853,7 +1850,7 @@ impl<D: Device> Core<D> {
     fn ckpt_reserve(&self) -> u64 {
         // twice the bitmap (a checkpoint writes at most one bitmap, as a whole or as a list, while the pages of the one
         // before are still in use), twice the directory of the delta pages, and one delta page
-        let dir = (self.dpages.len() + 64) * 20 / meta::bits_per_page(self.psz) + 1;
+        let dir = (self.dpages.len() + 64) * meta::DIR_ENTRY / meta::bits_per_page(self.psz) + 1;
         2 * self.alloc.byte_len().div_ceil(meta::bits_per_page(self.psz)) as u64 + 2 * dir as u64 + 1
     }
 
@@ -2256,7 +2253,7 @@ impl<D: Device> Core<D> {
                 self.own.remove(&addr);
                 self.retired.insert(addr);
             }
-            let pages = (self.dpages.len() * DIR_ENTRY).div_ceil(self.dir_page_bytes());
+            let pages = (self.dpages.len() * meta::DIR_ENTRY).div_ceil(self.dir_page_bytes());
             self.dir = (0..pages).map(|_| self.alloc_addr()).collect();
             self.own.extend(&self.dir);
             self.dir_dirty = false;
@@ -2266,7 +2263,7 @@ impl<D: Device> Core<D> {
 
     /// Bytes of directory entries in one directory page.
     fn dir_page_bytes(&self) -> usize {
-        meta::bits_per_page(self.psz) / DIR_ENTRY * DIR_ENTRY
+        meta::bits_per_page(self.psz) / meta::DIR_ENTRY * meta::DIR_ENTRY
     }
 
     /// Give a planned delta page its address, and remember its entries in their chains.
