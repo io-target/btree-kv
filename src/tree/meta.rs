@@ -52,6 +52,9 @@ const BITS_HDR: usize = 32;
 /// Longest caller meta a root slot carries.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 pub const MAX_META: usize = 256;
+/// The highest checkpoint number: a checkpoint adds 1 to the one before it, and that must not overflow. A tree counts
+/// from 1 and never gets there.
+pub(super) const MAX_SEQ: u64 = u64::MAX - 1;
 /// Bytes of one entry of the delta directory: checkpoint, address, checksum.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 pub(super) const DIR_ENTRY: usize = 20;

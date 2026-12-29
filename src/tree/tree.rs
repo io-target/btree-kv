@@ -213,6 +213,9 @@ impl<D: Device + Clone> Tree<D> {
             }
         }
         let slot = slot.ok_or_else(|| Error::Corrupt("no valid root slot".into()))?;
+        if slot.seq > meta::MAX_SEQ {
+            return Err(Error::Corrupt("the checkpoint number is too high".into()));
+        }
         let bad = || Error::Corrupt("the bitmap of the checkpoint is damaged".into());
         // No writer makes more bitmap pages than the device has pages, or lists longer than the bitmap. A slot that
         // says so could send this around a chain that names itself.
@@ -522,6 +525,10 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     async fn freeze_and_write(&self, mut hook: impl FnMut(&mut Batch, bool), at_freeze: impl FnOnce()) -> Result<bool> {
+        // open would refuse this checkpoint; the one before it stays
+        if self.core.borrow().seq() >= meta::MAX_SEQ {
+            return Err(Error::Corrupt("the tree is out of checkpoint numbers".into()));
+        }
         // the entries of the dirty leaves are built ahead, a slice per step, so that the freeze step stays short
         while self.core.borrow_mut().draft(DRAFT_SLICE) {
             Yield(false).await;
@@ -1681,6 +1688,35 @@ pub(crate) mod tests {
             matches!(&bad, Err(Error::Corrupt(why)) if why.contains("named twice")),
             "{bad:?}"
         );
+    }
+
+    #[test]
+    fn a_checkpoint_number_of_u64_max_is_refused_at_open_and_never_written() {
+        let mut t = tree();
+        t.put(b"a", b"old").unwrap();
+        t.flush();
+        let dev = t.dev();
+        // the first checkpoint is in page 1, this one in page 0
+        let mut slot = Slot::decode(block_on(dev.read_at(0, dev.alloc(PSZ))).1.as_ref()).unwrap();
+        let mut number = |seq: u64| {
+            slot.seq = seq;
+            let mut buf = dev.alloc(PSZ);
+            slot.encode(buf.as_mut());
+            block_on(dev.write_at(seq & 1, buf)).0.unwrap();
+        };
+        number(u64::MAX - 2);
+        let mut t = open(dev.clone());
+        t.put(b"a", b"new").unwrap();
+        t.flush();
+        // one more would be refused at open: it fails, and the one before it stays
+        let mut t = open(dev.clone());
+        assert_eq!(t.get(b"a").as_deref(), Some(&b"new"[..]));
+        t.put(b"a", b"newer").unwrap();
+        assert!(matches!(block_on(t.0.checkpoint(&[])), Err(Error::Corrupt(_))));
+        assert_eq!(open(dev.clone()).get(b"a").as_deref(), Some(&b"new"[..]));
+        // a tree that counts from 1 never writes this
+        number(u64::MAX);
+        assert!(matches!(block_on(Tree::open(dev.clone(), CFG)), Err(Error::Corrupt(_))));
     }
 
     #[test]

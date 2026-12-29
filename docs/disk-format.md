@@ -400,7 +400,7 @@ a count of pages.
 | 4 | 4 | `magic` | `0x53525442`, the bytes `BTRS` |
 | 8 | 4 | `version` | 3 |
 | 12 | 4 | `page_size` | Must equal the page size in use |
-| 16 | 8 | `seq` | The checkpoint number. It counts up by one |
+| 16 | 8 | `seq` | The checkpoint number. It counts up by one. If the greater one is 2^64 - 1, open fails with `Corrupt`; a checkpoint that would have to write it fails, and the one before it stays |
 | 24 | 8 | `incompat` | Feature bits of the tree's format. No bit is defined; a slot with any bit set is refused |
 | 32 | 8 | `root addr` | Address of the root page |
 | 40 | 4 | `root crc` | Checksum the root page must have |

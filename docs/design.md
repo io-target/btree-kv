@@ -610,6 +610,8 @@ A checkpoint makes the tree as it is now the durable one.
   the valid slot with the greater number wins. A torn or damaged slot
   fails its checksum, and the other slot is used. `Tree::lone_slot` says
   so to the store, which then looks at the log (section 10.4).
+  A checkpoint adds 1 to `n`, so the greater number is `Corrupt` if it is
+  `u64::MAX`, and a checkpoint that would get this number fails.
 - **Bitmap.** One bit per page: in use or free. It lives in memory. On
   the device it is a chain of pages with the whole bitmap, plus chains
   of **change lists**: what each checkpoint since then changed. The slot
@@ -5085,12 +5087,8 @@ Some arithmetic stays, and no proof covers it:
 The rest of the arithmetic in the async code is counters, times, and sizes
 from the configuration and the geometry.
 
-`Core::load` is not async, but has no contract either. Damage such as
-this gets past it if the checksums are good:
-
-| Damage | What can happen |
-|---|---|
-| The root slot has the checkpoint number `u64::MAX` (#200) | The next checkpoint adds 1 to it: a panic in a build with overflow checks. Without them, the number wraps to 0 and the checkpoint returns `Ok`, but an `open` right after it finds the old checkpoint, with no error |
+`Core::load` is not async, but has no contract either: only tests look at
+its checks.
 
 Nor is it proved that the async code calls the proved functions in the right
 order, with the right numbers, and heeds the answer. Only tests look at that,
