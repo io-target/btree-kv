@@ -567,6 +567,19 @@ fn the_shares_that_start_a_checkpoint_are_settings() {
 }
 
 #[test]
+fn a_large_cache_limit_does_not_overflow_the_dirty_share() {
+    let cfg = Config {
+        cache_pages: usize::MAX / 8,
+        ..CFG
+    };
+    let s = block_on(Store::create(dev(1), cfg)).unwrap();
+    let mut b = s.batch(&[]);
+    b.put(&key(1), b"v");
+    block_on(s.commit(b)).unwrap();
+    assert!(!s.wants_checkpoint());
+}
+
+#[test]
 fn open_refuses_a_device_that_is_not_this_store() {
     let d = dev(1);
     let not = block_on(Store::open(d.clone(), CFG, |_, _| {}));

@@ -797,9 +797,11 @@ impl<D: Device + Clone> Store<D> {
     /// dirty, reached what [`Config`] says.
     fn wants_checkpoint(&self) -> bool {
         let log_used = self.cfg.log_blocks - self.wal.free_blocks();
-        let log_due = log_used * 100 >= self.cfg.log_blocks * u64::from(self.cfg.checkpoint_log_percent);
-        let dirty_due =
-            self.tree.dirty_pages() * 100 >= self.cfg.cache_pages * usize::from(self.cfg.checkpoint_dirty_percent);
+        // `cache_pages` has no upper limit: in `usize`, its product can overflow
+        let log_due =
+            u128::from(log_used) * 100 >= u128::from(self.cfg.log_blocks) * u128::from(self.cfg.checkpoint_log_percent);
+        let dirty_due = self.tree.dirty_pages() as u128 * 100
+            >= self.cfg.cache_pages as u128 * u128::from(self.cfg.checkpoint_dirty_percent);
         self.wal.last_lsn() > self.checkpointed.get() && (log_due || dirty_due)
     }
 
