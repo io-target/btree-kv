@@ -33,6 +33,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::future::poll_fn;
+use std::io::ErrorKind::{Interrupted, ResourceBusy, WouldBlock};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -330,6 +331,8 @@ pub struct UringDevice {
     ring: RefCell<IoUring>,
     slots: RefCell<HashMap<u64, Slot>>,
     next_id: Cell<u64>,
+    /// The tasks in [`Device::quiesce`], each under an id of its own: woken when a request completes.
+    quiescing: RefCell<HashMap<u64, Waker>>,
 }
 
 impl std::fmt::Debug for UringDevice {
@@ -342,6 +345,17 @@ impl std::fmt::Debug for UringDevice {
 
 fn io(e: std::io::Error) -> Error {
     Error::Io(e.to_string())
+}
+
+/// Hand new requests to the kernel, and wait for `want` completions. Returns how many requests it took.
+fn enter(ring: &IoUring, want: usize) -> std::io::Result<usize> {
+    #[cfg(test)]
+    {
+        if let Some(errno) = tests::ENTER_ERROR.take() {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+    }
+    ring.submit_and_wait(want)
 }
 
 /// What a request does with its buffer.
@@ -439,6 +453,7 @@ impl UringDevice {
             ring: RefCell::new(ring),
             slots: RefCell::default(),
             next_id: Cell::new(1),
+            quiescing: RefCell::default(),
         })
     }
 
@@ -509,21 +524,27 @@ impl UringDevice {
         let mut ring = self.ring.borrow_mut();
         let in_flight = self.slots.borrow().values().any(|s| s.result.is_none());
         let new = !ring.submission().is_empty();
-        self.enters.set(self.enters.get() + u64::from(new));
-        if wait && in_flight {
-            // a signal only ends the wait early: the requests go on
-            if let Err(e) = ring.submit_and_wait(1)
-                && e.kind() != std::io::ErrorKind::Interrupted
-            {
-                return Err(io(e));
+        let want = usize::from(wait && in_flight);
+        // Completions are read from memory the ring shares with the kernel. So without a wait only new requests need a
+        // call, and completions that had no room there: the kernel keeps them until it is called.
+        if want > 0 || new || ring.submission().cq_overflow() {
+            match enter(&ring, want) {
+                Ok(handed) => self.enters.set(self.enters.get() + u64::from(handed > 0)),
+                // A signal, no memory for a new request right now, or completions that must be taken first: none of
+                // them ends a request. What the kernel did not take stays in the ring for the next call.
+                Err(e) if matches!(e.kind(), Interrupted | WouldBlock | ResourceBusy) => {}
+                Err(e) => return Err(io(e)),
             }
-        } else if new {
-            // only new requests need the kernel: completions are read from memory the ring shares with it
-            ring.submit().map_err(io)?;
         }
         let mut slots = self.slots.borrow_mut();
         let mut wake = Vec::new();
-        for cqe in ring.completion() {
+        // looked at once: a completion that comes after `is_empty` must not be taken without the wake-ups
+        let completions = ring.completion();
+        if !completions.is_empty() {
+            // a request ended: every task in `quiesce` looks again
+            wake.extend(self.quiescing.borrow_mut().drain().map(|(_, waker)| waker));
+        }
+        for cqe in completions {
             let id = cqe.user_data();
             let Some(slot) = slots.get_mut(&id) else {
                 continue;
@@ -544,7 +565,7 @@ impl UringDevice {
 
     /// Block until a request completes, and wake the task that waits for it. For an executor that sleeps until a
     /// waker fires: call this when no task is ready to run. It returns at once if nothing is in flight, and early if a
-    /// signal arrives.
+    /// signal arrives or the kernel has no memory for a new request at that moment: call it again then.
     pub fn wait(&self) -> Result<()> {
         self.drive(true)
     }
@@ -624,6 +645,21 @@ impl Drop for Orphan<'_> {
     }
 }
 
+/// A request of a dropped call may still be in flight. Closing a ring does not wait for it: a write could land after
+/// the file is opened again, and the kernel would use a buffer that is freed. So the drop blocks until every request has
+/// ended. Only if the ring fails it does not, and then a write can still land later.
+impl Drop for UringDevice {
+    fn drop(&mut self) {
+        while self.slots.get_mut().values().any(|slot| slot.result.is_none()) {
+            if self.drive(true).is_err() {
+                // the ring cannot say when the kernel is done with the buffers: they are never freed
+                std::mem::forget(std::mem::take(self.slots.get_mut()));
+                return;
+            }
+        }
+    }
+}
+
 impl Device for UringDevice {
     type Buf = AlignedBuf;
 
@@ -668,6 +704,25 @@ impl Device for UringDevice {
         }
     }
 
+    /// Requests of dropped calls too: such a request stays in the ring, and one that the kernel does not have yet is
+    /// handed to it here. A ring error ends the wait with that error, and requests may then still be in flight.
+    async fn quiesce(&self) -> Result<()> {
+        // only what was started before: other tasks may go on using the device
+        let before = self.next_id.get();
+        self.next_id.set(before + 1);
+        poll_fn(|cx| {
+            self.drive(false)?;
+            let slots = self.slots.borrow();
+            if !slots.iter().any(|(id, slot)| *id < before && slot.result.is_none()) {
+                return Poll::Ready(Ok(()));
+            }
+            // a completion wakes the task; an executor that sleeps then calls `wait`, which takes it
+            self.quiescing.borrow_mut().insert(before, cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
     /// The bytes as a write buffer with no copy, if they lie at an aligned address and are whole blocks.
     #[cfg(feature = "bytes")]
     fn view(&self, bytes: &bytes::Bytes) -> Option<AlignedBuf> {
@@ -709,6 +764,8 @@ mod tests {
     thread_local! {
         /// Aligned allocations alive in this thread: a test runs in a thread of its own.
         pub(super) static LIVE: Cell<isize> = const { Cell::new(0) };
+        /// The next call into the kernel in this thread fails with this error, and hands nothing over.
+        pub(super) static ENTER_ERROR: Cell<Option<i32>> = const { Cell::new(None) };
     }
 
     /// A device on `path` with an arena the kernel accepted, for a test of the arena.
@@ -1097,6 +1154,120 @@ mod tests {
         });
     }
 
+    /// A device on a new pipe, with a second handle to write to it: a read stays in flight until the test writes.
+    fn on_a_pipe(tmp: &Temp) -> (UringDevice, File) {
+        let made = std::process::Command::new("mkfifo").arg(&tmp.0).status().unwrap();
+        assert!(made.success());
+        let d = UringDevice::open(&tmp.0, 4096, 64).unwrap();
+        let pipe = d.file.try_clone().unwrap();
+        (d, pipe)
+    }
+
+    #[test]
+    fn quiesce_hands_the_request_of_a_dropped_call_to_the_kernel_and_waits_for_it() {
+        let tmp = Temp::new("quiesce");
+        let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+        let before = d.kernel_calls();
+        {
+            let mut w = std::pin::pin!(d.write_at(0, filled(1, 4096)));
+            assert!(crate::io::sim::poll_once(w.as_mut()).is_none());
+        }
+        // dropped after the poll that put it in the ring: the kernel does not have it yet
+        assert_eq!((d.slots.borrow().len(), d.kernel_calls()), (1, before));
+        block_on(d.quiesce()).unwrap();
+        assert!(d.slots.borrow().is_empty() && d.quiescing.borrow().is_empty());
+        let (r, buf) = block_on(d.read_at(0, d.alloc(4096)));
+        assert_eq!((r, buf.as_ref()), (Ok(()), &[1; 4096][..]));
+    }
+
+    #[test]
+    fn quiesce_sleeps_until_a_dropped_request_has_ended_and_no_later_one() {
+        let tmp = Temp::new("quiesce-pipe");
+        let (d, mut pipe) = on_a_pipe(&tmp);
+        {
+            let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+            assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+        }
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let woken = Arc::new(Woken(false.into()));
+        let waker = Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut quiesce = std::pin::pin!(d.quiesce());
+        let early = [(); 3].map(|()| quiesce.as_mut().poll(&mut cx).is_ready());
+        let wakers = d.quiescing.borrow().len();
+        // a request that is started now, and never ends
+        let later = d.next_id.replace(d.next_id.get() + 1);
+        let slot = Slot {
+            buf: AlignedBuf::new(0),
+            result: None,
+            waker: None,
+            orphan: false,
+        };
+        d.slots.borrow_mut().insert(later, slot);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::io::Write::write_all(&mut pipe, &[7; 4096]).unwrap();
+            });
+            // an executor that sleeps: `wait` returns when the read has ended
+            let waited = d.wait();
+            let woken = woken.0.load(std::sync::atomic::Ordering::Relaxed);
+            let done = quiesce.as_mut().poll(&mut cx);
+            // before a check can fail: a device that is dropped waits for it
+            d.slots.borrow_mut().remove(&later);
+            waited.unwrap();
+            assert_eq!(early, [false; 3], "the pipe was empty");
+            assert_eq!(wakers, 1, "one waker for one task");
+            assert!(woken, "the task was woken");
+            assert_eq!(done, Poll::Ready(Ok(())), "it does not wait for the later one");
+        });
+        assert!(d.slots.borrow().is_empty() && d.quiescing.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_device_that_is_dropped_waits_for_the_request_of_a_dropped_call() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // also if the kernel has no memory for the request at first
+        for error in [None, Some(libc::EAGAIN)] {
+            let tmp = Temp::new("drop-pipe");
+            let (d, mut pipe) = on_a_pipe(&tmp);
+            {
+                let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+                assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+            }
+            let written = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    written.store(true, Ordering::Relaxed);
+                    std::io::Write::write_all(&mut pipe, &[7; 4096]).unwrap();
+                });
+                ENTER_ERROR.set(error);
+                drop(d);
+                assert!(written.load(Ordering::Relaxed), "the read was still in flight");
+            });
+            assert_eq!(LIVE.with(Cell::get), 0, "its buffer is freed");
+        }
+    }
+
+    #[test]
+    fn a_device_whose_ring_fails_in_the_drop_leaks_the_buffers_in_flight() {
+        let tmp = Temp::new("drop-fails");
+        let (d, _pipe) = on_a_pipe(&tmp);
+        {
+            let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+            assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+        }
+        ENTER_ERROR.set(Some(libc::EBADF));
+        drop(d);
+        assert_eq!(LIVE.with(Cell::get), 1, "the kernel may still use it");
+    }
+
     #[test]
     fn a_read_buffer_is_not_cleared_and_a_read_fills_all_of_it() {
         let tmp = Temp::new("readbuf");
@@ -1123,6 +1294,62 @@ mod tests {
         drop(buf);
         // a buffer for anything else is zeroed, as before
         assert_eq!(d.alloc(8192).as_ref(), &[0; 8192][..]);
+    }
+
+    #[test]
+    fn a_poll_takes_completions_that_had_no_room_in_the_ring() {
+        let tmp = Temp::new("overflow");
+        let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+        // three times the 256 requests that the ring takes at once: it has room for 512 completions
+        for _ in 0..3 {
+            for _ in 0..256 {
+                let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+                assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+            }
+            // to the kernel, and no completion is taken
+            assert_eq!(d.ring.borrow().submit().unwrap(), 256);
+        }
+        let start = std::time::Instant::now();
+        let in_time = || assert!(start.elapsed().as_secs() < 60, "completions are left");
+        while !d.ring.borrow_mut().submission().cq_overflow() {
+            in_time();
+            std::thread::yield_now();
+        }
+        while !d.slots.borrow().is_empty() {
+            in_time();
+            d.poll().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_kernel_that_says_try_again_is_asked_again() {
+        let tmp = Temp::new("again");
+        let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+        for errno in [libc::EINTR, libc::EAGAIN, libc::EBUSY] {
+            for drive in [UringDevice::poll, UringDevice::wait] {
+                // this one has completed, and nothing took the completion yet
+                let mut done = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+                assert!(crate::io::sim::poll_once(done.as_mut()).is_none());
+                d.ring.borrow().submit_and_wait(1).unwrap();
+                let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+                assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+                ENTER_ERROR.set(Some(errno));
+                let calls = d.kernel_calls();
+                drive(&d).unwrap();
+                assert_eq!(ENTER_ERROR.get(), None, "the kernel was called");
+                assert_eq!(d.kernel_calls(), calls, "it took no request");
+                let ended = d.slots.borrow().values().filter(|slot| slot.result.is_some()).count();
+                assert_eq!(ended, 1, "the completion that was there is taken");
+                block_on(done).0.unwrap();
+                block_on(read).0.unwrap();
+            }
+        }
+        // any other error is one of the ring
+        let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+        assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+        ENTER_ERROR.set(Some(libc::EBADF));
+        assert!(matches!(d.wait(), Err(Error::Io(_))));
+        block_on(read).0.unwrap();
     }
 
     #[test]

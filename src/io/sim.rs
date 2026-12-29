@@ -591,6 +591,41 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_and_a_slice_pass_quiesce_on_to_their_device() {
+        /// Counts the calls of `quiesce`.
+        struct Quiesces(SimDevice, Cell<u32>);
+        impl Device for Quiesces {
+            type Buf = Vec<u8>;
+            fn geometry(&self) -> Geometry {
+                self.0.geometry()
+            }
+            fn alloc(&self, len: usize) -> Vec<u8> {
+                self.0.alloc(len)
+            }
+            async fn read_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+                self.0.read_at(block, buf).await
+            }
+            async fn write_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+                self.0.write_at(block, buf).await
+            }
+            async fn sync(&self) -> Result<()> {
+                self.0.sync().await
+            }
+            async fn quiesce(&self) -> Result<()> {
+                self.1.set(self.1.get() + 1);
+                Ok(())
+            }
+        }
+        let d = Rc::new(Quiesces(dev(1), Cell::new(0)));
+        block_on(d.quiesce()).unwrap();
+        block_on(Device::quiesce(&&*d)).unwrap();
+        block_on(Slice::new(d.clone(), 8, 8).unwrap().quiesce()).unwrap();
+        assert_eq!(d.1.get(), 3);
+        // a device that has nothing to wait for needs no code for it
+        assert_eq!(block_on(d.0.quiesce()), Ok(()));
+    }
+
+    #[test]
     fn a_sleep_ends_when_time_is_moved_past_it() {
         let c = SimClock::new();
         let mut s = pin!(c.sleep(Duration::from_secs(5)));

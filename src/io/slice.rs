@@ -54,4 +54,8 @@ impl<D: Device> Device for Slice<D> {
     async fn sync(&self) -> Result<()> {
         self.dev.sync().await
     }
+
+    async fn quiesce(&self) -> Result<()> {
+        self.dev.quiesce().await
+    }
 }

@@ -1636,6 +1636,157 @@ fn open_fails_if_its_sync_fails() {
     assert!(matches!(r, Err(Error::Io(crate::io::Error::Dead))));
 }
 
+// ---------------------------------------------------------------- a call that is dropped
+
+/// A device that keeps the write of a dropped call, as a ring does: it lands when the device quiesces.
+struct Late {
+    sim: SimDevice,
+    /// Writes that were started.
+    writes: Cell<u64>,
+    /// The writes of dropped calls that have not landed yet.
+    late: RefCell<Vec<(u64, Vec<u8>)>>,
+    /// A sync came while such a write had not landed: it does not cover that write.
+    synced_early: Cell<bool>,
+    /// `quiesce` fails.
+    broken: Cell<bool>,
+}
+
+/// A write in flight. If its call is dropped, the device keeps the write.
+struct InFlight<'a>(&'a Late, Option<(u64, Vec<u8>)>);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.late.borrow_mut().extend(self.1.take());
+    }
+}
+
+impl Late {
+    fn new(seed: u64) -> Rc<Late> {
+        Rc::new(Late {
+            sim: SimDevice::new(512, 1 << 17, seed),
+            writes: Cell::new(0),
+            late: RefCell::default(),
+            synced_early: Cell::default(),
+            broken: Cell::default(),
+        })
+    }
+
+    /// Poll `call` until it has started its `n`-th write, and drop it with that write in flight. `false`: the call
+    /// ended before.
+    fn drop_at_write<T>(&self, n: u64, call: impl Future<Output = T>) -> bool {
+        let mut call = std::pin::pin!(call);
+        let until = self.writes.get() + n;
+        while self.writes.get() < until {
+            if poll_once(call.as_mut()).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Device for Late {
+    type Buf = Vec<u8>;
+
+    fn geometry(&self) -> Geometry {
+        self.sim.geometry()
+    }
+
+    fn alloc(&self, len: usize) -> Vec<u8> {
+        self.sim.alloc(len)
+    }
+
+    async fn read_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        self.sim.read_at(block, buf).await
+    }
+
+    async fn write_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        self.writes.set(self.writes.get() + 1);
+        let mut flight = InFlight(self, Some((block, buf.clone())));
+        let r = self.sim.write_at(block, buf).await;
+        flight.1 = None;
+        r
+    }
+
+    async fn sync(&self) -> crate::io::Result<()> {
+        if !self.late.borrow().is_empty() {
+            self.synced_early.set(true);
+        }
+        self.sim.sync().await
+    }
+
+    async fn quiesce(&self) -> crate::io::Result<()> {
+        if self.broken.get() {
+            return Err(crate::io::Error::Dead);
+        }
+        for (block, buf) in self.late.take() {
+            self.sim.write_at(block, buf).await.0?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn the_write_of_a_dropped_commit_does_not_land_on_a_commit_of_the_next_open() {
+    let d = Late::new(29);
+    let s = block_on(Store::create(d.clone(), CFG)).unwrap();
+    let mut a = s.batch(&[]);
+    a.put(b"a", b"1");
+    // dropped, as by a timeout, while its unit is being written
+    assert!(d.drop_at_write(1, s.commit(a)));
+    assert_eq!(d.late.borrow().len(), 1);
+    drop(s);
+    let s = block_on(Store::open(d.clone(), CFG, |_, _| {})).unwrap();
+    let mut b = s.batch(&[]);
+    b.put(b"b", b"2");
+    block_on(s.commit(b)).unwrap();
+    drop(s);
+    // the device ends the dropped write at last, if `open` did not wait for it
+    block_on(d.quiesce()).unwrap();
+    let s = block_on(Store::open(d.clone(), CFG, |_, _| {})).unwrap();
+    assert_eq!(
+        block_on(s.get(b"b")).unwrap().as_deref(),
+        Some(&b"2"[..]),
+        "a durable commit is gone"
+    );
+    assert!(!d.synced_early.get(), "the sync of `open` covers the late write");
+}
+
+#[test]
+fn open_and_create_fail_if_the_device_cannot_say_that_it_is_quiet() {
+    let d = Late::new(31);
+    drop(block_on(Store::create(d.clone(), CFG)).unwrap());
+    let writes = d.writes.get();
+    d.broken.set(true);
+    let dead = |r| matches!(r, Err(Error::Io(crate::io::Error::Dead)));
+    assert!(dead(block_on(Store::open(d.clone(), CFG, |_, _| {}))));
+    assert!(dead(block_on(Store::create(d.clone(), CFG))));
+    assert_eq!(d.writes.get(), writes, "nothing was written");
+}
+
+#[test]
+fn a_write_of_a_dropped_create_does_not_land_on_the_store_of_the_next_create() {
+    let mut n = 0;
+    loop {
+        n += 1;
+        let d = Late::new(30);
+        if !d.drop_at_write(n, Store::create(d.clone(), CFG)) {
+            break;
+        }
+        let s = block_on(Store::create(d.clone(), CFG)).unwrap();
+        let mut b = s.batch(&[]);
+        b.put(b"b", b"2");
+        block_on(s.commit(b)).unwrap();
+        drop(s);
+        // the device ends the dropped write at last, if `create` did not wait for it
+        block_on(d.quiesce()).unwrap();
+        let s = block_on(Store::open(d.clone(), CFG, |_, _| {})).unwrap_or_else(|e| panic!("write {n}: {e}"));
+        assert_eq!(block_on(s.get(b"b")).unwrap().as_deref(), Some(&b"2"[..]), "write {n}");
+        assert_eq!(block_on(s.check()), Ok(1), "write {n}");
+    }
+    assert!(n > 30, "every write of `create` was tried");
+}
+
 // ---------------------------------------------------------------- a damaged root slot
 
 /// Commit the keys `1..=total`, one a commit, with a checkpoint after each LSN in `checkpoints`. From commit `large` on,

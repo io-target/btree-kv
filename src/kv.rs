@@ -511,7 +511,8 @@ impl<D: Device + Clone> fmt::Debug for Store<D> {
 }
 
 impl<D: Device + Clone> Store<D> {
-    /// Format `dev` and return the new, empty store.
+    /// Format `dev` and return the new, empty store. Before its first write the device ends the requests of calls that
+    /// were dropped ([`Device::quiesce`]).
     pub async fn create(dev: D, cfg: Config) -> Result<Self> {
         let lay = Layout::of(dev.geometry(), cfg)?;
         let tcfg = crate::tree::Config {
@@ -524,6 +525,8 @@ impl<D: Device + Clone> Store<D> {
         Tree::check_create(tree_dev.clone(), tcfg)?;
         let log_dev = Slice::new(dev.clone(), lay.log.0, lay.log.1).map_err(Error::Io)?;
         Wal::check_create(log_dev.clone())?;
+        // a write of a call that was dropped, by whoever used the device before, must not land on the new store
+        dev.quiesce().await.map_err(Error::Io)?;
         // an older superblock and its copy first: until they are gone, the older store must stay whole
         let geo = log_dev.geometry();
         for block in 0..SB_BLOCKS {
@@ -575,8 +578,13 @@ impl<D: Device + Clone> Store<D> {
     /// has every record after it. If not, this is [`Error::Corrupt`]. So are two valid root slots whose checkpoint
     /// numbers do not follow each other.
     ///
-    /// The device is synced before the first read, so a power loss cannot take away what `open` found. An error of
-    /// that sync is returned as [`Error::Io`]. The only write is the last step, and rare: it clears a unit of the log
+    /// First the device ends the requests of calls that were dropped ([`Device::quiesce`]), such as a `commit` of a
+    /// store on it before: such a write must not land on what this store writes later. Only `dev` itself knows its
+    /// requests. So if you open the same file or drive as a new device, drop the old device first. `open` cannot wait
+    /// for the writes of another process, also not of one that was just killed.
+    ///
+    /// Then the device is synced, before the first read, so a power loss cannot take away what `open` found. An error of
+    /// either step is returned as [`Error::Io`]. The only write is the last step, and rare: it clears a unit of the log
     /// that the log had no room for.
     pub async fn open(dev: D, cfg: Config, mut replay: impl FnMut(Lsn, &[u8])) -> Result<Self> {
         cfg.check()?;
@@ -584,6 +592,8 @@ impl<D: Device + Clone> Store<D> {
         if bs < SB_LEN || !cfg.page_size.is_multiple_of(bs) {
             return Err(Error::BadConfig("a page must be a whole number of device blocks"));
         }
+        // before the sync, which covers only writes that have landed
+        dev.quiesce().await.map_err(Error::Io)?;
         // if only the process died, the reads below can find writes that no sync covered; a later power loss must not
         // take away what this store builds on
         dev.sync().await.map_err(Error::Io)?;
@@ -703,10 +713,9 @@ impl<D: Device + Clone> Store<D> {
     ///
     /// Do not drop the call before it returns, as a timeout does. The batch may be applied or not, and if the call was
     /// writing the log, nobody knows what of the batch is on the device: the store is poisoned, as after a failed write.
-    /// Open the store again only when the device has ended every request of this one, also the dropped one: a write that
-    /// lands later can destroy newer batches. The store then has every batch whose commit returned, and may have this
-    /// one. If the call is dropped while it makes a checkpoint, the store can be poisoned too; see
-    /// [`Store::checkpoint`].
+    /// Open the store again: it then has every batch whose commit returned, and may have this one. [`Store::open`] says
+    /// what holds for a write that the device still has. If the call is dropped while it makes a checkpoint, the store
+    /// can be poisoned too; see [`Store::checkpoint`].
     pub async fn commit(&self, batch: Batch) -> Result<Lsn> {
         self.commit_with(batch, |_| ()).await
     }
@@ -800,9 +809,8 @@ impl<D: Device + Clone> Store<D> {
     /// returns: a caller that needs more looks again. If that one refused the hook's batch, this call makes its own.
     ///
     /// Do not drop the future before it ends, such as by a timeout: once the checkpoint has started to write, that
-    /// poisons the store. No commit that returned `Ok` is lost, but the store must be opened again, and only after the
-    /// writes that the device still has in flight have ended. If the checkpoint had not started to write, the store
-    /// works on.
+    /// poisons the store. No commit that returned `Ok` is lost, but the store must be opened again; [`Store::open`] says
+    /// what holds for a write that the device still has. If the checkpoint had not started to write, the store works on.
     ///
     /// Fails with [`Error::BatchTooLarge`] if the hook's batch has 4 GiB or more; see [`Store::set_checkpoint_hook`].
     pub async fn checkpoint(&self) -> Result<()> {

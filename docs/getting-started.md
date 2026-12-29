@@ -185,7 +185,7 @@ before `commit` returns.
 | `Corrupt("the log is out of LSNs")` from `checkpoint` or `commit` | The device came with a damaged checkpoint that starts the log near the last LSN; the store is poisoned | Open again: every commit that returned `Ok` is there. Copy the data to a new store, without `run`, `checkpoint` or a commit on this one: a checkpoint fails again |
 | `Corrupt("the tree is out of checkpoint numbers")` from `checkpoint` or `commit` | The device came with a damaged checkpoint whose number is near the highest one; the store is poisoned | The same as for the LSNs |
 | `Corrupt("the tree is too high")` from `checkpoint` or `commit` | The device came with a made-up checkpoint whose tree has about 128 levels, and a put added one; the store is poisoned | The same as for the LSNs |
-| `Poisoned` | A device write or a checkpoint failed earlier, or a call was dropped while it wrote the log, such as a `commit` with a timeout, or the future of a checkpoint (also one that a `commit` or `run` made) was dropped after it started to write | Open the store again; after a dropped call, only when the device has ended all its requests |
+| `Poisoned` | A device write or a checkpoint failed earlier, or a call was dropped while it wrote the log, such as a `commit` with a timeout, or the future of a checkpoint (also one that a `commit` or `run` made) was dropped after it started to write | Open the store again. To do so on a new `Device` for the same file, drop the old one first |
 | `KeyTooLong { .. }`, `EntryTooLarge { .. }` | Over the limits above | Split the value |
 | `BatchTooLarge` | The batch touches too many pages, is larger than one log unit, or has 4 GiB or more; nothing changed. From `checkpoint`, it is the batch of the checkpoint hook; from a commit that makes a checkpoint, it can be | A smaller batch. If a batch of the hook or of `apply_unlogged` touched too many pages, the store is poisoned: open it again |
 | `BadBatch(..)` | A put inside an earlier range delete of the batch, or two range deletes that overlap; nothing changed | Fix the batch |
@@ -304,6 +304,7 @@ pub trait Device {
     async fn read_at(&self, block: u64, buf: Self::Buf) -> (Result<()>, Self::Buf);
     async fn write_at(&self, block: u64, buf: Self::Buf) -> (Result<()>, Self::Buf);
     async fn sync(&self) -> Result<()>;
+    async fn quiesce(&self) -> Result<()> { Ok(()) }    // optional: see below
 }
 
 pub trait Clock {
@@ -314,6 +315,12 @@ pub trait Clock {
 
 The plain file device in `src/io/file.rs` is about 100 lines
 without its tests and is the reference to start from.
+
+`quiesce` matters if a call that is dropped can leave a request behind
+that still writes later, as on io_uring. Then implement it: return when
+every request that was started before has ended. `Store::open` and
+`Store::create` call it first. A device that wraps another one passes it
+on.
 
 ## 9. Benchmark knobs
 

@@ -131,6 +131,17 @@ pub trait Device {
     /// Return when every completed write is on stable media.
     async fn sync(&self) -> Result<()>;
 
+    /// Return when every request that was started before this call has ended, also one whose call was dropped before
+    /// it completed. Then no write of an earlier user of the device can land later, on top of a newer one. The engine
+    /// calls it before it reads or formats a device.
+    ///
+    /// The default returns at once. That is right for a device that ends a request inside its call, or that throws
+    /// the request of a dropped call away. A device that wraps another one must pass the call on: with the default it
+    /// would hide the requests of the device inside.
+    async fn quiesce(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// A buffer for [`Device::write_at`] that uses the memory of `bytes` with no copy. `None`: this device cannot do
     /// that for these bytes (it needs another buffer type, another alignment or length); the caller copies them into
     /// a buffer from [`Device::alloc`].
@@ -163,6 +174,9 @@ macro_rules! forward_device {
             }
             async fn sync(&self) -> Result<()> {
                 (**self).sync().await
+            }
+            async fn quiesce(&self) -> Result<()> {
+                (**self).quiesce().await
             }
             #[cfg(feature = "bytes")]
             fn view(&self, bytes: &bytes::Bytes) -> Option<Self::Buf> {
