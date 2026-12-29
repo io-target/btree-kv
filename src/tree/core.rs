@@ -834,6 +834,11 @@ impl<D: Device> Core<D> {
         }
     }
 
+    /// True from the freeze of a checkpoint until its root slot is durable.
+    pub fn checkpoint_began(&self) -> bool {
+        self.ckpt.is_some()
+    }
+
     /// Where the page at `addr` is right now.
     pub fn state_of(&self, addr: u64) -> PageState {
         match self.map.get(&addr) {
