@@ -285,6 +285,8 @@ pub(crate) struct Core<D: Device> {
     leaked: u64,
     /// Most pages to keep in memory. Dirty pages cannot leave, so there may be more for a while.
     cache_pages: usize,
+    /// Calls of `Tree::check` that run now. The cache limit applies only while there is none.
+    pub checks: Cell<usize>,
     /// The clock hand: the next frame to look at for eviction.
     hand: usize,
     /// Counts installs and evictions.
@@ -365,6 +367,7 @@ impl<D: Device> Core<D> {
             unreadable: AddrSet::default(),
             leaked: 0,
             cache_pages: cfg.cache_pages,
+            checks: Cell::new(0),
             hand: 0,
             installs: 0,
             evictions: 0,
@@ -528,15 +531,13 @@ impl<D: Device> Core<D> {
         self.alloc.free()
     }
 
+    /// The cache limit that applies now.
     pub fn cache_pages(&self) -> usize {
-        self.cache_pages
-    }
-
-    /// Change the cache limit and return the old one. Lowering it evicts as far as pages can leave.
-    pub fn set_cache_pages(&mut self, pages: usize) -> usize {
-        let old = std::mem::replace(&mut self.cache_pages, pages);
-        self.make_room();
-        old
+        if self.checks.get() == 0 {
+            self.cache_pages
+        } else {
+            usize::MAX
+        }
     }
 
     pub fn page_size(&self) -> usize {
@@ -886,8 +887,8 @@ impl<D: Device> Core<D> {
     }
 
     /// Evict pages until there is room for one more, as far as pages can leave.
-    fn make_room(&mut self) {
-        while self.map.len() >= self.cache_pages && self.evict_one() {}
+    pub fn make_room(&mut self) {
+        while self.map.len() >= self.cache_pages() && self.evict_one() {}
     }
 
     /// CLOCK: go round the frames; a page that was used since the hand last passed gets another round, the first one

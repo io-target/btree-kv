@@ -100,6 +100,28 @@ impl Misses {
     }
 }
 
+/// The cache limit does not apply while one of these lives. A check may be dropped at any `.await`, and several may
+/// run at once: so they are counted, and each one leaves in its `Drop`.
+struct NoLimit<'a, D: Device>(&'a RefCell<Core<D>>);
+
+impl<'a, D: Device> NoLimit<'a, D> {
+    fn new(core: &'a RefCell<Core<D>>) -> Self {
+        core.borrow().checks.update(|n| n + 1);
+        NoLimit(core)
+    }
+}
+
+impl<D: Device> Drop for NoLimit<'_, D> {
+    fn drop(&mut self) {
+        self.0.borrow().checks.update(|n| n - 1);
+        // the closure of a read may drop a check, and the tree is borrowed there: then the next page that comes in,
+        // or the end of a checkpoint, makes room
+        if let Ok(mut core) = self.0.try_borrow_mut() {
+            core.make_room();
+        }
+    }
+}
+
 /// How one try to start a checkpoint ended.
 enum Freeze {
     /// The checkpoint started; it writes this many pages.
@@ -759,10 +781,8 @@ impl<D: Device + Clone> Tree<D> {
     /// otherwise walk once for every page.
     pub async fn check(&self) -> Result<usize> {
         self.reap().await?;
-        let limit = self.core.borrow_mut().set_cache_pages(usize::MAX);
-        let r = self.load_and_check().await;
-        self.core.borrow_mut().set_cache_pages(limit);
-        r
+        let _no_limit = NoLimit::new(&self.core);
+        self.load_and_check().await
     }
 
     async fn load_and_check(&self) -> Result<usize> {
@@ -4016,6 +4036,59 @@ pub(crate) mod tests {
             let mut t = t.reopen_with(Config { cache_pages, ..SMALL });
             assert_eq!(t.put(&key(0, 8), b"x"), Ok(()), "a cache of {cache_pages} pages");
         }
+    }
+
+    /// A tree of far more pages than its cache of 64 holds.
+    fn larger_than_its_cache() -> T {
+        let mut t = T(block_on(Tree::create(Rc::new(SimDevice::new(4096, 1 << 14, 0)), SMALL)).unwrap());
+        for n in 0..6000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        t.reopen_with(SMALL)
+    }
+
+    #[test]
+    fn a_check_that_is_dropped_gives_the_cache_limit_back() {
+        let t = larger_than_its_cache();
+        {
+            let mut check = std::pin::pin!(t.0.check());
+            while t.0.pages_in_memory() <= 64 {
+                assert_eq!(poll_once(check.as_mut()), None);
+            }
+        }
+        assert_eq!(t.0.core.borrow().cache_pages(), 64);
+        assert!(t.0.pages_in_memory() <= 64, "{} pages", t.0.pages_in_memory());
+    }
+
+    #[test]
+    fn a_check_dropped_inside_a_read_gives_the_cache_limit_back() {
+        let t = larger_than_its_cache();
+        // its page is in memory before the check reads
+        assert!(block_on(t.0.get(&key(0, 8))).unwrap().is_some());
+        let mut check = Box::pin(t.0.check());
+        while t.0.pages_in_memory() <= 64 {
+            assert_eq!(poll_once(check.as_mut()), None);
+        }
+        // the tree is borrowed while the closure runs
+        block_on(t.0.get_with(&key(0, 8), |_| drop(check))).unwrap();
+        assert_eq!(t.0.core.borrow().cache_pages(), 64);
+        // room is made later, here by a checkpoint
+        block_on(t.0.checkpoint(&[])).unwrap();
+        assert!(t.0.pages_in_memory() <= 64, "{} pages", t.0.pages_in_memory());
+    }
+
+    #[test]
+    fn two_checks_that_overlap_give_the_cache_limit_back() {
+        let t = larger_than_its_cache();
+        let mut first = std::pin::pin!(t.0.check());
+        let mut second = std::pin::pin!(t.0.check());
+        assert_eq!(poll_once(first.as_mut()), None);
+        assert_eq!(poll_once(second.as_mut()), None);
+        assert_eq!(block_on(first), Ok(6000));
+        assert_eq!(t.0.core.borrow().cache_pages(), usize::MAX, "the second one still runs");
+        assert_eq!(block_on(second), Ok(6000));
+        assert_eq!(t.0.core.borrow().cache_pages(), 64);
+        assert!(t.0.pages_in_memory() <= 64, "{} pages", t.0.pages_in_memory());
     }
 
     #[test]
