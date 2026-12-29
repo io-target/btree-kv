@@ -395,6 +395,7 @@ pub(super) fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 /// What the header in `b`, read from `block`, says of itself: only its place in the chain is not known.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::holds(b, 0, HDR as int) ensures proof::header_at_post(b, block, r)))]
 pub(super) fn header_at(b: &[u8], block: u64) -> Position {
     Position {
         block,
@@ -405,18 +406,24 @@ pub(super) fn header_at(b: &[u8], block: u64) -> Position {
 
 /// Blocks behind the first that a unit of `blocks` blocks has on the device, by the header in `b`. 0 for a pad
 /// unit: only its first block is written.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::behind_pre(b, blocks) ensures proof::behind_post(b, blocks, r)))]
 pub(super) fn behind(b: &[u8], blocks: u64) -> u64 {
     if u32_at(b, 36) & PAD != 0 { 0 } else { blocks - 1 }
 }
 
 /// Do `a` and `b` start with the same header?
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::same_header_pre(a, b) ensures proof::same_header_post(a, b, r)))]
 pub(super) fn same_header(a: &[u8], b: &[u8]) -> bool {
     a[..HDR] == b[..HDR]
 }
 
 /// Give `f` every record of `unit`, which `check_unit` took in `b`, in order, with its LSN.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::deliver_pre(b, unit, *old(f)) ensures proof::deliver_post(b, unit, *final(f))))]
 pub(super) fn deliver(b: &[u8], unit: &Unit, f: &mut impl FnMut(Lsn, &[u8])) {
+    #[cfg(feature = "verify")]
+    proof!(proof::checked_is_enough(b, unit));
     let mut rest = &b[HDR..HDR + u32_at(b, 28) as usize];
+    #[cfg_attr(verus_only, vstd::prelude::verus_spec(it => invariant proof::delivering(b, rest, unit, it.index@, it.seq().len(), *f)))]
     for lsn in unit.at.lsn..=unit.last {
         let len = u32_at(rest, 0) as usize;
         f(lsn, &rest[4..4 + len]);

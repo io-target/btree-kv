@@ -1,6 +1,6 @@
 //! What Verus proves about the log: the check of a unit's header, [`Shape::check_header`](super::Shape::check_header),
 //! and of a whole unit, [`Shape::check_unit`](super::Shape::check_unit), which accepts what
-//! [`encode`](super::encode) wrote; the room rule,
+//! [`encode`](super::encode) wrote; the cut of its records at replay, [`deliver`](super::deliver); the room rule,
 //! [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room); and that every step of
 //! the bookkeeping keeps [`state_ok`], which says that the units are a chain; and which unit
 //! [`State::position_after`](super::State::position_after) and [`State::release`](super::State::release) pick; and what
@@ -351,6 +351,127 @@ pub(in crate::wal) open spec fn check_unit_post(
         },
         None => !whole(sh, id, b, at, blocks),
     }
+}
+
+// ------------------------------------------------------------ the replay
+
+/// The contract of `header_at`: the block given, and the LSN and the checksum that the header states.
+pub(in crate::wal) open spec fn header_at_post(b: &[u8], block: u64, r: Position) -> bool {
+    &&& r.block == block
+    &&& r.lsn == u64_in(b, 16)
+    &&& r.prev_crc == u32_in(b, 32)
+}
+
+/// `b` holds the header, and the unit has a block: `check_header` returns no less.
+pub(in crate::wal) open spec fn behind_pre(b: &[u8], blocks: u64) -> bool {
+    &&& holds(b, 0, super::HDR as int)
+    &&& 1 <= blocks
+}
+
+/// The contract of `behind`: the blocks of the unit that are on the device behind its first, 0 for a pad unit.
+pub(in crate::wal) open spec fn behind_post(b: &[u8], blocks: u64, r: u64) -> bool {
+    r == if u32_in(b, 36) & super::PAD != 0 { 0 } else { blocks - 1 }
+}
+
+/// Both hold a header.
+pub(in crate::wal) open spec fn same_header_pre(a: &[u8], b: &[u8]) -> bool {
+    holds(a, 0, super::HDR as int) && holds(b, 0, super::HDR as int)
+}
+
+/// The contract of `same_header`: true exactly if all bytes of the two headers are the same.
+pub(in crate::wal) open spec fn same_header_post(a: &[u8], b: &[u8], r: bool) -> bool {
+    r == (a@.subrange(0, super::HDR as int) =~= b@.subrange(0, super::HDR as int))
+}
+
+/// Where record `i` of the unit in `b` starts.
+pub(in crate::wal) open spec fn starts(b: &[u8], i: nat) -> int
+    decreases i,
+{
+    if i == 0 {
+        super::HDR as int
+    } else {
+        starts(b, (i - 1) as nat) + 4 + u32_in(b, starts(b, (i - 1) as nat))
+    }
+}
+
+/// `r` is the record `lsn` of `unit` in `b`.
+pub(in crate::wal) open spec fn record(b: &[u8], unit: &Unit, lsn: Lsn, r: &[u8]) -> bool {
+    let at = starts(b, (lsn - unit.at.lsn) as nat);
+    &&& unit.at.lsn <= lsn <= unit.last
+    &&& r@ =~= b@.subrange(at + 4, at + 4 + u32_in(b, at))
+}
+
+/// `unit` is what `check_unit` returned for the bytes `b`, for some log of some shape.
+pub(in crate::wal) open spec fn checked(b: &[u8], unit: &Unit) -> bool {
+    exists|sh: &Shape, id: u64, blocks: u64|
+        check_unit_pre(sh, b, unit.at, blocks) && #[trigger] check_unit_post(sh, id, b, unit.at, blocks, Some(*unit))
+}
+
+/// What the cut needs of a unit that `check_unit` returned: the bytes of records lie in `b`, the records that the
+/// header counts fill them, and the LSNs of the unit count them.
+pub(in crate::wal) proof fn checked_is_enough(b: &[u8], unit: &Unit)
+    requires
+        checked(b, unit),
+    ensures
+        super::HDR + u32_in(b, 28) <= b.len(),
+        fills(b, super::HDR as int, super::HDR + u32_in(b, 28), u32_in(b, 24) as nat),
+        unit.last + 1 == unit.at.lsn + u32_in(b, 24),
+{
+    let (sh, id, blocks) = choose|sh: &Shape, id: u64, blocks: u64|
+        check_unit_pre(sh, b, unit.at, blocks) && #[trigger] check_unit_post(sh, id, b, unit.at, blocks, Some(*unit));
+    header_is_enough(sh, id, b, unit.at, blocks);
+}
+
+/// `f` takes each record of `unit` with its LSN.
+#[verifier::prophetic]
+pub(in crate::wal) open spec fn takes_records<F: FnMut(Lsn, &[u8])>(b: &[u8], unit: &Unit, f: F) -> bool {
+    forall|lsn: Lsn, r: &[u8]| record(b, unit, lsn, r) ==> #[trigger] f.requires((lsn, r))
+}
+
+/// What `deliver` needs: `check_unit` took the unit in `b`, and `f` takes each of its records with its LSN.
+#[verifier::prophetic]
+pub(in crate::wal) open spec fn deliver_pre<F: FnMut(Lsn, &[u8])>(b: &[u8], unit: &Unit, f: F) -> bool {
+    &&& checked(b, unit)
+    &&& takes_records(b, unit, f)
+}
+
+/// `f` has taken the first `n` records of `unit`.
+#[verifier::prophetic]
+pub(in crate::wal) open spec fn delivered<F: FnMut(Lsn, &[u8])>(b: &[u8], unit: &Unit, n: int, f: F) -> bool {
+    forall|lsn: Lsn| unit.at.lsn <= lsn < unit.at.lsn + n ==> #[trigger] took(b, unit, lsn, f)
+}
+
+/// `f` has taken the record `lsn` of `unit`.
+#[verifier::prophetic]
+pub(in crate::wal) open spec fn took<F: FnMut(Lsn, &[u8])>(b: &[u8], unit: &Unit, lsn: Lsn, f: F) -> bool {
+    exists|r: &[u8]| record(b, unit, lsn, r) && #[trigger] f.ensures((lsn, r), ())
+}
+
+/// The contract of `deliver`: `f` has taken every record of the unit, each with its own LSN.
+#[verifier::prophetic]
+pub(in crate::wal) open spec fn deliver_post<F: FnMut(Lsn, &[u8])>(b: &[u8], unit: &Unit, f: F) -> bool {
+    delivered(b, unit, u32_in(b, 24) as int, f)
+}
+
+/// The loop of `deliver`: `f` has taken the first `i` of the `n` records, and the others fill `rest`.
+#[verifier::prophetic]
+pub(in crate::wal) open spec fn delivering<F: FnMut(Lsn, &[u8])>(
+    b: &[u8],
+    rest: &[u8],
+    unit: &Unit,
+    i: int,
+    n: nat,
+    f: F,
+) -> bool {
+    let end = super::HDR + u32_in(b, 28);
+    &&& n == u32_in(b, 24)
+    &&& unit.last + 1 == unit.at.lsn + u32_in(b, 24)
+    &&& super::HDR + rest.len() <= end <= b.len()
+    &&& rest@ =~= b@.subrange(end - rest.len(), end)
+    &&& end - rest.len() == starts(b, i as nat)
+    &&& fills(b, end - rest.len(), end, (u32_in(b, 24) - i) as nat)
+    &&& takes_records(b, unit, f)
+    &&& delivered(b, unit, i, f)
 }
 
 // ------------------------------------------------------------ the room rule
@@ -1197,6 +1318,20 @@ fn a_replay_keeps_state_ok(geo: Geometry, id: u64, at: Position, b: &[u8], block
     Some((sh, st, fits))
 }
 
+/// The steps of `Wal::open` for one unit: `check_unit` proves what `deliver` needs, so the records are cut on a
+/// proved fact. Any function that takes every LSN and every slice will do for `f`.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_checked_unit_is_delivered<F: FnMut(Lsn, &[u8])>(sh: &Shape, id: u64, b: &[u8], at: Position, blocks: u64, f: F)
+    requires
+        check_unit_pre(sh, b, at, blocks),
+        forall|lsn: Lsn, r: &[u8]| f.requires((lsn, r)),
+{
+    if let Some(unit) = sh.check_unit(id, b, at, blocks) {
+        let mut f = f;
+        super::deliver(b, &unit, &mut f);
+    }
+}
+
 /// A record that `check_room` takes can be appended, and `state_ok` still holds.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn an_append_keeps_state_ok(st: &mut State, sh: &Shape, record: Vec<u8>) -> (r: Option<Lsn>)
@@ -1369,6 +1504,25 @@ fn a_unit_round_trips(sh: &Shape, id: u64, b: &mut [u8], unit: &Unit, records: &
     assert(0u32 & super::PAD == 0) by (bit_vector);
     proof { written_fills(b, records@, 0); }
     sh.check_unit(id, b, unit.at, unit.blocks)
+}
+
+/// The steps of `Wal::later_unit` for one block: the header gives its own position, `check_header` takes it there
+/// if it is of this log, and the blocks to skip behind it end inside the ring.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_scan_skips_inside_the_ring(sh: &Shape, id: u64, b: &[u8], block: u64) -> (r: Option<u64>)
+    requires
+        shape_ok(sh),
+        b.len() >= sh.bs,
+        block < sh.blocks,
+    ensures
+        r matches Some(more) ==> u32_in(b, 4) == super::MAGIC && u64_in(b, 8) == id && block + 1 + more <= sh.blocks,
+{
+    let at = super::header_at(b, block);
+    if let Some(blocks) = sh.check_header(id, b, at) {
+        proof { header_is_enough(sh, id, b, at, blocks); }
+        return Some(super::behind(b, blocks));
+    }
+    None
 }
 
 } // verus!
