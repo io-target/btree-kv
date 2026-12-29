@@ -930,6 +930,7 @@ impl<D: Device + Clone> Store<D> {
 
     /// Walk the whole tree and check it. Returns the number of keys.
     pub async fn check(&self) -> Result<usize> {
+        self.usable()?;
         Ok(self.tree.check().await?)
     }
 

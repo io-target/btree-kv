@@ -147,6 +147,17 @@ fn a_batch_is_visible_before_it_is_durable() {
     );
 }
 
+#[test]
+fn a_check_after_a_failed_log_write_fails() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k1", b"v");
+    d.crash_at_write(1);
+    assert!(matches!(block_on(s.commit(b)), Err(Error::Io(_))));
+    assert_eq!(block_on(s.check()), Err(Error::Poisoned), "`k1` is not durable");
+}
+
 /// The same commits and checkpoints, with a crash at the `nth` write. Returns the device after the crash, the model
 /// after each commit, and how many commits were acknowledged; `None` if no crash happened.
 fn crash_run(nth: u64) -> Option<(Taped, Vec<Model>, usize)> {
