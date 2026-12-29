@@ -330,7 +330,8 @@ impl<D: Device + Clone> Tree<D> {
         })
     }
 
-    fn usable(&self) -> Result<()> {
+    /// `Err`: the tree is poisoned.
+    pub fn usable(&self) -> Result<()> {
         if self.poisoned.get() {
             Err(Error::Poisoned)
         } else {

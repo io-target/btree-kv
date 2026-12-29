@@ -27,7 +27,8 @@ The first release on crates.io.
   checkpoint is damaged and the log no longer reaches back to the one
   before it, `open` returns `Corrupt`. It does so too if the numbers of
   the two checkpoints do not follow each other. Back-pressure instead of
-  a `Busy` error.
+  a `Busy` error. If the future of a checkpoint is dropped after it started
+  to write, the store is poisoned; before that, the store works on.
 - Hooks: an opaque payload per batch, a replay hook at open, a
   checkpoint hook.
 - Devices: `io::file::FileDevice`, `sim::SimDevice` with faults and crashes
