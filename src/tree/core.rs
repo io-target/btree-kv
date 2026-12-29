@@ -530,7 +530,6 @@ impl<D: Device> Core<D> {
         chain.map_or(0, |c| c.bytes)
     }
 
-    #[cfg(test)]
     pub fn height(&self) -> u8 {
         self.height
     }

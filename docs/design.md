@@ -612,6 +612,9 @@ A checkpoint makes the tree as it is now the durable one.
   so to the store, which then looks at the log (section 10.4).
   A checkpoint adds 1 to `n`, so the greater number is `Corrupt` if it is
   `u64::MAX`, and a checkpoint that would get this number fails.
+  A slot with more than 128 levels is not valid. No real tree gets near
+  that, and a made-up one that opens has room in the `u8` for the splits
+  of its root. A checkpoint of a higher tree fails.
 - **Bitmap.** One bit per page: in use or free. It lives in memory. On
   the device it is a chain of pages with the whole bitmap, plus chains
   of **change lists**: what each checkpoint since then changed. The slot
@@ -3601,7 +3604,7 @@ damage; the proof covers every content.
 | Proved, for a page of at least `MIN_PAGE` bytes | |
 |---|---|
 | Always | No panic, no index out of bounds, no overflow |
-| `Slot::decode` gives `Some(slot)` | Exactly when the checksum, the magic, the version, the feature bits and the page size are right, the meta has at most `MAX_META` bytes and the height is 1 to 255. Each field is the number at its offset |
+| `Slot::decode` gives `Some(slot)` | Exactly when the checksum, the magic, the version, the feature bits and the page size are right, the meta has at most `MAX_META` bytes and the height is 1 to `MAX_HEIGHT`, which is 128. Each field is the number at its offset |
 | `decode_bits` gives `Some((bits, next))` | Exactly when the page is the one that `named` names. `bits` are the bytes right after the header, at most `bits_per_page` of them |
 
 Section 48 proves that both read back what the encoders wrote.
@@ -4154,7 +4157,7 @@ there the proof of section 44 checks its two callers, `put_pad` and
 |---|---|---|
 | `Slot::encode` | A page of `MIN_PAGE` to `u32::MAX` bytes | `Core::ckpt_slot_page` allocates `page_size` bytes, 4 KiB to 32 KiB as `Core::blocks_per_page` checks, and relies on the device to give a buffer of that length |
 | | At most `MAX_META` bytes of meta | `Tree::checkpoint` and `checkpoint_end` refuse more |
-| | A height of 1 or more | A new tree has 1, `Slot::decode` gives no 0, and `collapse_root` stops at 1 |
+| | A height of 1 to `MAX_HEIGHT` | A new tree has 1, `Slot::decode` gives no 0, and `collapse_root` stops at 1. `Tree::freeze_step` refuses to start a checkpoint of a higher tree |
 | `encode_bits` | A page as above, with room for the bits | Each caller in `core.rs` cuts the bytes into chunks of at most `bits_per_page` |
 | `superblock` | `b` is a block, from `SB_LEN` to `u32::MAX` bytes | `Store::create` allocates one. `Layout::of` refuses a smaller one, and a block size is a `u32` |
 | | `page_size` fits a `u32` | `Tree::check_create` comes first and refuses more than 32 KiB |

@@ -620,6 +620,10 @@ impl<D: Device + Clone> Tree<D> {
                 return Ok(Freeze::Again);
             }
         }
+        // open would refuse this checkpoint; the one before it stays
+        if core.height() > meta::MAX_HEIGHT {
+            return Err(Error::Corrupt("the tree is too high".into()));
+        }
         // the freeze settles leaves: its cost grows with the dirty leaves
         let start = std::time::Instant::now();
         let pages = core.freeze();
@@ -1737,6 +1741,74 @@ pub(crate) mod tests {
         // a tree that counts from 1 never writes this
         number(u64::MAX);
         assert!(matches!(block_on(Tree::open(dev.clone(), CFG)), Err(Error::Corrupt(_))));
+    }
+
+    /// A device whose root slots name a tree of `height` levels with no room on the way to its first key, `[0, 1, ..]`.
+    /// All checksums are good.
+    fn full_path(height: u8) -> Rc<SimDevice> {
+        let (mut t, _) = filled(9000, &mut Rng::new(212));
+        t.flush();
+        let dev = t.dev();
+        let write = |addr: u64, buf| block_on(dev.write_at(addr, buf)).0.unwrap();
+        // the places of its leaves are in use: they take the pages
+        let leaves = t.0.core.borrow().clean_pages(0);
+        assert!(leaves.len() >= usize::from(height));
+        let mut below = page::ChildRef::default();
+        for (level, (_, at, _)) in (0..height).zip(&leaves) {
+            let mut buf = dev.alloc(PSZ);
+            let p = buf.as_mut();
+            // the keys of a page sort behind those of the pages below it
+            let long = |i: usize| [&[level, i as u8][..], &[0xff; PSZ / 8 - 2]].concat();
+            if level == 0 {
+                page::init(p, page::LEAF, 0);
+                while page::insert_leaf(p, page::nslots(p), &long(page::nslots(p) + 1), &[7; 300]) {}
+            } else {
+                page::init(p, page::INTERIOR, level);
+                assert!(page::insert_child(p, 0, b"", below));
+                while page::insert_child(p, page::nslots(p), &long(page::nslots(p)), below) {}
+            }
+            let crc = page::seal(p, at.addr, 1);
+            below = page::ChildRef { addr: at.addr, crc };
+            write(at.addr, buf);
+        }
+        let mut slot = Slot::decode(block_on(dev.read_at(0, dev.alloc(PSZ))).1.as_ref()).unwrap();
+        (slot.root, slot.height) = (below, height);
+        for seq in [slot.seq, slot.seq + 1] {
+            slot.seq = seq;
+            let mut buf = dev.alloc(PSZ);
+            slot.encode(buf.as_mut());
+            write(seq & 1, buf);
+        }
+        dev
+    }
+
+    #[test]
+    fn a_tree_too_high_to_be_real_is_refused_at_open_and_never_written() {
+        let first = [&[0, 1][..], &[0xff; PSZ / 8 - 2]].concat();
+        let new = [0; PSZ / 8];
+        // the highest one that opens has room for the split of its root
+        let dev = full_path(meta::MAX_HEIGHT);
+        let mut t = open(dev.clone());
+        assert_eq!(t.get(&first).as_deref(), Some(&[7; 300][..]));
+        t.put(&new, &[8; 300]).unwrap();
+        assert_eq!(t.height(), meta::MAX_HEIGHT + 1);
+        assert_eq!(t.get(&first).as_deref(), Some(&[7; 300][..]));
+        assert_eq!(t.get(&new).as_deref(), Some(&[8; 300][..]));
+        // open would refuse it now: the checkpoint fails, and the one before it stays
+        let too_high = Error::Corrupt("the tree is too high".into());
+        assert_eq!(block_on(t.0.checkpoint(&[])), Err(too_high.clone()));
+        let mut t = open(dev.clone());
+        assert_eq!(t.get(&first).as_deref(), Some(&[7; 300][..]));
+        // the same if the put is one of the checkpoint's own hook
+        let put = |b: &mut Batch, _| {
+            b.put(&new, &[8; 300]);
+        };
+        let r = block_on(t.0.checkpoint_begin_with(put, || {}));
+        assert_eq!(r, Err(too_high));
+        assert_eq!(open(dev).get(&first).as_deref(), Some(&[7; 300][..]));
+        // one split of this root, and the height was 0
+        let r = block_on(Tree::open(full_path(u8::MAX), CFG));
+        assert!(matches!(r, Err(Error::Corrupt(_))));
     }
 
     #[test]

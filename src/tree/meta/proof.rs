@@ -110,7 +110,7 @@ pub open(super) spec fn slot_frame(p: &[u8]) -> bool {
     &&& u32_in(p, 8) == super::VERSION
     &&& u32_in(p, 12) == p.len()
     &&& u32_in(p, 104) <= super::MAX_META
-    &&& 1 <= u32_in(p, 44) <= u8::MAX
+    &&& 1 <= u32_in(p, 44) <= super::MAX_HEIGHT
 }
 
 /// `p` is a root slot that `Slot::decode` reads: it has no feature bit that this code does not know.
@@ -143,7 +143,7 @@ pub open(super) spec fn encode_pre(slot: &Slot, p: &[u8]) -> bool {
     &&& is_page(p)
     &&& p.len() <= u32::MAX
     &&& slot.meta.len() <= super::MAX_META
-    &&& slot.height >= 1
+    &&& 1 <= slot.height <= super::MAX_HEIGHT
 }
 
 /// The contract of `Slot::encode`: the page is a root slot with the feature bits this code knows, and says `slot`.
