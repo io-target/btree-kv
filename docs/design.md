@@ -167,6 +167,7 @@ This file describes what is built. It grows with each commit.
 - [56. TLA+: a model of the log ring](#56-tla-a-model-of-the-log-ring)
 - [57. Verus: the bitmap, proved whole](#57-verus-the-bitmap-proved-whole)
 - [58. Verus: the type that holds the tree's steps](#58-verus-the-type-that-holds-the-trees-steps)
+- [59. Verus: a page that arrives from the device](#59-verus-a-page-that-arrives-from-the-device)
 
 ## 1. `io`: the device and the clock
 
@@ -4114,16 +4115,17 @@ covers `validate`, `take` and the readers that `validate` calls.
 | `Ok`: two entries | They share no byte |
 | `Ok`: the keys | They rise strictly |
 | `Ok`: the heap | The entries and the holes fill it |
+| `Ok`: the image | The header names the address that was asked for, and holds the checksum of the bytes after it |
 
 | Proved of the functions it calls | |
 |---|---|
 | `take(bits, from, to)` gives `true` | No bit of `from..to` was set before, all are now, and every other bit is as it was |
-| `kind`, `nslots`, `slot`, `entry_len`, `suffix`, ... | Each returns what the spec function of the format says. Of `stored_crc`, only that it does not panic |
+| `kind`, `nslots`, `slot`, `entry_len`, `suffix`, ... | Each returns what the spec function of the format says |
 
 Not proved: that every valid page is accepted, which error comes back, and
-that magic, version, checksum and address are right. `valid_page` leaves
-those four out: they are about the image on the device, and a page that
-changes in memory has an old checksum until `seal`.
+that magic and version are right. `valid_page` leaves out these two, the
+checksum and the address: they are about the image on the device, and a
+page that changes in memory has an old checksum until `seal`.
 
 | Part | Where |
 |---|---|
@@ -4230,8 +4232,7 @@ That a page stays valid when it changes is proved only for `rebuild`, for
 page (section 53), and for `split` unless it leaves an interior page
 without an entry (section 54). Outside `page.rs`, it is proved
 only for `delta::apply` that the caller passes an `i` in range and a page of
-the right kind. `lsn` and `split_point` read a page too and have no contract
-yet.
+the right kind. `split_point` reads a page too and has no contract yet.
 `ChildRef::write` is marked `external`: Verus does not look at it, and
 nothing proved here calls it.
 
@@ -4956,3 +4957,27 @@ Test: a wrong contract and a wrong body are refused.
 | The contract of `frame` does not ask that the frame holds a page | `precondition not satisfied`, at its `expect` |
 | The contract of `buf` does not ask for the buffer | `precondition not satisfied`, at its `expect` |
 | `buf` loses its attribute line | `cannot use function`, in the proof file |
+
+## 59. Verus: a page that arrives from the device
+
+`Core::install` takes a page from the device into memory (section 6.2). Its
+check uses no state of `Core` but the page size, so it is a function of
+bytes: `page::arrives(p, psz, child, level)`. `install` skips a page it does
+not want, calls `arrives`, applies the delta chain and adds the frame.
+
+| Proved of `arrives`, for any bytes | |
+|---|---|
+| Always | No panic. It asks nothing of its caller |
+| `Ok` | `p` has `psz` bytes and is a valid page (section 49). It was written to the address `child` names, has the checksum `child` names, over its own bytes, and is at `level` |
+| `Ok(n)` | `n` is the checkpoint number in the header |
+
+Not proved: that every good page is accepted, which error comes back, and
+that `install` calls `arrives` with what the parent says. `install` has no
+contract yet; a proof of it can start from this one.
+
+The check of a page that is in memory already, `Core::is_named`, is another
+one: it takes the checksum from the frame, because a dirty page has none
+yet.
+
+Test: without the compare of the checksum, Verus says `postcondition not
+satisfied`.
