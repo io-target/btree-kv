@@ -300,8 +300,17 @@ impl State {
 
     /// Blocks of the ring that are free.
     pub(super) fn free_blocks(&self, shape: &Shape) -> u64 {
-        debug_assert_eq!(self.used, self.units.iter().map(|u| u.blocks).sum::<u64>());
+        debug_assert_eq!(self.used, self.total_blocks());
         shape.blocks - self.used
+    }
+
+    /// Blocks of all units in the ring, added up. Only a debug build runs it, to check `used`.
+    fn total_blocks(&self) -> u64 {
+        let mut sum = 0;
+        for u in self.units.iter() {
+            sum += u.blocks;
+        }
+        sum
     }
 
     /// Bytes written to the device so far.
