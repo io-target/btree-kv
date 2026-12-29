@@ -1635,6 +1635,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_directory_that_names_a_delta_page_twice_is_an_error_at_open() {
+        let (mut t, _) = filled(3000, &mut Rng::new(34));
+        t.flush();
+        t.put(&key(1, 8), b"one").unwrap();
+        t.flush();
+        let dev = t.dev();
+        let read = |page: u64| block_on(dev.read_at(page, dev.alloc(PSZ))).1;
+        let (at, mut slot) = [0, 1]
+            .into_iter()
+            .filter_map(|a| Some((a, Slot::decode(read(a).as_ref())?)))
+            .max_by_key(|(_, s)| s.seq)
+            .unwrap();
+        let page = read(slot.deltas.addr);
+        let (list, next) = meta::decode_bits(page.as_ref(), slot.deltas).unwrap();
+        let twice = [list, &list[..meta::DIR_ENTRY]].concat();
+        let mut buf = dev.alloc(PSZ);
+        slot.deltas.crc = meta::encode_bits(buf.as_mut(), slot.deltas.addr, next, &twice);
+        block_on(dev.write_at(slot.deltas.addr, buf)).0.unwrap();
+        let mut buf = dev.alloc(PSZ);
+        slot.encode(buf.as_mut());
+        block_on(dev.write_at(at, buf)).0.unwrap();
+        let bad = block_on(Tree::open(dev, CFG)).map(|_| ());
+        assert!(
+            matches!(&bad, Err(Error::Corrupt(why)) if why.contains("named twice")),
+            "{bad:?}"
+        );
+    }
+
+    #[test]
     fn a_damaged_change_list_is_an_error_at_open() {
         let (mut t, _) = filled(3000, &mut Rng::new(33));
         t.flush();
