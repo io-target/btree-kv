@@ -1,8 +1,9 @@
 //! What Verus proves about the page: [`validate`](super::validate) returns for any bytes, and what it accepts is a
-//! page as `valid_page` says; on such a page each read accessor returns what the format says, and `search` finds the
-//! place of a key; `rebuild` keeps a page and its entries, and `clear` gives an empty page; `insert_leaf` and
-//! `insert_child` add one entry, or leave the page as it is; `set_value` changes one value and `remove` takes one entry
-//! out; `split` shares the entries of a page between two and loses none. Only the feature `verify` compiles this file.
+//! page as `valid_page` says, with its address and its checksum, and `arrives` accepts only the one its parent names; on
+//! a valid page each read accessor returns what the format says, and `search` finds the place of a key; `rebuild` keeps
+//! a page and its entries, and `clear` gives an empty page; `insert_leaf` and `insert_child` add one entry, or leave
+//! the page as it is; `set_value` changes one value and `remove` takes one entry out; `split` shares the entries of a
+//! page between two and loses none. Only the feature `verify` compiles this file.
 //!
 //! The format is said of a `Seq<u8>`, not of a slice, so that a later proof can speak of a page before and after a change.
 //! `open(super)`: the text of a contract that names a private constant can be read in `page` only.
@@ -99,6 +100,21 @@ pub open spec fn is_leaf_of(p: Seq<u8>) -> bool {
 
 pub open spec fn level_of(p: Seq<u8>) -> u8 {
     p[super::field::LEVEL as int]
+}
+
+/// The checksum the header holds.
+pub open spec fn crc_in(p: Seq<u8>) -> u32 {
+    vstd::bytes::spec_u32_from_le_bytes(p.subrange(super::field::CRC as int, super::field::CRC + 4))
+}
+
+/// The number the page was sealed with.
+pub open spec fn lsn_of(p: Seq<u8>) -> u64 {
+    vstd::bytes::spec_u64_from_le_bytes(p.subrange(super::field::LSN as int, super::field::LSN + 8))
+}
+
+/// The address the page was written to.
+pub open spec fn addr_of(p: Seq<u8>) -> u64 {
+    vstd::bytes::spec_u64_from_le_bytes(p.subrange(super::field::ADDR as int, super::field::ADDR + 8))
 }
 
 pub open spec fn prefix_len_of(p: Seq<u8>) -> int {
@@ -3358,9 +3374,31 @@ fn a_full_parent_is_split(left: &mut [u8], right: &mut [u8], at: usize)
     assert(at == 0 ==> !valid_page(left@));
 }
 
+/// The header names the address `addr`, and holds the checksum of the bytes after it.
+pub open spec fn sealed_at(p: Seq<u8>, addr: u64) -> bool {
+    &&& addr_of(p) == addr
+    &&& crc_in(p) == crate::io::trusted::crc_of(0, p.subrange(super::field::MAGIC as int, p.len() as int))
+}
+
 /// The contract of `validate`.
-pub open spec fn validate_post(p: &[u8], r: Result<(), &'static str>) -> bool {
-    r is Ok ==> valid_page(p@)
+pub open spec fn validate_post(p: &[u8], addr: u64, r: Result<(), &'static str>) -> bool {
+    r is Ok ==> valid_page(p@) && sealed_at(p@, addr)
+}
+
+/// The contract of `arrives`: `Ok` only for a valid page of `psz` bytes that is the one `child` names, at `level`, and
+/// then with its checkpoint number.
+pub open spec fn arrives_post(
+    p: &[u8],
+    psz: usize,
+    child: super::ChildRef,
+    level: u8,
+    r: Result<u64, &'static str>,
+) -> bool {
+    r matches Ok(checkpoint) ==> {
+        &&& p.len() == psz && valid_page(p@)
+        &&& sealed_at(p@, child.addr) && crc_in(p@) == child.crc && level_of(p@) == level
+        &&& checkpoint == lsn_of(p@)
+    }
 }
 
 /// Byte `b` is one of entry `i`.
@@ -3443,6 +3481,18 @@ proof fn head_examples() {
     assert(head_of(seq![1u8, 2]) == 0x0102_0000_0000_0000) by (compute);
     assert(head_of(seq![]) == 0) by (compute);
     assert(head_of(seq![1u8, 2, 3, 4, 5, 6, 7, 8, 9]) == 0x0102_0304_0506_0708) by (compute);
+}
+
+// Calls `arrives` as `Core::install` does, for any bytes. If `arrives` loses its contract or asks for anything, Verus
+// refuses this.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn arrives_keeps_its_contract(p: &[u8], psz: usize, child: super::ChildRef, level: u8) {
+    if let Ok(checkpoint) = super::arrives(p, psz, child, level) {
+        assert(p.len() == psz && valid_page(p@));
+        assert(addr_of(p@) == child.addr && crc_in(p@) == child.crc && level_of(p@) == level);
+        assert(child.crc == crate::io::trusted::crc_of(0, p@.subrange(4, p.len() as int)));
+        assert(checkpoint == lsn_of(p@));
+    }
 }
 
 // If `validate` loses its contract, or `valid_page` says less, Verus refuses this. Without it, Verus would pass and

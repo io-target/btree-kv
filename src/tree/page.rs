@@ -80,6 +80,7 @@ mod field {
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const HOLES: usize = 14;
     /// `u64`: the number the page was sealed with.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
     pub const LSN: usize = 16;
     /// `u64`: the address the page was written to.
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
@@ -207,11 +208,12 @@ pub fn nslots(p: &[u8]) -> usize {
     u16_at(p, field::NSLOTS)
 }
 
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::lsn_of(p@)))]
 pub fn lsn(p: &[u8]) -> u64 {
     u64::from_le_bytes(bytes(p, field::LSN))
 }
 
-#[cfg_attr(feature = "verify", verus_spec(requires proof::has_header(p)))]
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures r == proof::crc_in(p@)))]
 pub fn stored_crc(p: &[u8]) -> u32 {
     u32::from_le_bytes(bytes(p, field::CRC))
 }
@@ -781,7 +783,7 @@ pub fn seal(p: &mut [u8], addr: u64, lsn: u64) -> u32 {
 }
 
 /// Check a page that was read from address `addr`. After `Ok`, no accessor of this module can panic on `p`.
-#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::validate_post(p, r)))]
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::validate_post(p, addr, r)))]
 pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
     if !(MIN_PAGE..=MAX_PAGE).contains(&p.len()) {
         return Err("bad page size");
@@ -846,6 +848,23 @@ pub fn validate(p: &[u8], addr: u64) -> Result<(), &'static str> {
         return Err("the heap is not its entries and its holes");
     }
     Ok(())
+}
+
+/// Check a page that arrives from the device against what its parent says about it: `child` and `level`. `psz` is the
+/// page size of the tree. Returns the checkpoint number of the page, or why it is refused.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::arrives_post(p, psz, child, level, r)))]
+pub(super) fn arrives(p: &[u8], psz: usize, child: ChildRef, level: u8) -> Result<u64, &'static str> {
+    if p.len() != psz {
+        return Err("wrong buffer size");
+    }
+    validate(p, child.addr)?;
+    if stored_crc(p) != child.crc {
+        return Err("not the version its parent names");
+    }
+    if self::level(p) != level {
+        return Err("not at the level its parent expects");
+    }
+    Ok(lsn(p))
 }
 
 /// Set the bits `from..to`. `false`: one of them was set before, and nothing more is said about `bits`.
