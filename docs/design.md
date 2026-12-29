@@ -612,6 +612,11 @@ A checkpoint makes the tree as it is now the durable one.
   so to the store, which then looks at the log (section 10.4).
   A checkpoint adds 1 to `n`, so the greater number is `Corrupt` if it is
   `u64::MAX`, and a checkpoint that would get this number fails.
+  Checkpoint `n` writes over the slot of `n - 2`, so two valid slots are
+  of two checkpoints in a row. If their numbers do not differ by 1, one
+  is wrong, or the device lost the write of a slot, and nothing says
+  which: `Corrupt`. A wrong number that still
+  differs by 1, such as 6 in place of 4 beside 5, is not found.
   A slot with more than 128 levels is not valid. No real tree gets near
   that, and a made-up one that opens has room in the `u8` for the splits
   of its root. A checkpoint of a higher tree fails.
@@ -972,7 +977,9 @@ store with the same id (section 40).
   the batches in LSN order.
 - A damaged newest slot: every commit is there while the log is whole, and
   `open` fails once the log was written over, also if the replay finds a
-  unit. A damaged older slot does no harm.
+  unit. An older slot that fails its checksum does no harm; one that is
+  valid but has a number that is too high makes `open` fail, unless the
+  two numbers still differ by 1 (section 8.1).
 - A commit that finds the log full waits for a checkpoint and does not
   fail (section 15.2). Only a batch larger than the log can ever hold is
   refused, and it changes nothing.
@@ -3609,13 +3616,14 @@ damage; the proof covers every content.
 
 Section 48 proves that both read back what the encoders wrote.
 
-Five small functions beside them check what the slot and the delta
+Six small functions beside them check what the slot and the delta
 directory say. They ask nothing of the caller, so no numbers and no bytes
 make them panic:
 
 | Function | Proved |
 |---|---|
 | `Slot::newer` | `true` exactly when the slot has the greater checkpoint number |
+| `Slot::next_to` | `true` exactly when the two checkpoint numbers differ by 1 |
 | `Slot::bitmap_counts_ok` | `true` exactly when there are no more change list pages than bitmap pages, and no more bitmap pages than pages |
 | `Slot::delta_count_ok` | `true` exactly when there are no more pages of the delta directory than pages |
 | `in_tree` | `true` exactly when the address is 2 or more, so no root slot, and below the page count it is given |
@@ -5070,7 +5078,7 @@ no contract yet: its check moved so that the check has one.
 
 | From | To | Functions | Section |
 |---|---|---|---|
-| `Tree::open` | `src/tree/meta.rs` | `Slot::newer`, `Slot::bitmap_counts_ok`, `Slot::delta_count_ok`, `in_tree`, `dir_entry` | 42.3 |
+| `Tree::open` | `src/tree/meta.rs` | `Slot::newer`, `Slot::next_to`, `Slot::bitmap_counts_ok`, `Slot::delta_count_ok`, `in_tree`, `dir_entry` | 42.3 |
 | `Tree::open` | `src/tree/alloc.rs` | `Bitmap::toggle_runs` | 57 |
 | `Core::install` | `src/tree/page.rs` | `arrives` | 59 |
 | `Wal::open` | `src/wal/ring.rs` | `State::replayed`: it was there before, and now also reads the checksum of the unit | 44 |

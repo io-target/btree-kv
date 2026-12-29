@@ -305,9 +305,10 @@ flowchart TD
     sb -- yes --> same{"id, page size and log_blocks as in cfg,<br/>block size as the device has it?"}
     same -- no --> nas
     same -- yes --> slot["Tree::open: the valid root slot<br/>with the greater number"]
+    slot -- "two valid slots, not of<br/>checkpoints in a row" --> corrupt([Corrupt])
     slot --> meta["its meta: L, and the position<br/>where replay starts"]
     meta --> gap{"replay starts after L + 1?"}
-    gap -- yes --> corrupt([Corrupt])
+    gap -- yes --> corrupt
     gap -- no --> log["Wal::open: read units from that position,<br/>following the chain of unit checksums,<br/>until a block is not the next unit"]
     log --> ahead{"the log ends before L, or a root slot<br/>is not valid and the ring has a later unit?"}
     ahead -- yes --> corrupt
@@ -395,6 +396,7 @@ Details: [`design.md`](design.md) sections 12, 15 and 38.
 | A page fails checksum, address, level or key-order checks on load | `Corrupt` for that call only |
 | A torn or lost page write | Found by the checksum the parent holds |
 | The newest root slot is damaged | The other one is used if the log from its start is whole; else `Corrupt` |
+| Both root slots are valid, but their numbers do not differ by 1 | `Corrupt` |
 | A torn log unit | It is not a unit: replay stops there |
 | A bad read of a log unit at open | It is read again. If the unit is there the second time, or its header differs: `Corrupt`, and nothing is written |
 | A device write fails | The store is poisoned; open it again |
