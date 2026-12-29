@@ -195,6 +195,7 @@ The engine never opens a file or a drive. It is given a `Device` and a
 | `alloc_for_read(len)` | A buffer whose content is not defined: a read fills all of it (section 35) |
 | `read_at(block, buf)`, `write_at(block, buf)` | The buffer goes in by value and comes back with the result |
 | `sync()` | Returns when every completed write is on stable media |
+| `quiesce()` | Returns when every request that was started before it has ended, also the request of a call that was dropped. Optional: the default returns at once, which is right for a device that ends a request inside its call or throws a dropped one away. A device that wraps another one must pass it on |
 | `Device::view`, `IoBuf::into_shared` | Only with the feature `bytes`: section 26 |
 | `Clock::now()` | Time since a fixed origin, as a `Duration`. It never goes back |
 | `Clock::sleep(d)` | Returns once `d` has passed |
@@ -758,10 +759,10 @@ Then the log fails, as after a failed write:
 | Question | Answer |
 |---|---|
 | Why not go on? | Nobody knows how much of the unit is on the device |
-| Why not write the unit again? | A device may still write a request whose call was dropped, at any later time (io_uring does), and nothing waits for it. The old write could land after a newer unit is durable in those blocks |
+| Why not write the unit again? | A device may still write a request whose call was dropped, at any later time (io_uring does). The old write could land after a newer unit is durable in those blocks |
 | Who notes it? | A guard with a `Drop`, `Writing`. It ends the write with the result, or with an error if there is none, and wakes the calls that wait |
 | What do the others see? | A call that waited returns `Io`. In the store, every later call returns `Poisoned` |
-| And after a reopen? | Every record that was durable is there. The dropped unit is there if the device wrote all of it. But the device must have ended the dropped request before the reopen: `open` does not wait for it, and it could land on a newer unit |
+| And after a reopen? | Every record that was durable is there. The dropped unit is there if the device wrote all of it. `open` first waits until the device has ended the dropped request, so it cannot land on a newer unit (section 10.4) |
 
 ### 9.4 Copies
 
@@ -931,7 +932,8 @@ checkpoint are woken.
 ### 10.4 Recovery
 
 ```
- open:   sync                                    (a write that no sync covered is made durable)
+ open:   quiesce                                 (a request of a dropped call has ended)
+         sync                                    (a write that no sync covered is made durable)
          superblock ok?
          tree = the latest checkpoint            (its meta: L and the replay start)
          log  = replay from that start
@@ -940,6 +942,25 @@ checkpoint are woken.
 
 Replay uses the same `apply` as a live commit. There is one way to change
 the tree.
+
+The **quiesce** is for a call that was dropped, as a `commit` under a
+timeout. An io_uring keeps its request, and the write can land later. If
+that is after the next open, it replaces a log unit or a root slot that
+the new store wrote and synced, and a durable commit is gone:
+
+```
+ old store                          new store, same device
+ commit A writes its unit at n
+ dropped: the write stays in flight
+                                    open: replay ends at n
+                                    commit B writes its unit at n, sync, Ok
+ the old write lands at n   --->    B is gone at the next open
+```
+
+So `open` first waits in `Device::quiesce` until every such request has
+ended, and `create` does so before its first write. A device that is
+dropped and opened again is the business of the device: `UringDevice`
+waits in its `Drop` (section 17).
 
 The **sync** is for a process that died between a write and its sync. The
 next open finds that write in the cache of the OS or the drive. Without the
@@ -1392,6 +1413,9 @@ io_uring. It is the backend for real use on Linux, behind the feature
 |---|---|
 | Calls in flight | Each is one request in the ring; the kernel completes them in any order |
 | Who owns the buffer | The device, while the request is in flight. A call that is dropped half-way leaves the buffer in its slot until the kernel is done with it |
+| A call that is dropped | Its request stays in the ring, and its write can still land. `quiesce` hands the ring to the kernel and returns when every request that was started before it has ended; a completion wakes its task. A ring error ends it with that error |
+| A device that is dropped | It waits for the requests of dropped calls first: closing a ring does not wait for them, and the kernel would use buffers that are freed. If the ring fails, those buffers are leaked, and a write can still land later |
+| The kernel has no memory for a request right now (`EAGAIN`), or wants completions taken first (`EBUSY`) | No error: the request stays in the ring, and the next call hands it over |
 | A full ring | The call tries again at its next poll, after completions were taken |
 | Driving the ring | Every poll of a call after its first submits and takes completions, so an executor that polls in a loop needs nothing more. An executor that sleeps until a waker fires calls `UringDevice::wait` when it has nothing to run; one that never sleeps may call `UringDevice::poll` |
 | Durability | By default the file is opened without `O_DIRECT` and `sync` is an `fdatasync` through the ring. The engine calls it at its durability points. Direct I/O and the other modes: section 25 |
@@ -1405,7 +1429,8 @@ everywhere but in this module, which also denies an unsafe operation
 outside an `unsafe` block, even inside an `unsafe fn`.
 
 Tests: read back and reopen; 600 tasks in flight on a ring of 256
-entries; a dropped call; and the store itself, run and recovered on a
+entries; a dropped call, `quiesce` after one, and a drop of the device
+after one; and the store itself, run and recovered on a
 file through io_uring (`tests/uring.rs`, with only the public API).
 
 ## 18. Write cost, measured
@@ -3092,7 +3117,7 @@ nothing.
 
 ```
  create:  ... log, tree, two checkpoints ...   then block 1, sync, block 0, sync
- open:    sync, then: block 0 whole (magic, checksum)?   yes -> use it      no, or not readable -> block 1
+ open:    quiesce, sync, then: block 0 whole (magic, checksum)?   yes -> use it      no, or not readable -> block 1
           then: version, feature bits, checksum type, the caller's Config, places inside the device
 ```
 

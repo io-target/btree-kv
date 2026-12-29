@@ -300,7 +300,7 @@ Details: [`design.md`](design.md) sections 6.3, 8, 11, 19 to 22, 29 and
 
 ```mermaid
 flowchart TD
-    open["Store::open(dev, cfg, replay)<br/>syncs the device first"] --> sb{"superblock in block 0,<br/>or its copy in block 1:<br/>whole, version 2,<br/>no unknown feature bit?"}
+    open["Store::open(dev, cfg, replay)<br/>quiesces and syncs the device first"] --> sb{"superblock in block 0,<br/>or its copy in block 1:<br/>whole, version 2,<br/>no unknown feature bit?"}
     sb -- no --> nas([NotAStore])
     sb -- yes --> same{"id, page size and log_blocks as in cfg,<br/>block size as the device has it?"}
     same -- no --> nas
@@ -324,6 +324,10 @@ the tree.
 
 The sync comes before the first read. If only the process died, open can
 read a write that no sync covered; a power loss later must not take it away.
+
+Before the sync, open waits in `Device::quiesce` until the device has ended
+the requests of calls that were dropped, as a `commit` under a timeout.
+Such a write must not land later, on a commit of this store.
 
 ## 7. The read path
 
@@ -400,7 +404,7 @@ Details: [`design.md`](design.md) sections 12, 15 and 38.
 | A torn log unit | It is not a unit: replay stops there |
 | A bad read of a log unit at open | It is read again. If the unit is there the second time, or its header differs: `Corrupt`, and nothing is written |
 | A device write fails | The store is poisoned; open it again |
-| A call is dropped while it writes the log, such as a `commit` with a timeout, or a checkpoint that started is dropped | The store is poisoned; open it again, but only when the device has ended all its requests |
+| A call is dropped while it writes the log, such as a `commit` with a timeout, or a checkpoint that started is dropped | The store is poisoned; open it again |
 | Any bytes read from the device | Never a panic |
 
 ## 10. Rules that hold in every commit
