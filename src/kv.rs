@@ -546,7 +546,8 @@ impl<D: Device + Clone> Store<D> {
     /// `replay` is called for each record that is applied again, in LSN order, with the payload its batch carried.
     ///
     /// If the root slot of the newest checkpoint is damaged, the checkpoint before it is used, as long as the log still
-    /// has every record after it. If not, this is [`Error::Corrupt`].
+    /// has every record after it. If not, this is [`Error::Corrupt`]. So are two valid root slots whose checkpoint
+    /// numbers do not follow each other.
     ///
     /// The device is synced before the first read, so a power loss cannot take away what `open` found. An error of
     /// that sync is returned as [`Error::Io`]. The only write is the last step, and rare: it clears a unit of the log

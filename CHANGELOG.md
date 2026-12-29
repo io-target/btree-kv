@@ -21,8 +21,9 @@ The first release on crates.io.
 - Checkpoints beside commits, and recovery from the last checkpoint plus
   the log. `open` syncs the device before it reads. If the newest
   checkpoint is damaged and the log no longer reaches back to the one
-  before it, `open` returns `Corrupt`. Back-pressure instead of a `Busy`
-  error.
+  before it, `open` returns `Corrupt`. It does so too if the numbers of
+  the two checkpoints do not follow each other. Back-pressure instead of
+  a `Busy` error.
 - Hooks: an opaque payload per batch, a replay hook at open, a
   checkpoint hook.
 - Devices: `io::file::FileDevice`, `sim::SimDevice` with faults and crashes

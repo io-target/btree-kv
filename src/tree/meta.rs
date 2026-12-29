@@ -147,6 +147,12 @@ impl Slot {
         self.seq > other.seq
     }
 
+    /// Whether this slot and `other` are of two checkpoints in a row, in either order.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::next_to_post(self, other, r)))]
+    pub(super) fn next_to(&self, other: &Slot) -> bool {
+        self.seq.abs_diff(other.seq) == 1
+    }
+
     /// Whether the bitmap and its change lists can be as long as the slot says.
     #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::bitmap_counts_post(self, r)))]
     pub(super) fn bitmap_counts_ok(&self) -> bool {

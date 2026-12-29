@@ -201,6 +201,11 @@ pub open(super) spec fn newer_post(slot: &Slot, other: &Slot, r: bool) -> bool {
     r == (slot.seq > other.seq)
 }
 
+/// The contract of `Slot::next_to`.
+pub open(super) spec fn next_to_post(slot: &Slot, other: &Slot, r: bool) -> bool {
+    r == (slot.seq == other.seq + 1 || other.seq == slot.seq + 1)
+}
+
 /// The contract of `Slot::bitmap_counts_ok`: no more bitmap pages than pages, no more change lists than bitmap pages.
 pub open(super) spec fn bitmap_counts_post(slot: &Slot, r: bool) -> bool {
     r == (slot.change_pages <= slot.bitmap_pages <= slot.pages)

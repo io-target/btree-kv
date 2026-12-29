@@ -1459,10 +1459,10 @@ fn damage_slot(d: &Dev, cfg: Config, newest: bool) {
     d.flip_byte(slots[usize::from((seq[1] > seq[0]) == newest)], 50);
 }
 
-/// Give the root slot in page 0 of the tree another checkpoint number, and a checksum that fits.
-fn number_slot(d: &Dev, seq: u64) {
-    let at = Layout::of(d.geometry(), CFG).unwrap().tree.0;
-    let (r, mut b) = block_on(d.read_at(at, d.alloc(CFG.page_size)));
+/// Give the root slot in `page` (0 or 1) of the tree another checkpoint number, and a checksum that fits.
+fn number_slot(d: &Dev, cfg: Config, page: u64, seq: u64) {
+    let at = Layout::of(d.geometry(), cfg).unwrap().tree.0 + page * (cfg.page_size as u64 / 512);
+    let (r, mut b) = block_on(d.read_at(at, d.alloc(cfg.page_size)));
     r.unwrap();
     b[16..24].copy_from_slice(&seq.to_le_bytes());
     let crc = crate::io::crc32c(0, &b[4..]);
@@ -1475,7 +1475,8 @@ fn a_store_out_of_checkpoint_numbers_keeps_its_commits() {
     let d = dev(31);
     // the second checkpoint of `create` is the newest one, in page 0
     drop(create(&d));
-    number_slot(&d, u64::MAX - 1);
+    number_slot(&d, CFG, 1, u64::MAX - 2);
+    number_slot(&d, CFG, 0, u64::MAX - 1);
     let s = open(&d);
     let mut b = s.batch(&[]);
     b.put(&key(1), b"v");
@@ -1486,12 +1487,29 @@ fn a_store_out_of_checkpoint_numbers_keeps_its_commits() {
     let s = open(&d);
     assert_eq!(block_on(s.get(&key(1))).unwrap().as_deref(), Some(&b"v"[..]));
     drop(s);
-    number_slot(&d, u64::MAX);
+    number_slot(&d, CFG, 1, u64::MAX - 1);
+    number_slot(&d, CFG, 0, u64::MAX);
     let r = block_on(Store::open(d, CFG, |_, _| {}));
     assert!(matches!(r, Err(Error::Corrupt(_))));
 }
 
 const SMALL_LOG: Config = Config { log_blocks: 256, ..CFG };
+
+#[test]
+fn an_older_slot_with_a_number_that_is_too_high_is_an_error() {
+    let d = dev(29);
+    // checkpoint 4 (batch 60) is in page 0, 5 (batch 100) in page 1; the log that 4 needs is written over
+    numbered(&d, SMALL_LOG, &[30, 60, 100], 200, u64::MAX);
+    for seq in [50, u64::MAX - 1] {
+        number_slot(&d, SMALL_LOG, 0, seq);
+        let r = block_on(Store::open(d.clone(), SMALL_LOG, |_, _| {}));
+        assert!(
+            matches!(r, Err(Error::Corrupt(_))),
+            "{seq}: {:?}",
+            r.map(|s| s.last_lsn())
+        );
+    }
+}
 
 #[test]
 fn a_damaged_newest_slot_after_the_log_wrapped_is_an_error() {
