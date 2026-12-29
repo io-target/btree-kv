@@ -183,7 +183,7 @@ before `commit` returns.
 | `Corrupt(..)` from a read | A page failed its checks | That call fails; other pages keep working |
 | `Corrupt(..)` from `open` | A checkpoint or the log is damaged; the store does not open | Open again: one bad read of the log gives this too. If it stays, restore the device from a copy |
 | `Corrupt("the log is out of LSNs")` from `checkpoint` or `commit` | The device came with a damaged checkpoint that starts the log near the last LSN; the store is poisoned | Open again: every commit that returned `Ok` is there. Copy the data to a new store, without `run`, `checkpoint` or a commit on this one: a checkpoint fails again |
-| `Corrupt("the tree is out of checkpoint numbers")` from `checkpoint` or `commit` | The device came with a damaged checkpoint whose number is near the highest one; the store is poisoned | The same as for the LSNs. But if the damaged checkpoint is the older one of the two, commits from before this `open` can be missing, with no error: compare the data with a backup |
+| `Corrupt("the tree is out of checkpoint numbers")` from `checkpoint` or `commit` | The device came with a damaged checkpoint whose number is near the highest one; the store is poisoned | The same as for the LSNs |
 | `Corrupt("the tree is too high")` from `checkpoint` or `commit` | The device came with a made-up checkpoint whose tree has about 128 levels, and a put added one; the store is poisoned | The same as for the LSNs |
 | `Poisoned` | A device write or a checkpoint failed earlier | Open the store again |
 | `KeyTooLong { .. }`, `EntryTooLarge { .. }` | Over the limits above | Split the value |

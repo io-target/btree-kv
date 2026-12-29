@@ -400,7 +400,7 @@ a count of pages.
 | 4 | 4 | `magic` | `0x53525442`, the bytes `BTRS` |
 | 8 | 4 | `version` | 3 |
 | 12 | 4 | `page_size` | Must equal the page size in use |
-| 16 | 8 | `seq` | The checkpoint number. It counts up by one. If the greater one is 2^64 - 1, open fails with `Corrupt`; a checkpoint that would have to write it fails, and the one before it stays |
+| 16 | 8 | `seq` | The checkpoint number. It counts up by one. If those of two valid slots do not differ by one, open fails with `Corrupt`. If the greater one is 2^64 - 1, open fails with `Corrupt`; a checkpoint that would have to write it fails, and the one before it stays |
 | 24 | 8 | `incompat` | Feature bits of the tree's format. No bit is defined; a slot with any bit set is refused |
 | 32 | 8 | `root addr` | Address of the root page |
 | 40 | 4 | `root crc` | Checksum the root page must have |
@@ -757,7 +757,7 @@ list of 8-byte **runs**:
 |---|---|---|---|
 | Fixed place | Superblock | Block 0; block 1 if that is damaged | Magic, checksum, version, feature bits; equals the `Config` |
 | Superblock | Log ring, tree area | `log_start`, `log_blocks`, `tree_start` | Inside the device, not over each other |
-| Fixed place | Root slots | Pages 0 and 1 of the tree area | Checksum, magic, version, page size; the greater `seq` wins |
+| Fixed place | Root slots | Pages 0 and 1 of the tree area | Checksum, magic, version, page size; two valid ones differ by one in `seq`; the greater `seq` wins |
 | Root slot | Root page | `ChildRef` | As any page: `validate`, then the named checksum and the level |
 | Interior entry | Child page | `ChildRef` | The same |
 | Root slot | First bitmap page | `ChildRef` + count | Address, checksum, magic |

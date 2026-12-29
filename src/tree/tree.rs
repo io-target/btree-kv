@@ -217,6 +217,14 @@ impl<D: Device + Clone> Tree<D> {
         for addr in 0..2 {
             let found = Slot::decode(read(addr).await?.as_ref());
             lone_slot |= found.is_none();
+            // each checkpoint writes over the older slot: other numbers are damage, and may hide the latest checkpoint
+            if let (Some(found), Some(s)) = (&found, &slot)
+                && !found.next_to(s)
+            {
+                return Err(Error::Corrupt(
+                    "the root slots are not of two checkpoints in a row".into(),
+                ));
+            }
             if let Some(found) = found
                 && slot.as_ref().is_none_or(|s| found.newer(s))
             {
@@ -1728,6 +1736,7 @@ pub(crate) mod tests {
             slot.encode(buf.as_mut());
             block_on(dev.write_at(seq & 1, buf)).0.unwrap();
         };
+        number(u64::MAX - 3);
         number(u64::MAX - 2);
         let mut t = open(dev.clone());
         t.put(b"a", b"new").unwrap();
