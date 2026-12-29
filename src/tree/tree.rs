@@ -1618,19 +1618,27 @@ pub(crate) mod tests {
         bad.change_pages = bad.bitmap_pages + 1;
         write(&bad);
         assert!(refused(), "too many list pages");
-        // a list, valid as a page, that frees a page of the bitmap chain: the chain would be given out again
+        // lists that are valid as pages. The first frees a page of the bitmap chain: the chain would be given out again
         let newest = *lists.last().unwrap();
         let page = read(newest);
         let (runs, next) = meta::decode_bits(page.as_ref(), slot.changes).unwrap();
-        let mut runs = runs.to_vec();
-        runs.extend(chain[0].to_le_bytes());
-        let mut buf = dev.alloc(PSZ);
-        let crc = meta::encode_bits(buf.as_mut(), newest, next, &runs);
-        block_on(dev.write_at(newest, buf)).0.unwrap();
-        let mut bad = slot.clone();
-        bad.changes.crc = crc;
-        write(&bad);
-        assert!(refused(), "a chain page that the bitmap calls free");
+        let past_the_end = (slot.pages - 1) | 1 << 48;
+        for (more, why) in [
+            (&chain[0].to_le_bytes()[..], "a chain page that the bitmap calls free"),
+            (
+                &past_the_end.to_le_bytes()[..],
+                "a run of two pages from the last page on",
+            ),
+            (&chain[0].to_le_bytes()[..7], "a run cut short"),
+        ] {
+            let mut buf = dev.alloc(PSZ);
+            let crc = meta::encode_bits(buf.as_mut(), newest, next, &[runs, more].concat());
+            block_on(dev.write_at(newest, buf)).0.unwrap();
+            let mut bad = slot.clone();
+            bad.changes.crc = crc;
+            write(&bad);
+            assert!(refused(), "{why}");
+        }
         // the list chain led onto a page of the bitmap chain: one page, used twice
         block_on(dev.write_at(newest, page)).0.unwrap();
         let mut bad = slot.clone();
