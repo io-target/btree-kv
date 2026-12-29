@@ -1,5 +1,5 @@
 use super::*;
-use crate::io::sim::{Executor, Rng, SimDevice, block_on};
+use crate::io::sim::{Executor, Rng, SimDevice, block_on, poll_once};
 use crate::io::{Geometry, IoResult};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -33,6 +33,40 @@ fn replay(d: &Rc<SimDevice>, start: Position) -> (Wal<Rc<SimDevice>>, Records) {
     let mut got = Vec::new();
     let wal = block_on(Wal::open(d.clone(), ID, start, |lsn, r| got.push((lsn, r.to_vec())))).unwrap();
     (wal, got)
+}
+
+#[test]
+fn a_write_that_is_dropped_makes_the_log_fail() {
+    let d = dev(1024, 1);
+    let wal = block_on(Wal::create(d.clone(), ID)).unwrap();
+    assert_eq!(wal.append(rec(1, 8)), Ok(1));
+    block_on(wal.durable(1)).unwrap();
+    assert_eq!(wal.append(rec(2, 8)), Ok(2));
+    let mut write = Box::pin(wal.durable(2));
+    assert!(poll_once(write.as_mut()).is_none(), "the write is in flight");
+    assert_eq!(wal.append(rec(3, 8)), Ok(3));
+    let mut wait = std::pin::pin!(wal.durable(3));
+    assert!(poll_once(wait.as_mut()).is_none(), "it waits for that write");
+    assert!(!wal.failed());
+    drop(write);
+    assert!(wal.failed());
+    assert!(
+        matches!(block_on(wait), Err(Error::Io(_))),
+        "the call that waited is woken"
+    );
+    assert!(
+        matches!(block_on(wal.durable(2)), Err(Error::Io(_))),
+        "a later call ends"
+    );
+    assert!(matches!(wal.append(rec(4, 8)), Err(Error::Io(_))));
+    assert_eq!(wal.durable_lsn(), 1);
+
+    let (_, got) = replay(&d, Position::START);
+    assert_eq!(
+        got,
+        vec![(1, rec(1, 8))],
+        "the simulated device drops the write of record 2"
+    );
 }
 
 #[test]
