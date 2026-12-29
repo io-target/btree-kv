@@ -11,7 +11,7 @@ pub enum Error {
     Io(crate::io::Error),
     /// What was read from the device is not what was written there.
     Corrupt(String),
-    /// A device write failed earlier. The tree must be opened again.
+    /// A device write failed earlier, or a checkpoint failed or was dropped after it began. The tree must be opened again.
     Poisoned,
     /// The batch touches more pages than the cache can hold at once, or has 4 GiB or more.
     BatchTooLarge,
@@ -32,7 +32,7 @@ impl fmt::Display for Error {
             }
             Error::Io(e) => write!(f, "{e}"),
             Error::Corrupt(m) => write!(f, "corrupt: {m}"),
-            Error::Poisoned => f.write_str("a device write failed earlier; open the tree again"),
+            Error::Poisoned => f.write_str("a device write or a checkpoint failed earlier; open the tree again"),
             Error::BatchTooLarge => {
                 f.write_str("the batch touches more pages than the cache holds, or has 4 GiB or more")
             }

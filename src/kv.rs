@@ -81,7 +81,8 @@ pub enum Error {
     NotAStore(&'static str),
     /// The configuration is not usable.
     BadConfig(&'static str),
-    /// A write failed earlier, or a call was dropped while it wrote the log. The store must be opened again.
+    /// A write or a checkpoint failed earlier, a call was dropped while it wrote the log, or the future of a checkpoint
+    /// was dropped after it started to write (see [`Store::checkpoint`]). The store must be opened again.
     Poisoned,
 }
 
@@ -102,7 +103,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::NotAStore(m) => write!(f, "not a store: {m}"),
             Error::BadConfig(m) => write!(f, "bad configuration: {m}"),
-            Error::Poisoned => f.write_str("a write failed earlier; open the store again"),
+            Error::Poisoned => f.write_str("a write or a checkpoint failed earlier; open the store again"),
         }
     }
 }
@@ -476,6 +477,30 @@ pub struct Store<D: Device + Clone> {
 
 type Hook = Box<dyn FnMut(&mut Batch, bool)>;
 
+/// A checkpoint of the store runs. It may be dropped at any `.await`: so its end is in the `Drop`.
+struct Checkpointing<'a, D: Device + Clone> {
+    store: &'a Store<D>,
+    /// The caller's hook: out of its place while the checkpoint may call it.
+    hook: Option<Hook>,
+}
+
+impl<D: Device + Clone> Drop for Checkpointing<'_, D> {
+    fn drop(&mut self) {
+        let s = self.store;
+        // back in its place, unless the caller set another one meanwhile
+        if let Some(hook) = self.hook.take() {
+            s.hook.borrow_mut().get_or_insert(hook);
+        }
+        // the halves of the tree's checkpoint end themselves: one that ended between them, at the log, is given up here
+        s.tree.checkpoint_abort();
+        if s.tree.usable().is_err() {
+            s.poisoned.set(true);
+        }
+        s.checkpointing.set(false);
+        s.checkpoint_done.notify();
+    }
+}
+
 impl<D: Device + Clone> fmt::Debug for Store<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Store")
@@ -680,7 +705,8 @@ impl<D: Device + Clone> Store<D> {
     /// writing the log, nobody knows what of the batch is on the device: the store is poisoned, as after a failed write.
     /// Open the store again only when the device has ended every request of this one, also the dropped one: a write that
     /// lands later can destroy newer batches. The store then has every batch whose commit returned, and may have this
-    /// one.
+    /// one. If the call is dropped while it makes a checkpoint, the store can be poisoned too; see
+    /// [`Store::checkpoint`].
     pub async fn commit(&self, batch: Batch) -> Result<Lsn> {
         self.commit_with(batch, |_| ()).await
     }
@@ -773,6 +799,11 @@ impl<D: Device + Clone> Store<D> {
     /// Reads and commits go on while a checkpoint runs. If one is running already, this call waits for it and
     /// returns: a caller that needs more looks again. If that one refused the hook's batch, this call makes its own.
     ///
+    /// Do not drop the future before it ends, such as by a timeout: once the checkpoint has started to write, that
+    /// poisons the store. No commit that returned `Ok` is lost, but the store must be opened again, and only after the
+    /// writes that the device still has in flight have ended. If the checkpoint had not started to write, the store
+    /// works on.
+    ///
     /// Fails with [`Error::BatchTooLarge`] if the hook's batch has 4 GiB or more; see [`Store::set_checkpoint_hook`].
     pub async fn checkpoint(&self) -> Result<()> {
         self.usable()?;
@@ -783,19 +814,18 @@ impl<D: Device + Clone> Store<D> {
             if self.checkpoints.get() > before {
                 return Ok(());
             }
-            // the one this call waited for did not start, because of the hook's batch: make one here
+            // the one this call waited for did not start, because of the hook's batch or a drop: make one here
         }
-        let r = self.checkpoint_now().await;
-        self.checkpointing.set(false);
-        self.checkpoint_done.notify();
-        r
+        let mut running = Checkpointing {
+            store: self,
+            hook: self.hook.borrow_mut().take(),
+        };
+        self.checkpoint_now(&mut running.hook).await
     }
 
-    async fn checkpoint_now(&self) -> Result<()> {
+    async fn checkpoint_now(&self, hook: &mut Option<Hook>) -> Result<()> {
         // the last batch in the tree the checkpoint writes: noted in the step that freezes the tree
         let frozen = Cell::new(0);
-        // the hook is out of its place while the checkpoint may call it
-        let mut hook = self.hook.borrow_mut().take();
         let ask = |batch: &mut Batch, again: bool| {
             if let Some(hook) = hook.as_mut() {
                 hook(batch, again)
@@ -805,24 +835,16 @@ impl<D: Device + Clone> Store<D> {
             .tree
             .checkpoint_begin_with(ask, || frozen.set(self.wal.last_lsn()))
             .await;
-        // back in its place, unless the caller set another one meanwhile
-        if let Some(hook) = hook {
-            self.hook.borrow_mut().get_or_insert(hook);
-        }
         if !self.or_poison(begin.map_err(Error::from))? {
             // the hook's batch: nothing of it was read, and no checkpoint started
             return Err(Error::BatchTooLarge);
         }
         let lsn = frozen.get();
         // the log first: the checkpoint must never be ahead of the log
-        if let Err(e) = self.wal.durable(lsn).await {
-            self.tree.checkpoint_abort();
-            return self.or_poison(Err(e.into()));
-        }
+        self.or_poison(self.wal.durable(lsn).await.map_err(Error::from))?;
         let start = self.wal.position_after(lsn);
         // open would refuse this checkpoint; the one before it still reaches every commit
         if start.lsn > MAX_START_LSN {
-            self.tree.checkpoint_abort();
             return self.or_poison(Err(Error::Corrupt("the log is out of LSNs".into())));
         }
         self.or_poison(
@@ -860,6 +882,9 @@ impl<D: Device + Clone> Store<D> {
     /// A checkpoint is due when `checkpoint_log_percent` of the log ring is in use, when `checkpoint_dirty_percent`
     /// of the cache is dirty pages, or when `checkpoint_interval` passed since the last one and something changed.
     /// The first bounds recovery time.
+    ///
+    /// End it with [`Store::stop`]. If its future is dropped during a checkpoint, the store can be poisoned; see
+    /// [`Store::checkpoint`].
     pub async fn run<C: Clock>(&self, clock: &C) {
         let mut last = clock.now();
         while !self.stopped.get() {

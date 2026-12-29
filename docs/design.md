@@ -671,6 +671,14 @@ A failed device write poisons the tree: every later call returns
 agree, and the safe move is to open the tree again from its latest
 checkpoint.
 
+A checkpoint whose future is dropped cannot go on: the buffers of the
+pages it was writing went with it. A guard ends it in its `Drop`:
+
+| Dropped | Result |
+|---|---|
+| Before the freeze | Nothing is lost: the tree works on, and the next checkpoint starts anew |
+| After the freeze | The tree is poisoned. A call that waits for a page that was being written is woken and returns `Error::Poisoned` |
+
 ### 8.5 Tests
 
 - A crash at every write of a checkpoint (pages of two blocks, so pages
@@ -913,7 +921,12 @@ sequenceDiagram
 ```
 
 If the log cannot be made durable, the store calls
-`tree.checkpoint_abort()` and is poisoned.
+`tree.checkpoint_abort()` and is poisoned. It does the same if the future
+of the checkpoint is dropped while it waits for the log. A drop in one of
+the two halves is the tree's to handle (section 8.4), and the store takes
+its poison over. In each case the hook goes back to its place, unless the
+caller set another one meanwhile, and the calls that wait for the
+checkpoint are woken.
 
 ### 10.4 Recovery
 

@@ -59,11 +59,12 @@ pub struct Tree<D: Device> {
     flushing: Cell<bool>,
     /// True from the moment a hook gave its batch until a checkpoint starts with it: the next ask says "again".
     hook_given: Cell<bool>,
-    /// True after a device write failed: the tree in memory and the device may no longer agree.
+    /// True after a device write failed, or a checkpoint that began was dropped: the tree in memory and the device may
+    /// no longer agree.
     poisoned: Cell<bool>,
     /// True if `open` found only one valid root slot.
     lone_slot: bool,
-    /// Notified when a read of a page ended or was dropped, a write ended or a flush ended.
+    /// Notified when a read of a page ended or was dropped, a write ended, or a flush ended or was dropped.
     changed: Event,
     /// Pages read from and written to the device.
     reads: Cell<u64>,
@@ -129,6 +130,22 @@ struct Loading<'a, D: Device>(&'a Tree<D>, u64);
 impl<D: Device> Drop for Loading<'_, D> {
     fn drop(&mut self) {
         self.0.loading.borrow_mut().remove(&self.1);
+        self.0.changed.notify();
+    }
+}
+
+/// A checkpoint is being written. It may be dropped at any `.await`: so its end is in the `Drop`. If it began and did
+/// not end, the pages it was writing are lost: the tree is poisoned, and the calls that wait for them are woken. So it
+/// is after a panic, which can leave a step of the core half done.
+struct Flushing<'a, D: Device>(&'a Tree<D>);
+
+impl<D: Device> Drop for Flushing<'_, D> {
+    fn drop(&mut self) {
+        // the closure of a read may drop a checkpoint, and the tree is borrowed there: so no `borrow_mut` here
+        if std::thread::panicking() || self.0.core.borrow().checkpoint_began() {
+            self.0.poisoned.set(true);
+        }
+        self.0.flushing.set(false);
         self.0.changed.notify();
     }
 }
@@ -313,7 +330,8 @@ impl<D: Device + Clone> Tree<D> {
         })
     }
 
-    fn usable(&self) -> Result<()> {
+    /// `Err`: the tree is poisoned.
+    pub fn usable(&self) -> Result<()> {
         if self.poisoned.get() {
             Err(Error::Poisoned)
         } else {
@@ -333,6 +351,8 @@ impl<D: Device + Clone> Tree<D> {
         match state {
             PageState::Ready => return Ok(()),
             PageState::Busy => {
+                // a checkpoint that was dropped while it wrote the page never gives it back
+                self.usable()?;
                 self.changed.wait().await;
                 return Ok(());
             }
@@ -524,6 +544,9 @@ impl<D: Device + Clone> Tree<D> {
     ///
     /// `Ok(false)`: the hook's batch is too large. Nothing of it was read, no checkpoint started, and the tree works
     /// on. The next checkpoint asks its hook with `true`.
+    ///
+    /// If the call is dropped before the checkpoint started, nothing is lost and the tree works on. After that, the
+    /// tree is poisoned.
     pub async fn checkpoint_begin_with(
         &self,
         hook: impl FnMut(&mut Batch, bool),
@@ -532,14 +555,17 @@ impl<D: Device + Clone> Tree<D> {
         self.usable()?;
         while self.flushing.replace(true) {
             self.changed.wait().await;
+            // the one this call waited for may have failed
+            self.usable()?;
         }
+        let flushing = Flushing(self);
         let r = self.freeze_and_write(hook, at_freeze).await;
         if r.is_err() {
             self.poisoned.set(true);
         }
-        if !matches!(r, Ok(true)) {
-            self.flushing.set(false);
-            self.changed.notify();
+        if matches!(r, Ok(true)) {
+            // it goes on: `checkpoint_end` or `checkpoint_abort` ends it
+            std::mem::forget(flushing);
         }
         r
     }
@@ -678,24 +704,19 @@ impl<D: Device + Clone> Tree<D> {
     /// only the previous one used are free.
     pub async fn checkpoint_end(&self, meta: &[u8]) -> Result<()> {
         assert!(self.flushing.get(), "checkpoint_end without checkpoint_begin");
-        let r = if meta.len() > meta::MAX_META {
-            Err(Error::BadConfig("checkpoint meta is too long"))
-        } else {
-            self.write_slot(meta).await
-        };
         // a checkpoint that began and did not end leaves the tree unusable
-        self.poisoned.set(r.is_err());
-        self.flushing.set(false);
-        self.changed.notify();
-        r
+        let _flushing = Flushing(self);
+        if meta.len() > meta::MAX_META {
+            return Err(Error::BadConfig("checkpoint meta is too long"));
+        }
+        self.write_slot(meta).await
     }
 
-    /// Give up a checkpoint after [`Tree::checkpoint_begin`]: the tree is poisoned, and changes no longer wait.
+    /// Give up a checkpoint that began and did not end, if there is one: the tree is poisoned, and no call waits for it.
     pub fn checkpoint_abort(&self) {
-        assert!(self.flushing.get(), "checkpoint_abort without checkpoint_begin");
-        self.poisoned.set(true);
-        self.flushing.set(false);
-        self.changed.notify();
+        if self.flushing.get() {
+            drop(Flushing(self));
+        }
     }
 
     async fn write(&self, addr: u64, buf: D::Buf) -> (Result<()>, D::Buf) {
@@ -4341,6 +4362,72 @@ pub(crate) mod tests {
             assert!(t.0.loading.borrow().len() > 1, "it reads many pages at a time");
         }
         assert_eq!(block_on(t.0.check()), Ok(6000));
+    }
+
+    #[test]
+    fn a_checkpoint_that_waited_for_one_that_failed_is_refused() {
+        let mut t = tree();
+        for n in 0..200 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        t.dev().crash_at_write(3);
+        let mut first = std::pin::pin!(t.0.checkpoint(&[]));
+        let mut next = std::pin::pin!(t.0.checkpoint(&[]));
+        assert_eq!(poll_once(first.as_mut()), None);
+        assert_eq!(poll_once(next.as_mut()), None);
+        assert!(matches!(block_on(first), Err(Error::Io(_))));
+        assert_eq!(block_on(next), Err(Error::Poisoned));
+    }
+
+    #[test]
+    fn a_checkpoint_that_is_dropped_ends_the_calls_that_wait_for_it() {
+        let mut t = tree();
+        for n in 0..200 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let (k, before) = (key(0, 8), t.0.writes.get());
+        let mut get = std::pin::pin!(t.0.get(&k));
+        let mut next = std::pin::pin!(t.0.checkpoint(&[]));
+        {
+            let mut checkpoint = std::pin::pin!(t.0.checkpoint(&[]));
+            while t.0.writes.get() == before {
+                assert_eq!(poll_once(checkpoint.as_mut()), None);
+            }
+            assert_eq!(poll_once(get.as_mut()), None, "its page is being written");
+            assert_eq!(poll_once(next.as_mut()), None);
+        }
+        assert_eq!(block_on(get), Err(Error::Poisoned));
+        assert_eq!(block_on(next), Err(Error::Poisoned));
+    }
+
+    #[test]
+    fn a_checkpoint_that_panics_poisons_the_tree() {
+        let t = tree();
+        let checkpoint = t.0.checkpoint_begin_with(|_, _| panic!("in the hook"), || ());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(checkpoint)));
+        assert!(caught.is_err());
+        assert_eq!(block_on(t.0.checkpoint(&[])), Err(Error::Poisoned));
+    }
+
+    #[test]
+    fn a_checkpoint_dropped_inside_a_read_poisons_the_tree() {
+        let mut t = tree();
+        for n in 0..3000 {
+            t.put(&key(n, 8), &[0; 300]).unwrap();
+        }
+        let before = t.0.writes.get();
+        let mut checkpoint = Box::pin(t.0.checkpoint(&[]));
+        while t.0.writes.get() == before {
+            assert_eq!(poll_once(checkpoint.as_mut()), None);
+        }
+        let k = (0..3000)
+            .map(|n| key(n, 8))
+            .find(|k| poll_once(std::pin::pin!(t.0.get(k)).as_mut()).is_some())
+            .expect("a page that is not being written");
+        // the tree is borrowed while the closure runs
+        block_on(t.0.get_with(&k, |_| drop(checkpoint))).unwrap();
+        assert_eq!(block_on(t.0.get(&k)), Err(Error::Poisoned));
+        assert_eq!(block_on(t.0.checkpoint(&[])), Err(Error::Poisoned));
     }
 
     #[test]

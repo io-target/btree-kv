@@ -1128,6 +1128,116 @@ fn a_call_that_waits_for_a_refused_checkpoint_gets_the_error_and_run_goes_on() {
     assert_eq!(s.checkpointed_lsn(), 2, "two more were refused, then one worked");
 }
 
+#[test]
+fn a_checkpoint_dropped_at_any_await_leaves_no_call_waiting() {
+    let base = dev(1);
+    let s = create(&base);
+    for n in 0..200 {
+        let mut b = s.batch(&[]);
+        b.put(&key(n), &[1; 300]);
+        block_on(s.commit(b)).unwrap();
+    }
+    block_on(s.checkpoint()).unwrap();
+    let (mut works_on, mut poisoned) = (0, 0);
+    for polls in 1.. {
+        let d = Rc::new(base.restart());
+        // no page is in memory: the checkpoint must load the leaf of the hook's key before its freeze
+        let s = open(&d);
+        let asks = Rc::new(Cell::new(0));
+        let asked = asks.clone();
+        s.set_checkpoint_hook(move |batch, _| {
+            asked.set(asked.get() + 1);
+            batch.put(&key(150), b"state");
+        });
+        let mut b = s.batch(&[]);
+        for n in 0..50 {
+            b.put(&key(n), &[2; 300]);
+        }
+        block_on(s.commit(b)).unwrap();
+        let mut checkpoint = Box::pin(s.checkpoint());
+        if (0..polls).any(|_| poll_once(checkpoint.as_mut()).is_some()) {
+            break;
+        }
+        // both calls may wait for what the checkpoint holds
+        let k = key(0);
+        let mut get = std::pin::pin!(s.get(&k));
+        let mut next = std::pin::pin!(s.checkpoint());
+        let got = poll_once(get.as_mut());
+        assert_eq!(poll_once(next.as_mut()), None);
+        let asked = asks.get();
+        drop(checkpoint);
+        let got = got.unwrap_or_else(|| block_on(get));
+        if s.usable().is_ok() {
+            works_on += 1;
+            assert_eq!(poisoned, 0, "nothing is lost only before the freeze");
+            assert_eq!(got, Ok(Some(vec![2; 300])));
+            assert_eq!(block_on(next), Ok(()));
+            assert!(asks.get() > asked, "the hook is back in its place");
+            assert_eq!(s.checkpointed_lsn(), 201);
+            assert_eq!(block_on(s.get(&key(150))), Ok(Some(b"state".to_vec())));
+        } else {
+            poisoned += 1;
+            assert!(matches!(got, Ok(Some(_)) | Err(Error::Poisoned)), "{got:?}");
+            assert_eq!(block_on(next), Err(Error::Poisoned));
+            assert_eq!(block_on(s.checkpoint()), Err(Error::Poisoned));
+            assert_eq!(block_on(s.get(&k)), Err(Error::Poisoned));
+            assert_eq!(block_on(s.commit(s.batch(&[]))), Err(Error::Poisoned));
+        }
+        // the commits are safe in both cases
+        let s = open(&Rc::new(d.restart()));
+        assert_eq!(block_on(s.check()), Ok(200));
+        assert_eq!(block_on(s.get(&k)), Ok(Some(vec![2; 300])));
+    }
+    assert!(
+        works_on > 0 && poisoned > 0,
+        "{works_on} before the freeze, {poisoned} after"
+    );
+}
+
+#[test]
+fn a_commit_dropped_while_it_makes_a_checkpoint_leaves_no_call_waiting() {
+    let d = dev(1);
+    let s = block_on(Store::create(d.clone(), SMALL_LOG)).unwrap();
+    let batch_of = |n| {
+        let mut b = s.batch(&[]);
+        b.put(&key(n), &[1; 900]);
+        b
+    };
+    let mut n = 0;
+    // commits, until one finds the log full
+    loop {
+        let mut commit = std::pin::pin!(s.commit(batch_of(n)));
+        while !s.checkpointing.get() && poll_once(commit.as_mut()).is_none() {}
+        if s.checkpointing.get() {
+            break;
+        }
+        n += 1;
+    }
+    assert_eq!(block_on(s.checkpoint()), Err(Error::Poisoned));
+    assert_eq!(block_on(s.commit(batch_of(n))), Err(Error::Poisoned));
+    let s = block_on(Store::open(Rc::new(d.restart()), SMALL_LOG, |_, _| {})).unwrap();
+    assert_eq!(block_on(s.check()), Ok(n as usize));
+}
+
+#[test]
+fn a_checkpoint_dropped_while_it_waits_for_the_log_poisons_the_store() {
+    let d = dev(1);
+    let s = create(&d);
+    let mut b = s.batch(&[]);
+    b.put(b"k", b"v");
+    let mut commit = std::pin::pin!(s.commit(b));
+    assert_eq!(poll_once(commit.as_mut()), None, "the log write is in flight");
+    {
+        let mut checkpoint = std::pin::pin!(s.checkpoint());
+        for _ in 0..1000 {
+            assert_eq!(poll_once(checkpoint.as_mut()), None);
+        }
+    }
+    assert_eq!(block_on(commit), Ok(1), "its log write goes on");
+    assert_eq!(block_on(s.checkpoint()), Err(Error::Poisoned));
+    assert_eq!(block_on(open(&Rc::new(d.restart())).get(b"k")), Ok(Some(b"v".to_vec())));
+}
+
 /// Change the superblock in `block` with `edit` and give it a checksum that fits again.
 fn edit_superblock(d: &Dev, block: u64, edit: impl FnOnce(&mut [u8])) {
     let (r, mut b) = block_on(d.read_at(block, d.alloc(512)));

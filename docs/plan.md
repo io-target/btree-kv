@@ -179,7 +179,7 @@ misdirected page write is detected by checksum and address checks.
 | Event | Result |
 |---|---|
 | A page fails its checks when loaded | `Corrupt` for that operation only |
-| A device write fails, or an internal rule is broken | The store is poisoned: every later call fails |
+| A device write fails, a call is dropped while it writes the log, a checkpoint that started is dropped, or an internal rule is broken | The store is poisoned: every later call fails |
 | Any content read from the device | Never a panic. Load checks include key order and "an interior page is not empty" |
 
 ## 5. Core design
