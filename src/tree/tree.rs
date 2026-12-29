@@ -216,6 +216,10 @@ impl<D: Device + Clone> Tree<D> {
         if slot.seq > meta::MAX_SEQ {
             return Err(Error::Corrupt("the checkpoint number is too high".into()));
         }
+        // before anything is read at an address of the slot: one below the pages of the device has a block
+        if slot.pages != dev.geometry().blocks / bpp {
+            return Err(Error::Corrupt("the root slot does not fit the device".into()));
+        }
         let bad = || Error::Corrupt("the bitmap of the checkpoint is damaged".into());
         // No writer makes more bitmap pages than the device has pages, or lists longer than the bitmap. A slot that
         // says so could send this around a chain that names itself.
@@ -1717,6 +1721,24 @@ pub(crate) mod tests {
         // a tree that counts from 1 never writes this
         number(u64::MAX);
         assert!(matches!(block_on(Tree::open(dev.clone(), CFG)), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn a_slot_with_more_pages_than_the_device_is_an_error_at_open() {
+        // a page is eight blocks: the block of page 1 << 62 does not fit in a u64
+        let t = on(Rc::new(SimDevice::new(512, 1 << 16, 0)));
+        let dev = t.dev();
+        // the first checkpoint is in page 1
+        let (r, buf) = block_on(dev.read_at(8, dev.alloc(PSZ)));
+        r.unwrap();
+        let mut slot = Slot::decode(buf.as_ref()).unwrap();
+        slot.seq += 1;
+        slot.pages = u64::MAX;
+        slot.bitmap.addr = 1 << 62;
+        let mut buf = dev.alloc(PSZ);
+        slot.encode(buf.as_mut());
+        block_on(dev.write_at(0, buf)).0.unwrap();
+        assert!(matches!(block_on(Tree::open(dev, CFG)), Err(Error::Corrupt(_))));
     }
 
     #[test]
