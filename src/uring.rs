@@ -33,6 +33,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::future::poll_fn;
+use std::io::ErrorKind::{Interrupted, ResourceBusy, WouldBlock};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -344,6 +345,17 @@ fn io(e: std::io::Error) -> Error {
     Error::Io(e.to_string())
 }
 
+/// Hand new requests to the kernel, and wait for `want` completions. Returns how many requests it took.
+fn enter(ring: &IoUring, want: usize) -> std::io::Result<usize> {
+    #[cfg(test)]
+    {
+        if let Some(errno) = tests::ENTER_ERROR.take() {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+    }
+    ring.submit_and_wait(want)
+}
+
 /// What a request does with its buffer.
 #[derive(Clone, Copy)]
 enum Op {
@@ -509,18 +521,17 @@ impl UringDevice {
         let mut ring = self.ring.borrow_mut();
         let in_flight = self.slots.borrow().values().any(|s| s.result.is_none());
         let new = !ring.submission().is_empty();
-        self.enters.set(self.enters.get() + u64::from(new));
-        if wait && in_flight {
-            // a signal only ends the wait early: the requests go on
-            if let Err(e) = ring.submit_and_wait(1)
-                && e.kind() != std::io::ErrorKind::Interrupted
-            {
-                return Err(io(e));
+        let want = usize::from(wait && in_flight);
+        // Completions are read from memory the ring shares with the kernel. So without a wait only new requests need a
+        // call, and completions that had no room there: the kernel keeps them until it is called.
+        if want > 0 || new || ring.submission().cq_overflow() {
+            match enter(&ring, want) {
+                Ok(handed) => self.enters.set(self.enters.get() + u64::from(handed > 0)),
+                // A signal, no memory for a new request right now, or completions that must be taken first: none of
+                // them ends a request. What the kernel did not take stays in the ring for the next call.
+                Err(e) if matches!(e.kind(), Interrupted | WouldBlock | ResourceBusy) => {}
+                Err(e) => return Err(io(e)),
             }
-        } else if new || ring.submission().cq_overflow() {
-            // Completions are read from memory the ring shares with the kernel. So only new requests need a call, and
-            // completions that had no room there: the kernel keeps them until it is called.
-            ring.submit().map_err(io)?;
         }
         let mut slots = self.slots.borrow_mut();
         let mut wake = Vec::new();
@@ -545,7 +556,7 @@ impl UringDevice {
 
     /// Block until a request completes, and wake the task that waits for it. For an executor that sleeps until a
     /// waker fires: call this when no task is ready to run. It returns at once if nothing is in flight, and early if a
-    /// signal arrives.
+    /// signal arrives or the kernel has no memory for a new request at that moment: call it again then.
     pub fn wait(&self) -> Result<()> {
         self.drive(true)
     }
@@ -710,6 +721,8 @@ mod tests {
     thread_local! {
         /// Aligned allocations alive in this thread: a test runs in a thread of its own.
         pub(super) static LIVE: Cell<isize> = const { Cell::new(0) };
+        /// The next call into the kernel in this thread fails with this error, and hands nothing over.
+        pub(super) static ENTER_ERROR: Cell<Option<i32>> = const { Cell::new(None) };
     }
 
     /// A device on `path` with an arena the kernel accepted, for a test of the arena.
@@ -1149,6 +1162,37 @@ mod tests {
             in_time();
             d.poll().unwrap();
         }
+    }
+
+    #[test]
+    fn a_kernel_that_says_try_again_is_asked_again() {
+        let tmp = Temp::new("again");
+        let d = UringDevice::create(&tmp.0, 4096, 64).unwrap();
+        for errno in [libc::EINTR, libc::EAGAIN, libc::EBUSY] {
+            for drive in [UringDevice::poll, UringDevice::wait] {
+                // this one has completed, and nothing took the completion yet
+                let mut done = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+                assert!(crate::io::sim::poll_once(done.as_mut()).is_none());
+                d.ring.borrow().submit_and_wait(1).unwrap();
+                let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+                assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+                ENTER_ERROR.set(Some(errno));
+                let calls = d.kernel_calls();
+                drive(&d).unwrap();
+                assert_eq!(ENTER_ERROR.get(), None, "the kernel was called");
+                assert_eq!(d.kernel_calls(), calls, "it took no request");
+                let ended = d.slots.borrow().values().filter(|slot| slot.result.is_some()).count();
+                assert_eq!(ended, 1, "the completion that was there is taken");
+                block_on(done).0.unwrap();
+                block_on(read).0.unwrap();
+            }
+        }
+        // any other error is one of the ring
+        let mut read = std::pin::pin!(d.read_at(0, d.alloc(4096)));
+        assert!(crate::io::sim::poll_once(read.as_mut()).is_none());
+        ENTER_ERROR.set(Some(libc::EBADF));
+        assert!(matches!(d.wait(), Err(Error::Io(_))));
+        block_on(read).0.unwrap();
     }
 
     #[test]
