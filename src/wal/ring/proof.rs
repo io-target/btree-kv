@@ -3,7 +3,8 @@
 //! [`encode`](super::encode) wrote; the room rule,
 //! [`State::needed`](super::State::needed) and [`State::check_room`](super::State::check_room); and that every step of
 //! the bookkeeping keeps [`state_ok`], which says that the units are a chain; and which unit
-//! [`State::position_after`](super::State::position_after) and [`State::release`](super::State::release) pick. Only
+//! [`State::position_after`](super::State::position_after) and [`State::release`](super::State::release) pick; and what
+//! the end of a write changes, [`State::end_write`](super::State::end_write), and the getters give. Only
 //! the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts: a
 //! plain build erases them.
 
@@ -505,6 +506,7 @@ proof fn state_ok_is_enough(st: &State, sh: &Shape)
         state_ok(st, sh),
     ensures
         check_room_pre(st, sh),
+        last_lsn_pre(st),
 {
     assert forall|len: int| 0 <= len <= sh.max_unit implies st.used + #[trigger] worst_with(st, sh, len)
         <= u64::MAX by {
@@ -723,6 +725,55 @@ pub(in crate::wal) open spec fn put_unit_post(
     &&& st.next_lsn == old.next_lsn
     &&& st.written == old.written + blocks
     &&& encoded(id, before, b, &r, 0, group.records@, st.head.prev_crc)
+}
+
+/// The contract of `end_write`: `durable` changes only on success, and then to the last LSN of the unit. A failure is
+/// kept. Either way no write runs any more, and nothing else changes.
+pub(in crate::wal) open spec fn end_write_post(old: &State, st: &State, unit: &Unit, r: crate::io::Result<()>) -> bool {
+    &&& forall|sh: &Shape| state_ok(old, sh) ==> #[trigger] state_ok(st, sh)
+    &&& !st.writing
+    &&& match r {
+        Ok(_) => st.durable == unit.last && st.failed == old.failed,
+        Err(e) => st.durable == old.durable && st.failed == Some(Error::Io(e)),
+    }
+    &&& same_ring(old, st)
+    &&& st.groups@ == old.groups@
+    &&& st.next_lsn == old.next_lsn
+    &&& st.written == old.written
+}
+
+/// The contract of `total_blocks`.
+pub(in crate::wal) open spec fn total_blocks_post(st: &State, r: u64) -> bool {
+    r == total(st.units@, 0)
+}
+
+/// The loop of `total_blocks`: `sum` and the units still to come make the whole sum, which is `used`.
+pub(in crate::wal) open spec fn summing(st: &State, i: int, sum: u64) -> bool {
+    counted(st) && sum + total(st.units@, i) == total(st.units@, 0)
+}
+
+/// The contract of `free_blocks`: the blocks of the ring that no unit in it has. The subtraction does not wrap,
+/// because `state_ok` says that the units fit the ring.
+pub(in crate::wal) open spec fn free_blocks_post(st: &State, sh: &Shape, r: u64) -> bool {
+    r == sh.blocks - total(st.units@, 0)
+}
+
+/// The bytes fit into a `u64`. `state_ok` does not say so: the blocks written only ever grow.
+pub(in crate::wal) open spec fn bytes_written_pre(st: &State, sh: &Shape) -> bool {
+    st.written * sh.bs <= u64::MAX
+}
+
+pub(in crate::wal) open spec fn bytes_written_post(st: &State, sh: &Shape, r: u64) -> bool {
+    r == st.written * sh.bs
+}
+
+/// The subtraction does not wrap. It follows from `state_ok`: see `state_ok_is_enough`.
+pub(in crate::wal) open spec fn last_lsn_pre(st: &State) -> bool {
+    1 <= st.next_lsn
+}
+
+pub(in crate::wal) open spec fn last_lsn_post(st: &State, r: Lsn) -> bool {
+    r == st.next_lsn - 1
 }
 
 /// The number of the first unit, from number `i` on, whose `last` is after `lsn`; the number of units if there is none.
@@ -1190,6 +1241,36 @@ fn a_write_keeps_state_ok(st: &mut State, sh: &Shape, id: u64, pad: &mut [u8], b
     }
     proof { put_unit_is_ready(st, sh, b, &group, blocks); }
     st.put_unit(sh, id, b, &group, blocks)
+}
+
+/// `Wal::durable` at the end of a write: if `durable` changed, the write did not fail, and a failure is there to see.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn an_end_of_a_write_keeps_state_ok(st: &mut State, sh: &Shape, unit: &Unit, r: crate::io::Result<()>)
+    requires
+        state_ok(old(st), sh),
+    ensures
+        state_ok(final(st), sh),
+        !final(st).writing,
+        final(st).durable != old(st).durable ==> r is Ok,
+        r is Ok ==> final(st).durable == unit.last,
+        r is Err ==> final(st).failed is Some,
+{
+    st.end_write(unit, r);
+}
+
+/// `state_ok` is all that two of the getters need. The blocks they count as free are those that no unit has.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn the_getters_keep_their_contracts(st: &State, sh: &Shape) -> (r: (u64, u64, Lsn))
+    requires
+        state_ok(st, sh),
+        bytes_written_pre(st, sh),
+    ensures
+        r.0 + total(st.units@, 0) == sh.blocks,
+        r.1 == st.written * sh.bs,
+        r.2 + 1 == st.next_lsn,
+{
+    proof { state_ok_is_enough(st, sh); }
+    (st.free_blocks(sh), st.bytes_written(sh), st.last_lsn())
 }
 
 /// The position after `lsn` skips no record: it is the oldest unit, or replay from it starts at `lsn + 1` or before.
