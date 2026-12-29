@@ -196,6 +196,42 @@ pub open(super) spec fn bits_written(before: &[u8], p: &[u8], addr: u64, next: C
     p.len() == before.len() && is_bits(p, ChildRef { addr, crc }) && bits_in(p, bits, next)
 }
 
+/// The contract of `Slot::newer`.
+pub open(super) spec fn newer_post(slot: &Slot, other: &Slot, r: bool) -> bool {
+    r == (slot.seq > other.seq)
+}
+
+/// The contract of `Slot::bitmap_counts_ok`: no more bitmap pages than pages, no more change lists than bitmap pages.
+pub open(super) spec fn bitmap_counts_post(slot: &Slot, r: bool) -> bool {
+    r == (slot.change_pages <= slot.bitmap_pages <= slot.pages)
+}
+
+/// The contract of `Slot::delta_count_ok`.
+pub open(super) spec fn delta_count_post(slot: &Slot, r: bool) -> bool {
+    r == (slot.delta_pages <= slot.pages)
+}
+
+/// `addr` is a page of a tree of `pages` pages: after the two root slots, and below `pages`.
+pub open spec fn tree_page(addr: u64, pages: u64) -> bool {
+    2 <= addr < pages
+}
+
+/// The contract of `in_tree`.
+pub open spec fn in_tree_post(addr: u64, pages: u64, r: bool) -> bool {
+    r == tree_page(addr, pages)
+}
+
+/// The contract of `dir_entry`: `Some` exactly for a whole entry that names a page of the tree, and then with what
+/// it says. It asks nothing of `e`: no bytes make it panic.
+pub open(super) spec fn dir_entry_post(e: &[u8], pages: u64, r: Option<(u64, ChildRef)>) -> bool {
+    let at = ChildRef { addr: u64_in(e, 8), crc: u32_in(e, 16) };
+    let ok = e.len() == super::DIR_ENTRY && tree_page(at.addr, pages);
+    match r {
+        Some(got) => ok && got == (u64_in(e, 0), at),
+        None => !ok,
+    }
+}
+
 // The callers read pages from the device: if a decoder asks for more than a page, Verus refuses these calls.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn decoders_take_any_page(p: &[u8], named: ChildRef)
