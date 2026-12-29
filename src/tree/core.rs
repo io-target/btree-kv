@@ -450,7 +450,10 @@ impl<D: Device> Core<D> {
                 live: 0,
                 total: entries.len() as u32,
             };
-            t.dpages.insert(at.addr, page);
+            // each once: the count of live entries would start again, while the chains keep the entries counted before
+            if t.dpages.insert(at.addr, page).is_some() {
+                return Err(Error::Corrupt(format!("delta page {} is named twice", at.addr)));
+            }
             for (base, changes, restart) in entries {
                 // a leaf version whose address is free is gone, and its entries with it
                 if !t.alloc.is_set(base.at.addr) {

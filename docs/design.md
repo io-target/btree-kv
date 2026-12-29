@@ -1508,7 +1508,7 @@ stateDiagram-v2
 | A checkpoint writes | Tree pages, then delta pages and directory, then the bitmap or its change list (section 36.1), then the root slot |
 | A leaf is loaded | Its base is checked against its parent; then the chain written for exactly that version is applied. A settled leaf is clean, so it can be evicted and loaded again |
 | A leaf version's address is freed | Its chain dies. A delta page with no live entry is retired |
-| Open | The directory and every delta page are read; entries of free addresses are skipped |
+| Open | The directory and every delta page are read; entries of free addresses are skipped. A directory that names a page twice is `Corrupt` |
 
 Applying a chain entry first removes every changed key and then inserts
 the puts, so the page never holds more on the way than at the end.
@@ -5090,7 +5090,6 @@ this gets past it if the checksums are good:
 
 | Damage | What can happen |
 |---|---|
-| The directory names one delta page twice (#198) | The count of live entries of that page is wrong. If it goes below 0, as when the first entry in use of the page is a restart entry, `open` panics in a build with overflow checks. Where `open` succeeds, a later checkpoint can panic in any build, or give the page up too early: then the next `open` finds old values, with no error |
 | The directory names a delta page that the bitmap has as free (#199) | If nothing in that page is live, the next checkpoint frees it again, and can panic in any build |
 | The root slot has the checkpoint number `u64::MAX` (#200) | The next checkpoint adds 1 to it: a panic in a build with overflow checks. Without them, the number wraps to 0 and the checkpoint returns `Ok`, but an `open` right after it finds the old checkpoint, with no error |
 
