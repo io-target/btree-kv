@@ -852,19 +852,10 @@ impl<D: Device> Core<D> {
         }
         let p = buf.as_ref();
         let bad = |why: &str| Error::Corrupt(format!("page {addr}: {why}"));
-        if p.len() != self.psz {
-            return Err(bad("wrong buffer size"));
-        }
-        page::validate(p, addr).map_err(bad)?;
-        if page::stored_crc(p) != want.child.crc {
-            return Err(bad("not the version its parent names"));
-        }
-        if page::level(p) != want.level {
-            return Err(bad("not at the level its parent expects"));
-        }
+        let checkpoint = page::arrives(p, self.psz, want.child, want.level).map_err(bad)?;
         let base = Base {
             at: want.child,
-            checkpoint: page::lsn(p),
+            checkpoint,
         };
         // the leaf is this version plus the entries written for exactly this version
         if let Some(chain) = self.chains.get(&addr).and_then(|v| v.iter().find(|c| c.base == base)) {
