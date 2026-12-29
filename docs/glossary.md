@@ -70,7 +70,7 @@ section of [`design.md`](design.md).
 | Touch | Make a page changeable: give it a shadow address. If the running checkpoint still has to write the page, a copy is set aside first | 11.1 |
 | Dead list | Subtrees a range delete unlinked whose pages are not given back yet | 13.2 |
 | Reap | Give the pages of the dead list back | 13.2 |
-| Poisoned | A device write failed, a call was dropped while it wrote the log, or a checkpoint that began could not end. Every later call fails until the store is opened again | 8.4 |
+| Poisoned | A device write failed, a call was dropped while it wrote the log, or a checkpoint that began could not end or was dropped. Every later call fails until the store is opened again | 8.4 |
 | `Corrupt` | The error for a page that failed its checks. Only the call that needed the page fails | 6.2 |
 
 ## Log
