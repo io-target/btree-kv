@@ -528,6 +528,11 @@ impl<D: Device> Core<D> {
         self.height
     }
 
+    /// The number of the latest checkpoint.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
     /// The caller's bytes of the latest checkpoint.
     pub fn meta(&self) -> &[u8] {
         &self.meta

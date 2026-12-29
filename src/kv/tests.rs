@@ -1459,6 +1459,38 @@ fn damage_slot(d: &Dev, cfg: Config, newest: bool) {
     d.flip_byte(slots[usize::from((seq[1] > seq[0]) == newest)], 50);
 }
 
+/// Give the root slot in page 0 of the tree another checkpoint number, and a checksum that fits.
+fn number_slot(d: &Dev, seq: u64) {
+    let at = Layout::of(d.geometry(), CFG).unwrap().tree.0;
+    let (r, mut b) = block_on(d.read_at(at, d.alloc(CFG.page_size)));
+    r.unwrap();
+    b[16..24].copy_from_slice(&seq.to_le_bytes());
+    let crc = crate::io::crc32c(0, &b[4..]);
+    b[..4].copy_from_slice(&crc.to_le_bytes());
+    block_on(d.write_at(at, b)).0.unwrap();
+}
+
+#[test]
+fn a_store_out_of_checkpoint_numbers_keeps_its_commits() {
+    let d = dev(31);
+    // the second checkpoint of `create` is the newest one, in page 0
+    drop(create(&d));
+    number_slot(&d, u64::MAX - 1);
+    let s = open(&d);
+    let mut b = s.batch(&[]);
+    b.put(&key(1), b"v");
+    assert_eq!(block_on(s.commit(b)), Ok(1));
+    assert!(matches!(block_on(s.checkpoint()), Err(Error::Corrupt(_))));
+    assert_eq!(block_on(s.checkpoint()), Err(Error::Poisoned));
+    drop(s);
+    let s = open(&d);
+    assert_eq!(block_on(s.get(&key(1))).unwrap().as_deref(), Some(&b"v"[..]));
+    drop(s);
+    number_slot(&d, u64::MAX);
+    let r = block_on(Store::open(d, CFG, |_, _| {}));
+    assert!(matches!(r, Err(Error::Corrupt(_))));
+}
+
 const SMALL_LOG: Config = Config { log_blocks: 256, ..CFG };
 
 #[test]
