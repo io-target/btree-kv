@@ -34,7 +34,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::time::Duration;
-#[cfg(verus_only)]
+#[cfg(feature = "verify")]
 use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
@@ -409,6 +409,7 @@ fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
 
 /// True if the replay leaves no gap after batch `ckpt`, the last one that the checkpoint holds: it starts at `start`,
 /// at most one batch later, and the log ends at `last`, not before `ckpt`. `last` is `None` until the log is read.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::replay_pre(start) ensures proof::replay_post(ckpt, start, last, r)))]
 fn replay_reaches(ckpt: Lsn, start: Lsn, last: Option<Lsn>) -> bool {
     start - 1 <= ckpt
         && match last {
@@ -419,17 +420,22 @@ fn replay_reaches(ckpt: Lsn, start: Lsn, last: Option<Lsn>) -> bool {
 
 /// True if a record that finds the log full can never fit: the checkpoint covers the last batch, so another
 /// checkpoint would release nothing.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::never_fits_post(checkpointed, last, r)))]
 fn never_fits(checkpointed: Lsn, last: Lsn) -> bool {
     checkpointed == last
 }
 
 /// True if `used` is `percent` of `total`, or more: a checkpoint is due.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::due_post(used, total, percent, r)))]
 fn due(used: u64, total: u64, percent: u8) -> bool {
+    #[cfg(feature = "verify")]
+    proof!(proof::share_fits(total, percent));
     // `Config::cache_pages` has no upper limit: in `u64`, its product can overflow
     u128::from(used) * 100 >= u128::from(total) * u128::from(percent)
 }
 
 /// [`due`] for a log ring with `free` of its `total` blocks free.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::log_pre(free, total) ensures proof::due_post((total - free) as u64, total, percent, r)))]
 fn log_due(free: u64, total: u64, percent: u8) -> bool {
     due(total - free, total, percent)
 }

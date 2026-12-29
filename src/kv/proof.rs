@@ -1,4 +1,5 @@
-//! What Verus proves about `Config::check`, `Layout::of` and the readers of the superblock and of a checkpoint's meta.
+//! What Verus proves about `Config::check`, `Layout::of`, the readers of the superblock and of a checkpoint's meta, and
+//! the decisions of `Store` on plain numbers.
 //! Only the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts: a
 //! plain build erases them.
 
@@ -298,6 +299,90 @@ fn a_meta_round_trips(lsn: Lsn, pos: Position) -> (r: Option<(Lsn, Position)>)
 {
     let m = super::encode_meta(lsn, pos);
     super::decode_meta(&m)
+}
+
+/// What `replay_reaches` needs: the first LSN is 1, so no replay starts at 0. Then `start - 1` cannot wrap. `open` has
+/// `start` from `decode_meta`, which refuses 0.
+pub open(super) spec fn replay_pre(start: Lsn) -> bool {
+    start >= 1
+}
+
+/// The contract of `replay_reaches`: no batch lies between the checkpoint and the start of the replay, and the log, once
+/// it is read, does not end before the checkpoint.
+pub open(super) spec fn replay_post(ckpt: Lsn, start: Lsn, last: Option<Lsn>, r: bool) -> bool {
+    r == (start <= ckpt + 1 && (last matches Some(end) ==> ckpt <= end))
+}
+
+/// The contract of `never_fits`: no batch came after the checkpoint.
+pub open(super) spec fn never_fits_post(checkpointed: Lsn, last: Lsn, r: bool) -> bool {
+    r == (checkpointed == last)
+}
+
+/// The contract of `due`: `used` is `percent` of `total` or more, in numbers without a limit.
+pub open(super) spec fn due_post(used: u64, total: u64, percent: u8, r: bool) -> bool {
+    r == (used * 100 >= total * percent)
+}
+
+/// What `log_due` needs: no more blocks are free than the ring has.
+pub open(super) spec fn log_pre(free: u64, total: u64) -> bool {
+    free <= total
+}
+
+/// The product in `due` fits in a `u128`, for any numbers.
+pub(super) proof fn share_fits(total: u64, percent: u8)
+    ensures
+        total * percent <= u128::MAX,
+{
+    assert(total * percent <= u64::MAX * u8::MAX) by (nonlinear_arith)
+        requires
+            total <= u64::MAX,
+            percent <= u8::MAX,
+    ;
+}
+
+/// The contracts on plain numbers, so that a slip in one shows here.
+proof fn decision_examples() {
+    assert(replay_post(5, 6, None, true));  // the batch after the checkpoint is the first
+    assert(replay_post(5, 7, None, false));  // batch 6 is in neither
+    assert(replay_post(5, 1, Some(5), true));  // the log ends with the checkpoint
+    assert(replay_post(5, 1, Some(4), false));  // the log ends before it
+    assert(due_post(50, 100, 50, true));
+    assert(due_post(49, 100, 50, false));
+    assert(due_post(u64::MAX, u64::MAX, 100, true));
+}
+
+// The checks of `open`, with the meta it reads from the device: if its contract allowed a start of 0, Verus
+// would refuse the calls of `replay_reaches`.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn meta_then_replay(m: &[u8], last: Lsn) -> (r: Option<(Lsn, Position)>)
+    ensures
+        r matches Some((ckpt, start)) ==> start.lsn <= ckpt + 1 && ckpt <= last,
+{
+    let (ckpt, start) = super::decode_meta(m)?;
+    if !super::replay_reaches(ckpt, start.lsn, None) {
+        return None;
+    }
+    if !super::replay_reaches(ckpt, start.lsn, Some(last)) {
+        return None;
+    }
+    Some((ckpt, start))
+}
+
+// If one of the other decisions loses its contract, Verus refuses these calls.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn decisions_keep_their_contracts(free: u64, total: u64, percent: u8, checkpointed: Lsn, last: Lsn) -> (r: (
+    bool,
+    bool,
+    bool,
+))
+    requires
+        free <= total,
+    ensures
+        due_post(free, total, percent, r.0),
+        due_post((total - free) as u64, total, percent, r.1),
+        never_fits_post(checkpointed, last, r.2),
+{
+    (super::due(free, total, percent), super::log_due(free, total, percent), super::never_fits(checkpointed, last))
 }
 
 } // verus!
