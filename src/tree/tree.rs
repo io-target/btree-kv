@@ -93,7 +93,7 @@ impl Misses {
     fn note(&mut self, addr: u64, cache_pages: usize) -> Result<()> {
         self.pages.insert(addr);
         self.rounds += 1;
-        if self.pages.len() > cache_pages / 2 || self.rounds > 4 * cache_pages {
+        if self.pages.len() > cache_pages / 2 || self.rounds > cache_pages.saturating_mul(4) {
             return Err(Error::BatchTooLarge);
         }
         Ok(())
@@ -4005,6 +4005,17 @@ pub(crate) mod tests {
         let mut small = Batch::new();
         small.put(&key(0, 8), b"x").put(&key(5000, 8), b"y");
         assert_eq!(t.apply(&small), Ok(()));
+    }
+
+    #[test]
+    fn a_large_cache_limit_does_not_overflow_the_rounds_of_a_batch() {
+        let mut t = T(block_on(Tree::create(Rc::new(SimDevice::new(4096, 1 << 14, 0)), SMALL)).unwrap());
+        t.put(&key(0, 8), b"v").unwrap();
+        // four times the first is 0 in `usize`; the second is the limit while `Tree::check` runs
+        for cache_pages in [usize::MAX / 4 + 1, usize::MAX] {
+            let mut t = t.reopen_with(Config { cache_pages, ..SMALL });
+            assert_eq!(t.put(&key(0, 8), b"x"), Ok(()), "a cache of {cache_pages} pages");
+        }
     }
 
     #[test]
