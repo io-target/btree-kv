@@ -151,6 +151,7 @@ This file describes what is built. It grows with each commit.
   - [42.1 `Config::check`](#421-configcheck)
   - [42.2 `Layout::of`](#422-layoutof)
   - [42.3 The root slot and the bitmap pages](#423-the-root-slot-and-the-bitmap-pages)
+  - [42.4 The decisions of `Store`](#424-the-decisions-of-store)
 - [43. Verus: the batch, proved whole](#43-verus-the-batch-proved-whole)
 - [44. Verus: a proof of the room rule of the log](#44-verus-a-proof-of-the-room-rule-of-the-log)
 - [45. Verus: a proof of the unit check of the log](#45-verus-a-proof-of-the-unit-check-of-the-log)
@@ -3621,6 +3622,35 @@ of `Slot`.
 Test: without `meta_len > MAX_META` in `Slot::decode`, Verus says
 `precondition not satisfied` at the slice of the meta; without
 `height == 0`, `postcondition not satisfied`.
+
+### 42.4 The decisions of `Store`
+
+Verus does not read `Store`: its calls are async, or borrow a `RefCell`.
+So three of its decisions are functions on plain numbers, beside
+`decode_meta` in `src/kv.rs`. The contracts are in `src/kv/proof.rs`.
+
+| Decision | Function | Proved |
+|---|---|---|
+| A checkpoint is due | `due`, for dirty pages and, through `log_due`, for the log | `true` exactly when `used * 100 >= total * percent`. No overflow, for any numbers |
+| The replay reaches the checkpoint | `replay_reaches`, before and after `open` reads the log | `true` exactly when the replay starts at most one batch after the checkpoint, and the log, once it is read, does not end before it |
+| The record can never fit | `never_fits`, when the log is full | `true` exactly when the checkpoint covers the last batch |
+
+What the callers must keep:
+
+| Asked of the caller | Why it holds |
+|---|---|
+| `replay_reaches`: the start is 1 or more, so that `start - 1` cannot wrap | `decode_meta` refuses the LSN 0. `meta_then_replay` in the proof file makes the calls of `open` in their order, and Verus checks them |
+| `log_due`: no more blocks are free than the log has | `Wal::free_blocks` takes the used blocks from the blocks of the ring, and the ring has `log_blocks` blocks. Verus does not check this caller |
+
+The products of `due` are `u128`, because `cache_pages` has no upper
+limit. Verus needs one hint in its body for them. Not proved: that `Store`
+calls the functions at the right place, with the right numbers. The tests
+of `kv` check that, but for one side of `never_fits`: no test has a commit
+that fails with `LogFull`.
+
+Test: a wrong body is refused. With `<` for `<=` in `replay_reaches`, `>`
+for `>=` in `due`, or no check of LSN 0 in `decode_meta`, Verus says
+`postcondition not satisfied`.
 
 ## 43. Verus: the batch, proved whole
 

@@ -34,7 +34,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::time::Duration;
-#[cfg(verus_only)]
+#[cfg(feature = "verify")]
 use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
@@ -407,6 +407,39 @@ fn decode_meta(m: &[u8]) -> Option<(Lsn, Position)> {
     Some((u64_at(m, 0), pos))
 }
 
+/// True if the replay leaves no gap after batch `ckpt`, the last one that the checkpoint holds: it starts at `start`,
+/// at most one batch later, and the log ends at `last`, not before `ckpt`. `last` is `None` until the log is read.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::replay_pre(start) ensures proof::replay_post(ckpt, start, last, r)))]
+fn replay_reaches(ckpt: Lsn, start: Lsn, last: Option<Lsn>) -> bool {
+    start - 1 <= ckpt
+        && match last {
+            Some(last) => ckpt <= last,
+            None => true,
+        }
+}
+
+/// True if a record that finds the log full can never fit: the checkpoint covers the last batch, so another
+/// checkpoint would release nothing.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::never_fits_post(checkpointed, last, r)))]
+fn never_fits(checkpointed: Lsn, last: Lsn) -> bool {
+    checkpointed == last
+}
+
+/// True if `used` is `percent` of `total`, or more: a checkpoint is due.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::due_post(used, total, percent, r)))]
+fn due(used: u64, total: u64, percent: u8) -> bool {
+    #[cfg(feature = "verify")]
+    proof!(proof::share_fits(total, percent));
+    // `Config::cache_pages` has no upper limit: in `u64`, its product can overflow
+    u128::from(used) * 100 >= u128::from(total) * u128::from(percent)
+}
+
+/// [`due`] for a log ring with `free` of its `total` blocks free.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::log_pre(free, total) ensures proof::due_post((total - free) as u64, total, percent, r)))]
+fn log_due(free: u64, total: u64, percent: u8) -> bool {
+    due(total - free, total, percent)
+}
+
 /// Counters of a store since it was opened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -554,7 +587,7 @@ impl<D: Device + Clone> Store<D> {
             return Err(Error::NotAStore("the checkpoint does not say where the log starts"));
         };
         // the batches between would be in neither the tree nor the replay
-        if start.lsn - 1 > ckpt {
+        if !replay_reaches(ckpt, start.lsn, None) {
             return Err(Error::Corrupt(format!(
                 "the checkpoint holds batch {ckpt}, but replay starts at {}",
                 start.lsn
@@ -580,7 +613,7 @@ impl<D: Device + Clone> Store<D> {
             )));
         }
         // new batches would get LSNs the checkpoint claims to hold, and the next open would skip them
-        if ckpt > wal.last_lsn() {
+        if !replay_reaches(ckpt, start.lsn, Some(wal.last_lsn())) {
             return Err(Error::Corrupt(format!(
                 "the checkpoint holds batch {ckpt}, but the log ends at {}",
                 wal.last_lsn()
@@ -663,8 +696,7 @@ impl<D: Device + Clone> Store<D> {
             }
             match self.wal.check_room(len) {
                 Ok(()) => {}
-                // nothing to release: the record can never fit
-                Err(crate::wal::Error::Full) if self.checkpointed.get() == self.wal.last_lsn() => {
+                Err(crate::wal::Error::Full) if never_fits(self.checkpointed.get(), self.wal.last_lsn()) => {
                     return Err(Error::LogFull);
                 }
                 Err(crate::wal::Error::Full) => self.checkpoint().await?,
@@ -796,10 +828,16 @@ impl<D: Device + Clone> Store<D> {
     /// True when a checkpoint is worth making now: the share of the log in use, or the share of the cache that is
     /// dirty, reached what [`Config`] says.
     fn wants_checkpoint(&self) -> bool {
-        let log_used = self.cfg.log_blocks - self.wal.free_blocks();
-        let log_due = log_used * 100 >= self.cfg.log_blocks * u64::from(self.cfg.checkpoint_log_percent);
-        let dirty_due =
-            self.tree.dirty_pages() * 100 >= self.cfg.cache_pages * usize::from(self.cfg.checkpoint_dirty_percent);
+        let log_due = log_due(
+            self.wal.free_blocks(),
+            self.cfg.log_blocks,
+            self.cfg.checkpoint_log_percent,
+        );
+        let dirty_due = due(
+            self.tree.dirty_pages() as u64,
+            self.cfg.cache_pages as u64,
+            self.cfg.checkpoint_dirty_percent,
+        );
         self.wal.last_lsn() > self.checkpointed.get() && (log_due || dirty_due)
     }
 
