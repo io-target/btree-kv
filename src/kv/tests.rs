@@ -1258,7 +1258,12 @@ fn a_checkpoint_ahead_of_the_log_is_refused() {
     block_on(s.tree.checkpoint(&encode_meta(4, Position::START))).unwrap();
     drop(s);
     let r = block_on(Store::open(d, CFG, |_, _| panic!("nothing to replay")));
-    assert!(matches!(r, Err(Error::Corrupt(_))));
+    assert_eq!(
+        r.err(),
+        Some(Error::Corrupt(
+            "the checkpoint holds batch 4, but the log ends at 3".into()
+        ))
+    );
 }
 
 #[test]
@@ -1286,7 +1291,12 @@ fn a_checkpoint_that_starts_the_log_after_its_next_batch_is_refused() {
     block_on(s.tree.checkpoint(&encode_meta(1, late))).unwrap();
     drop(s);
     let r = block_on(Store::open(d, CFG, |_, _| {}));
-    assert!(matches!(r, Err(Error::Corrupt(_))));
+    assert_eq!(
+        r.err(),
+        Some(Error::Corrupt(
+            "the checkpoint holds batch 1, but replay starts at 3".into()
+        ))
+    );
 }
 
 // ---------------------------------------------------------------- a device with a volatile cache
