@@ -3684,8 +3684,9 @@ Test: a wrong body and a weaker contract are refused.
 
 A commit is applied only if it can be logged, and `check_room` decides
 that (section 9.5). The proof covers `State::needed` and
-`State::check_room`, the two helpers they call, and the methods of `State`
-that change the ring or the waiting groups.
+`State::check_room`, the two helpers they call, the methods of `State`
+that change the ring or the waiting groups, the one that ends a write, and
+the getters that compute.
 
 | Proved | |
 |---|---|
@@ -3729,6 +3730,10 @@ for the unit.
 | `State::push` | Its unit is the last one in the ring, and `used` counts its blocks. The head has moved before, so its callers prove the chain |
 | `State::release` | It keeps `state_ok`, `used` does not grow, and it stops as said above |
 | `State::position_after` | It changes nothing, and gives the place said above |
+| `State::end_write` | It keeps `state_ok`. `durable` changes only on success, and then to the last LSN of the unit. A failure is kept in `failed`. No write runs any more, and nothing else changes |
+| `State::free_blocks` | The blocks of the ring less those of its units. `state_ok` makes sure that this does not wrap |
+| `State::total_blocks` | The blocks of the units, added up: what `free_blocks` compares `used` with in a debug build. So that check never fails |
+| `State::bytes_written`, `last_lsn` | `written` times the block size, and `next_lsn - 1`. `state_ok` makes sure that `next_lsn` is 1 or more |
 | `Shape::of` | The sizes are `shape_ok`: blocks of 512 bytes or more, at most 64 in a unit |
 
 `append` asks `check_room` first and has no other way to fail. So after an
@@ -3741,12 +3746,12 @@ Verus: they hold the `RefCell` and a generic device.
 | The functions, as they ship, each with one attribute line, and one on the constants `HDR` and `MAX_UNIT_BLOCKS` | `src/wal/ring.rs` |
 | One attribute line on `Position`, so that the proof can say what `==` means there. Verus checks the derived `eq` against that | `src/wal.rs` |
 | The contracts, the lemmas, and what Verus must know of the types | `src/wal/ring/proof.rs` |
-| One line on the loops of `needed`, `position_after` and `release`, which names the invariant | `src/wal/ring.rs`, behind `cfg(verus_only)`, as in section 43 |
+| One line on the loops of `needed`, `total_blocks`, `position_after` and `release`, which names the invariant | `src/wal/ring.rs`, behind `cfg(verus_only)`, as in section 43 |
 | One line that calls a lemma in `Shape::of`, `push`, `append`, `next_group` and `release`: a sum over a queue needs an induction | `src/wal/ring.rs`, behind `cfg(feature = "verify")` |
 
 Every function in `src/wal/ring.rs` has a contract, and `tests/proved.rs`
-keeps it so. `Wal`, in `src/wal.rs`, calls them, and itself sets only
-`writing`, `durable` and `failed`.
+keeps it so. `Wal`, in `src/wal.rs`, calls them, and itself sets no field
+of `State`.
 
 What the proof trusts, besides what section 42 lists:
 
@@ -3766,7 +3771,9 @@ does not check them:
 | `State::replayed`: the unit is one that `check_unit` returned for the head | `open` calls the two in this order |
 | `State::append`: `check_room` was `Ok` for this record on this state | `Wal::append` calls the two with no `.await` between them |
 | `next_group`, then `put_pad` if it says so, then `put_unit`, with a group waiting and buffers of one block and of the blocks of the unit | `Wal::next_unit` does this with no `.await` between them. `durable` calls it only for a record that is not durable while no write is in flight, and relies on the device to give buffers of the length asked for |
-| An LSN is left for each record, and `written` does not overflow | A checkpoint refuses an LSN above 2^63 (section 48), and no device lives for 2^64 blocks |
+| An LSN is left for each record, and `written` does not overflow, nor does the same in bytes | A checkpoint refuses an LSN above 2^63 (section 48), and `written` counts from `open` on: no run writes 2^64 bytes to its log |
+| `end_write`: the unit is the one whose write ended | `Wal::durable` passes the unit that `next_unit` gave it |
+| `free_blocks`, `last_lsn`: `state_ok` holds | The steps above keep it, and no borrow of the state ends between `next_group` and `put_unit` |
 | No other code changes the ring or the groups | The other fields, `durable`, `writing`, `failed` and `written`, are not in `state_ok` |
 
 A checkpoint calls `position_after`, writes its root slot, and then calls
@@ -3789,16 +3796,17 @@ device are not in it, because a unit in memory does not keep its own.
 
 The functions `a_replay_keeps_state_ok`, `an_append_keeps_state_ok`,
 `a_write_keeps_state_ok` and `a_release_keeps_state_ok` in the proof file
-call the methods in these orders, and `a_position_skips_no_record` calls
-`position_after`. The test
+call the methods in these orders, `a_position_skips_no_record` calls
+`position_after`, and two more call `end_write` and the getters. The test
 `the_worst_case_always_fits_into_the_ring` looks at the same state after
 random steps of a whole log.
 
 Test: a wrong body is refused, as in section 42: a pad one block larger,
 a `release` that leaves `used` as it is, or an `append` that does not count
-the bytes. So is a `position_after` with `>=` for `>` or that always gives the
-head, and a `release` that never stops, stops at once, or compares only the
-block.
+the bytes. So is an `end_write` that moves `durable` after a failure or drops
+the failure, and a `free_blocks` that is one off. So is a
+`position_after` with `>=` for `>` or that always gives the head, and a
+`release` that never stops, stops at once, or compares only the block.
 
 ## 45. Verus: a proof of the unit check of the log
 
