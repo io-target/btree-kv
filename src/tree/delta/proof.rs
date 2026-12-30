@@ -1,11 +1,14 @@
 //! What Verus proves about the leaf deltas. The decoders of a delta page, [`entries`](super::entries) and the
 //! functions it calls: no content of a page makes them panic, and what they return lies inside the input.
 //! [`apply`](super::apply): it returns for any list of changes, and on `Ok` the leaf is valid and its map is the old
-//! one with the changes applied. Only the feature `verify` compiles this file.
+//! one with the changes applied. The writers of a delta page, [`start`](super::start), [`append`](super::append) and
+//! [`seal`](super::seal): the page they make is accepted by `entries` under the name `seal` gave it, with the same
+//! entries in the same order. Only the feature `verify` compiles this file.
 
 use vstd::prelude::*;
 
 use super::Entry;
+use crate::tree::page::ChildRef;
 // stable Rust, which only checks that this file compiles, does not see the spec functions of another file
 #[cfg(verus_only)]
 use crate::tree::meta::proof::{sealed, u32_in, u64_in};
@@ -110,6 +113,26 @@ pub open(super) spec fn entries_ok(p: Seq<u8>, out: Seq<Entry>) -> bool {
     forall|i: int| 0 <= i < out.len() ==> inside(#[trigger] out[i].changes@, p) && whole_changes(out[i].changes@)
 }
 
+/// The entry `e` is stored in `p` from `a` to `b`, as `entries` reads it, below the `used` bytes of the page.
+pub open(super) spec fn stored(p: &[u8], used: usize, a: int, b: int, e: Entry) -> bool {
+    &&& super::HDR <= a && b == a + super::ENTRY_HDR + e.changes.len() && b <= used
+    &&& e.base == ChildRef { addr: u64_in(p, a), crc: u32_in(p, a + 8) }
+    &&& e.checkpoint == u64_in(p, a + 12)
+    &&& (u32_in(p, a + 20) & !super::RESTART) as int == e.changes.len()
+    &&& e.restart == (u32_in(p, a + 20) & super::RESTART != 0)
+    &&& e.changes@ =~= p@.subrange(a + super::ENTRY_HDR, b)
+}
+
+/// The invariant of a delta page that is being written: `p`, with `used` bytes in use, holds the entries `es` in
+/// this order, and entry `i` lies from `ats[i]` to `ats[i + 1]`. The page is at most 2^31 bytes long, so no length
+/// in it reaches the restart bit.
+pub open(super) spec fn holds(p: &[u8], used: usize, es: Seq<Entry>, ats: Seq<int>) -> bool {
+    &&& open_page(p, used)
+    &&& u32_in(p, 16) == es.len()
+    &&& ats.len() == es.len() + 1 && ats[0] == super::HDR && ats[es.len() as int] == used
+    &&& forall|i: int| 0 <= i < es.len() ==> stored(p, used, ats[i], ats[i + 1], #[trigger] es[i])
+}
+
 /// What `append` needs, and what `start` and `append` leave: `used` lies in the page, and every entry that the page
 /// counts took at least its header.
 pub open(super) spec fn open_page(p: &[u8], used: usize) -> bool {
@@ -164,19 +187,56 @@ pub open(super) spec fn seal_post(before: &[u8], after: &[u8], addr: u64, used: 
     &&& sealed(after) && r == u32_in(after, 0)
 }
 
-/// The contract of `entries`.
-pub open(super) spec fn entries_post(p: &[u8], r: Option<Vec<Entry>>) -> bool {
-    r matches Some(out) ==> entries_ok(p@, out@)
+/// `p` is the sealed delta page that `named` names, and it holds the entries `es`.
+pub open(super) spec fn named_page(p: &[u8], named: ChildRef, es: Seq<Entry>, ats: Seq<int>) -> bool {
+    &&& holds(p, u32_in(p, 20) as usize, es, ats)
+    &&& sealed(p) && u32_in(p, 0) == named.crc && u32_in(p, 4) == super::MAGIC && u64_in(p, 8) == named.addr
 }
 
-/// What holds between two entries in `entries`: `at` is where the next one begins.
-pub open(super) spec fn entries_inv(p: &[u8], used: usize, at: usize, out: Seq<Entry>) -> bool {
-    super::HDR <= at <= used <= p.len() && entries_ok(p@, out)
+/// The changes of every entry are whole changes.
+pub open(super) spec fn all_whole(es: Seq<Entry>) -> bool {
+    forall|i: int| 0 <= i < es.len() ==> whole_changes((#[trigger] es[i]).changes@)
 }
 
-/// What holds in the inner loop of `entries`: `changes` is whole changes exactly when `rest`, not yet read, is.
-pub open(super) spec fn changes_inv(changes: Seq<u8>, rest: Seq<u8>) -> bool {
-    whole_changes(changes) == whole_changes(rest)
+/// The two entries say the same.
+pub open(super) spec fn same_entry(a: Entry, b: Entry) -> bool {
+    a.base == b.base && a.checkpoint == b.checkpoint && a.restart == b.restart && a.changes@ == b.changes@
+}
+
+/// The first `n` entries of `out` are those of `es`.
+pub open(super) spec fn agree(out: Seq<Entry>, es: Seq<Entry>, n: int) -> bool {
+    forall|i: int| 0 <= i < n ==> same_entry(#[trigger] out[i], es[i])
+}
+
+/// `out` is the entries `es`, in the same order.
+pub open(super) spec fn same(out: Seq<Entry>, es: Seq<Entry>) -> bool {
+    out.len() == es.len() && agree(out, es, es.len() as int)
+}
+
+/// The contract of `entries`. What it returns lies in the page and is whole changes. And the page that the writers
+/// made is accepted under the name `seal` gave it, with its entries in their order, if their changes are whole.
+pub open(super) spec fn entries_post(p: &[u8], named: ChildRef, r: Option<Vec<Entry>>) -> bool {
+    &&& r matches Some(out) ==> entries_ok(p@, out@)
+    &&& forall|es: Seq<Entry>, ats: Seq<int>| #[trigger]
+        named_page(p, named, es, ats) && all_whole(es) ==> (r matches Some(out) && same(out@, es))
+}
+
+/// What holds between two entries in `entries`: `at` is where the next one begins, and `n` are read. If the page
+/// holds the entries `es`, the ones read are its first `n`, and the next one begins at `at`.
+pub open(super) spec fn entries_inv(p: &[u8], used: usize, at: usize, out: Seq<Entry>, n: int) -> bool {
+    &&& super::HDR <= at <= used <= p.len() && used == u32_in(p, 20) as usize
+    &&& entries_ok(p@, out) && out.len() == n
+    &&& forall|es: Seq<Entry>, ats: Seq<int>| #[trigger]
+        holds(p, used, es, ats) && all_whole(es) ==> {
+            &&& n <= es.len() && at == ats[n] && agree(out, es, n)
+            &&& n < es.len() ==> stored(p, used, ats[n], ats[n + 1], es[n])
+        }
+}
+
+/// What holds in the inner loop of `entries`: `changes` is whole changes exactly when `rest`, not yet read, is. And
+/// if they are not, `entries` may refuse the page.
+pub open(super) spec fn changes_inv(p: &[u8], named: ChildRef, changes: Seq<u8>, rest: Seq<u8>) -> bool {
+    whole_changes(changes) == whole_changes(rest) && (!whole_changes(changes) ==> entries_post(p, named, None))
 }
 
 /// A change of `s` names the key `k`: a put or a delete.
@@ -467,9 +527,110 @@ fn entries_keeps_its_contract(p: &[u8], named: crate::tree::page::ChildRef) -> (
     requires
         has_header(p),
     ensures
-        entries_post(p, r),
+        entries_post(p, named, r),
 {
     super::entries(p, named)
+}
+
+/// What `append` writes as the length is what `entries` reads.
+proof fn len_word_reads(n: u32, restart: bool)
+    requires
+        n < super::RESTART,
+    ensures
+        ({
+            let w = n | if restart { super::RESTART } else { 0u32 };
+            w & !super::RESTART == n && (w & super::RESTART != 0) == restart
+        }),
+{
+    assert(1u32 << 31 == 0x8000_0000u32) by (bit_vector);
+    let flag = if restart { 0x8000_0000u32 } else { 0u32 };
+    assert((n | flag) & !0x8000_0000u32 == n && ((n | flag) & 0x8000_0000u32 != 0) == restart) by (bit_vector)
+        requires
+            n < 0x8000_0000u32,
+            flag == if restart { 0x8000_0000u32 } else { 0u32 },
+    ;
+}
+
+/// An `append` that returned `true` keeps the invariant, with the entry at the end.
+proof fn appended(before: &[u8], p: &[u8], used: usize, now: usize, e: Entry, es: Seq<Entry>, ats: Seq<int>)
+    requires
+        holds(before, used, es, ats),
+        append_post(before, p, used, now, e, true),
+    ensures
+        holds(p, now, es.push(e), ats.push(now as int)),
+{
+    let (es2, ats2) = (es.push(e), ats.push(now as int));
+    len_word_reads(e.changes.len() as u32, e.restart);
+    assert forall|i: int| 0 <= i < es2.len() implies stored(p, now, ats2[i], ats2[i + 1], #[trigger] es2[i]) by {
+        if i < es.len() {
+            assert(stored(before, used, ats[i], ats[i + 1], es[i]));
+            assert(p@.subrange(ats[i] + super::ENTRY_HDR, ats[i + 1]) =~= before@.subrange(
+                ats[i] + super::ENTRY_HDR,
+                ats[i + 1],
+            ));
+        }
+    }
+}
+
+/// A `seal` of a page with the invariant gives the page that `entries` takes under the name of `seal`.
+proof fn sealed_page(before: &[u8], p: &[u8], addr: u64, used: usize, crc: u32, es: Seq<Entry>, ats: Seq<int>)
+    requires
+        holds(before, used, es, ats),
+        seal_post(before, p, addr, used, crc),
+    ensures
+        named_page(p, ChildRef { addr, crc }, es, ats),
+{
+    assert forall|i: int| 0 <= i < es.len() implies stored(p, used, ats[i], ats[i + 1], #[trigger] es[i]) by {
+        assert(stored(before, used, ats[i], ats[i + 1], es[i]));
+        assert(p@.subrange(ats[i] + super::ENTRY_HDR, ats[i + 1]) =~= before@.subrange(
+            ats[i] + super::ENTRY_HDR,
+            ats[i + 1],
+        ));
+    }
+}
+
+/// The round trip. A page made by `start`, the appends of `list` up to the first that does not fit, and `seal` at
+/// `addr` is accepted by `entries` under the address and the checksum of `seal`, and `entries` gives the same
+/// entries in the same order. The first number returned is how many were appended: all, or the next one does not fit.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_delta_page_round_trips<'a>(p: &'a mut [u8], addr: u64, list: &[Entry<'_>]) -> (r: (usize, Option<Vec<Entry<'a>>>))
+    requires
+        super::HDR <= old(p).len() <= super::RESTART,
+        all_whole(list@),
+    ensures
+        r.0 <= list.len(),
+        r.0 < list.len() ==> u32_in(final(p), 20) + super::ENTRY_HDR + list[r.0 as int].changes.len() > old(p).len(),
+        (r.1 matches Some(out) && same(out@, list@.take(r.0 as int))),
+{
+    let mut used = super::start(p);
+    let ghost ats = seq![super::HDR as int];
+    let mut taken = 0;
+    while taken < list.len()
+        invariant
+            taken <= list.len(),
+            p.len() == old(p).len(),
+            holds(p, used, list@.take(taken as int), ats),
+        ensures
+            taken < list.len() ==> used + super::ENTRY_HDR + list[taken as int].changes.len() > p.len(),
+        decreases list.len() - taken,
+    {
+        let ghost (p1, used1): (&[u8], usize) = (&*p, used);
+        if !super::append(p, &mut used, list[taken]) {
+            break ;
+        }
+        proof {
+            appended(p1, p, used1, used, list[taken as int], list@.take(taken as int), ats);
+            assert(list@.take(taken as int).push(list[taken as int]) =~= list@.take(taken + 1));
+            ats = ats.push(used as int);
+        }
+        taken += 1;
+    }
+    let ghost p2: &[u8] = &*p;
+    let crc = super::seal(p, addr, used);
+    proof {
+        sealed_page(p2, p, addr, used, crc, list@.take(taken as int), ats);
+    }
+    (taken, super::entries(p, ChildRef { addr, crc }))
 }
 
 } // verus!

@@ -204,7 +204,7 @@ pub(crate) fn seal(p: &mut [u8], addr: u64, used: usize) -> u32 {
 }
 
 /// The entries of the delta page that `named` names. `None`: the bytes are not that page, or it is damaged.
-#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures proof::entries_post(p, r)))]
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures proof::entries_post(p, named, r)))]
 pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
     let used = u32_at(p, 20) as usize;
     let ours = u32_at(p, 0) == crc32c(0, &p[4..]) && u32_at(p, 0) == named.crc && u32_at(p, 4) == MAGIC;
@@ -213,7 +213,7 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
     }
     let mut out = Vec::new();
     let mut at = HDR;
-    #[cfg_attr(verus_only, verus_spec(invariant proof::entries_inv(p, used, at, out@)))]
+    #[cfg_attr(verus_only, verus_spec(it => invariant proof::entries_inv(p, used, at, out@, it.index@)))]
     for _ in 0..u32_at(p, 16) {
         if used - at < ENTRY_HDR {
             return None;
@@ -227,7 +227,7 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
         let changes = &p[at + ENTRY_HDR..end];
         // every change must parse: applying an entry later must not meet damaged bytes
         let mut rest = changes;
-        #[cfg_attr(verus_only, verus_spec(invariant proof::changes_inv(changes@, rest@), decreases rest.len()))]
+        #[cfg_attr(verus_only, verus_spec(invariant proof::changes_inv(p, named, changes@, rest@), decreases rest.len()))]
         while !rest.is_empty() {
             next_change(&mut rest)?;
         }
