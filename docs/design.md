@@ -5199,7 +5199,7 @@ contract yet:
 
 | Asked | Why it holds |
 |---|---|
-| `frame`, `buf`: the invariant of the cache (section 63) | Every function of `Cache` with a contract keeps it. The clock and the steps of `Core` have none yet |
+| `frame`, `buf`: the invariant of the cache (section 63) | Every function of `Cache` keeps it, `frame_mut` and `pair_mut` if the caller does its part. The steps of `Core` have no contract yet |
 | `frame`, `buf`: frame `f` holds a page | The index or the `expect` in `frame` stops the program otherwise |
 | `buf`: its buffer is not out for a device write | An `expect` in `buf` stops the program otherwise |
 | `check_entry`: a page has at least `MIN_PAGE` bytes | `Core::with` calls `blocks_per_page`, which refuses a smaller one |
@@ -5414,7 +5414,8 @@ says it for all of them:
 | The map and the frames agree | An address maps to frame `f` exactly if frame `f` holds the page of that address. So there is one frame per address |
 | The count | `dirty` is the number of frames with the dirty mark |
 | The free list | It holds exactly the empty places, each once |
-| For the proof | `vstd` can speak of the map, and there are fewer than `u32::MAX` places, since a frame number is a `u32` |
+| The clock | The hand is at a place, or 0. No page has an install number above `installs` |
+| For the proof | `vstd` can speak of the map, and there are fewer than `i32::MAX` places: a frame number is a `u32`, and the clock counts to twice the number of places, in a `usize` that Verus takes as 32 or 64 bits |
 
 With it, "frame `f` holds a page" follows from a lookup. The function
 `a_lookup_gives_a_frame` in the proof file looks an address up and calls
@@ -5428,13 +5429,25 @@ With it, "frame `f` holds a page" follows from a lookup. The function
 | `state_of` | `Absent` exactly if no frame holds the page of the address; `Ready` or `Busy` by the buffer of that frame |
 | `dirty_pages` | The number of dirty frames. Its `debug_assert` holds |
 | `next_install` | The next number, and nothing else changes |
-| `frame_mut`, `pair_mut` | Only the frames that were lent change. The invariant holds again if the caller left the address and the dirty mark as they were |
+| `frame_mut`, `pair_mut` | Only the frames that were lent change. The invariant holds again if the caller left the address, the dirty mark and the install number as they were |
 | `buf_mut` | Only the buffer of the frame changes, so the invariant holds |
 | `take`, `evict` | The place is empty, the map has lost its address, and the invariant holds. Both `debug_assert`s of `evict` hold |
 | `add_frame` | The frame is in a place that was empty or is new, the map has its address, and the invariant holds |
 | `set_dirty`, `readdress` | Only the mark, or only the address, of that frame changes, and the invariant holds |
+| `evict_one` | It does not panic, also for an empty cache. `true` exactly if a page left; that page was clean and its buffer was not out. The invariant holds |
+| `make_room` | It ends and does not panic. Each page that left was clean and its buffer was not out; every other frame is as it was. The invariant holds |
 
-Six bodies changed first, in commits with no Verus in them:
+Nothing is said about which page leaves, or that one leaves when one can.
+That depends on the "used lately" bit, a `Cell`, of whose value the proofs
+know nothing. Why the arithmetic of the clock is right:
+
+| Step | Why |
+|---|---|
+| `(hand + 1) % n` | The loop runs only if there is a place, so `n` is not 0. The result is a place again |
+| `2 * n` | There are fewer than `i32::MAX` places |
+| `installs - at` | `at` is the number of an earlier install |
+
+Some bodies changed first, in commits with no Verus in them:
 
 | Function | Change | Why |
 |---|---|---|
@@ -5442,6 +5455,7 @@ Six bodies changed first, in commits with no Verus in them:
 | `pair_mut` | `split_at_mut`; it gives the two frames | Verus does not support `get_disjoint_mut` |
 | `take`, `add_frame`, `set_dirty` | `dirty as usize` | `vstd` says nothing of the result of `usize::from(bool)` |
 | `dirty_pages` | A loop in `count_dirty` | Verus does not support `flatten` |
+| `evict_one` | `matches!` in place of `is_some_and` | Verus checks a closure on its own, where nothing says that `installs - at` does not go below zero |
 
 | Part | Where |
 |---|---|
@@ -5449,24 +5463,26 @@ Six bodies changed first, in commits with no Verus in them:
 | The invariant, the contracts and the lemmas | `src/tree/core/cache/proof.rs` |
 | Trusted, new: `mem::replace` gives the old value back and leaves the new one | `src/tree/trusted.rs` |
 | Trusted, new: the hasher of the maps by address is a valid one (`addr_hasher_is_valid`) | `src/tree/trusted.rs` |
+| Trusted, new: `Cell::replace` returns. Nothing is said of the value | `src/tree/trusted.rs` |
 
 What the caller must keep. Verus does not check it, because no caller has a
 contract yet:
 
 | Asked | Why it holds |
 |---|---|
-| The invariant | The functions above keep it. `Core` writes neither the address nor the dirty mark of a frame through `frame_mut` |
+| The invariant | The functions above keep it. `Core` writes neither the address, the dirty mark nor the install number of a frame through `frame_mut` |
 | `frame_mut`, `buf_mut`, `take`, `evict`, `set_dirty`, `readdress`: the frame holds a page | An index or an `expect` stops the program otherwise |
 | `buf_mut`: its buffer is not out for a device write | An `expect` stops the program otherwise |
 | `pair_mut`: two different frames, and both hold a page | The same |
-| `evict`: the page is clean | `evict_one` looks at the mark. Only a debug build checks it |
+| `evict`: the page is clean | `evict_one` looks at the mark, and that is proved. No other shipped function calls it |
 | `add_frame`: no frame holds the address yet | `install` looks it up first; `new_page` has the address from the bitmap |
-| `add_frame`: a free place, or fewer than `u32::MAX - 1` places | Nothing checks it. That many pages do not fit into memory |
+| `add_frame`: a free place, or fewer than `i32::MAX - 1` places | Nothing checks it. It is 8 TiB of pages or more |
+| `add_frame`: the install number of the frame, if it has one, is not above `installs` | `install` has it from `next_install`; `new_page` gives none |
 | `readdress`: no other frame holds the new address | `touch` has it from the bitmap; `settle` goes back to the address of the version on the device, which was not free |
 | `next_install`: fewer than `u64::MAX` installs | Nothing checks it. No run lasts that long |
+| `make_room`: the evictions so far and the pages in memory add up to less than `u64::MAX` | The same |
 
-Not proved: the clock (`make_room`, `evict_one`), and that `Core` keeps what
-the table asks.
+Not proved: that `Core` keeps what the table asks.
 
 Test: a wrong body and a wrong contract are refused.
 
@@ -5487,4 +5503,13 @@ Test: a wrong body and a wrong contract are refused.
 | `readdress` does not put the new address into the map | `postcondition not satisfied` |
 | `state_of` says `Ready` for a page whose buffer is out | `postcondition not satisfied` |
 | `count_dirty` counts the clean frames | `invariant not satisfied at end of loop body` |
+| `evict_one` does not look at the dirty mark | `precondition not satisfied`, at `evict` |
+| `evict_one` does not look at the buffer; it says `true` and evicts nothing; it says `false` after an eviction | `postcondition not satisfied`, for each |
+| The hand moves on without the modulo | `loop invariant not satisfied` |
+| The hand moves once before the loop, also in an empty cache | `possible division by zero` |
+| `at - installs` | `possible arithmetic underflow/overflow` |
+| `make_room` changes the limit | `postcondition not satisfied` |
+| The contract of `evict_one` does not say that the page was clean | `invariant not satisfied at end of loop body`, in `make_room` |
+| `add_frame` does not ask for an install number that was given | `postcondition not satisfied`, in the lemma `added` |
+| The contract of `frame_mut` does not ask the caller to leave the install number alone | `assertion failed`, in `lending` and `lending_two` |
 | A lemma that ends with `false`, from what is trusted of the map | `postcondition not satisfied` |
