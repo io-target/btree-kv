@@ -159,6 +159,7 @@ pub(crate) struct Entry<'a> {
 /// Start a delta page in `p`. Returns the number of bytes in use.
 pub(crate) fn start(p: &mut [u8]) -> usize {
     p.fill(0);
+    put_u32(p, 16, 0); // no entries yet
     HDR
 }
 
@@ -397,8 +398,9 @@ mod tests {
 
     #[test]
     fn a_delta_page_gives_back_its_entries_only_as_the_page_that_was_named() {
-        let mut p = vec![0; PSZ];
+        let mut p = vec![0xff; PSZ];
         let mut used = start(&mut p);
+        assert_eq!(p, [0; PSZ]);
         let (mut a, mut b) = (Vec::new(), Vec::new());
         push_put(&mut a, b"k", b"v");
         push_del(&mut b, b"gone");
