@@ -148,6 +148,54 @@ fn each_function_is_in_one_state() {
     }
 }
 
+#[test]
+fn a_function_has_an_owner_and_lines_of_code() {
+    let text = r#"
+impl<D: Device<Buf = Vec<u8>>> fmt::Display for a::Slice<'_, D> {
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::pre(p) ensures proof::post(p, r)))]
+    fn long(
+        &self,
+    ) -> u32 {
+        // a comment
+
+        #[cfg(feature = "verify")]
+        proof!(
+            proof::lemma()
+        );
+        #[cfg_attr(verus_only, verus_spec(invariant proof::inv(p)))]
+        while self.goes_on() {
+        }
+        1
+    }
+
+    fn short(&self) {}
+}
+#[cfg_attr(feature = "verify", verus_spec(requires proof::ensures_nothing(p)))]
+fn free() {
+    1;
+}
+pub(crate) trait Clock: Clone {
+    fn now(&self) -> u64;
+}
+unsafe impl Plain {
+    fn f() {}
+}
+"#;
+    let functions = contracts::functions("", text);
+    let got: Vec<_> = functions
+        .iter()
+        .map(|f| (f.owner.as_deref(), &f.name[..], f.lines, f.ensures))
+        .collect();
+    let expected = [
+        (Some("Slice"), "long", 7, true),
+        (Some("Slice"), "short", 1, false),
+        (None, "free", 3, false),
+        (Some("Clock"), "now", 1, false),
+        (Some("Plain"), "f", 1, false),
+    ];
+    assert_eq!(got, expected);
+}
+
 /// An entry for a function that is gone, or that has a contract by now, is out of date.
 #[test]
 fn the_list_of_what_verus_cannot_read_names_what_is_there() {

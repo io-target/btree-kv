@@ -2,7 +2,7 @@
 //! are replayed against them, what checks each rule of the project, and what the proofs trust. Run it with
 //! `scripts/coverage.sh`. It fails if the table of the rules, `docs/coverage.md`, names what is not there.
 //!
-//! It only reads files of the repository, so it needs neither Verus nor Java. What a function and a contract line are,
+//! It only reads files of the repository, and asks git for the commit, so it needs neither Verus nor Java. What a function and a contract line are,
 //! it takes from the parser of the gate, `tests/proved.rs`.
 
 #![forbid(unsafe_code)]
@@ -11,19 +11,54 @@
 mod contracts;
 
 use contracts::{Function, State, WHOLE, functions};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 const LAYERS: &[&str] = &["io", "wal", "tree", "kv", "uring"];
 
-/// The states of a function in the order of a bar: the class of its part, and its name.
-const STATES: [(&str, &str); 4] = [
-    ("contract", "with a contract"),
-    ("external", "marked external"),
-    ("unreadable", "that Verus cannot read today"),
-    ("none", "with no contract"),
+/// How strongly a function is proved, the strongest first: the letter in the bars, which is also the CSS class, the
+/// name, and the rule. The letters and colors are those of the page of librados-rs.
+const LEVELS: [(char, &str, &str); 5] = [
+    ('C', "Contract", "Verified, with an `ensures` in its contract"),
+    (
+        'S',
+        "Safe only",
+        "Verified, but nothing is promised about its result: its contract has only a `requires`",
+    ),
+    (
+        'T',
+        "Trusted",
+        "Has a contract that Verus believes and does not prove: `external` or `external_body`",
+    ),
+    (
+        'O',
+        "Outside Verus, open",
+        "No contract, or marked `external` without one: a possible gap",
+    ),
+    (
+        'E',
+        "Outside Verus, unreadable",
+        "Verus cannot read it today: an `async fn`, or an entry of `UNREADABLE` in `tests/contracts/mod.rs`",
+    ),
+];
+
+/// What the page cannot show.
+const LIMITS: [&str; 4] = [
+    "The levels are what the source declares. `scripts/verus.sh` and `scripts/tla.sh` are what proves and checks them.",
+    "A contract can be weak. No count shows that, and no test here pins a contract, so there is no level “Pinned” as \
+     in librados-rs.",
+    "Code that calls trusted code is not marked.",
+    "An `assume` or `admit` inside a proof, and a trait or type that a proof file declares to Verus, are not looked for.",
+];
+
+const COUNTING: [&str; 4] = [
+    "Lines are the lines of code of a function from its `fn` to its closing brace. Blank lines, comments, contracts and \
+     proofs are left out.",
+    "Test code is not counted, nor are the files of proofs.",
+    "A function that a trait declares without a body is counted.",
+    "A function in a macro is counted once, however often the macro is used.",
 ];
 
 const RULES: &str = "docs/coverage.md";
@@ -47,7 +82,7 @@ fn main() -> ExitCode {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = root.join("target/coverage.html");
     let _ = fs::remove_file(&out); // an old page must not pass for the new one if this run fails
-    let done = page(root).and_then(|html| {
+    let done = page(root, &commit(root)).and_then(|html| {
         fs::create_dir_all(root.join("target")).map_err(|e| e.to_string())?;
         fs::write(&out, html).map_err(|e| format!("{}: {e}", out.display()))
     });
@@ -71,24 +106,26 @@ struct Source {
 }
 
 /// The whole page, from the files below `root`.
-fn page(root: &Path) -> Result<String, String> {
-    let mut functions_view = String::new();
+fn page(root: &Path, commit: &str) -> Result<String, String> {
+    // the rows of the files, by their folder
+    let mut folders: BTreeMap<String, String> = BTreeMap::new();
     let mut models_view = String::new();
     let mut trusted_view = String::new();
-    let mut total = [0; 4];
+    let mut total = [(0, 0); LEVELS.len()];
     // for each column of `CHECKED`, what a row may name
     let mut known: [HashSet<String>; 4] = Default::default();
     for layer in LAYERS {
         let sources = sources_of(root, layer)?;
-        let mut rows = String::new();
-        let mut sum = [0; 4];
         let mut external = String::new();
         for s in sources.iter().filter(|s| ships(&s.path)) {
             let found = functions(&s.path, &s.text);
-            for (sum, n) in sum.iter_mut().zip(count(&found)) {
-                *sum += n;
+            for (total, n) in total.iter_mut().zip(count(&found)) {
+                *total = (total.0 + n.0, total.1 + n.1);
             }
-            rows += &row(&s.path, &found);
+            if !found.is_empty() {
+                let (folder, _) = s.path.rsplit_once('/').unwrap();
+                *folders.entry(folder.into()).or_default() += &row(&s.path, &found);
+            }
             // a contract with `external_body` is believed, not proved
             let proved = found.iter().filter(|f| f.state == State::Contract && !f.external);
             known[0].extend(proved.map(|f| format!("{}::{}", s.path, f.name)));
@@ -99,10 +136,6 @@ fn page(root: &Path) -> Result<String, String> {
                 external += &format!("<li><code>{}</code> {}:{}</li>", esc(&f.name), esc(&s.path), f.line);
             }
         }
-        for (total, n) in total.iter_mut().zip(sum) {
-            *total += n;
-        }
-        functions_view += &format!("<h3>{layer}</h3><p>{}</p>{}{rows}", in_words(sum), bar(sum));
 
         let models = models(root, layer)?;
         models_view += &models_of_layer(layer, &models, &sources);
@@ -138,34 +171,60 @@ fn page(root: &Path) -> Result<String, String> {
         known[3].extend(tests_of(&s.text).iter().map(|test| format!("{}::{test}", s.path)));
     }
     let rules_view = rules_table(&rules(&read(root, RULES)?, &known)?);
-    let legend: String = STATES
+    let files: String = folders
         .iter()
-        .map(|(class, name)| format!("<span><i class=\"{class}\"></i> {name}</span>"))
+        .map(|(folder, rows)| format!("<h3>{}/</h3>\n{rows}", esc(folder)))
         .collect();
+    let list = |lines: &[&str]| -> String { lines.iter().map(|l| format!("<li>{}</li>\n", code(l))).collect() };
     Ok(format!(
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width\">\
-         <title>btree-kv: coverage of formal verification</title><style>{STYLE}</style></head><body>\n\
-         <p class=\"note\">This page shows where a contract is present in the source. It does not show that the \
-         proofs pass: <code>scripts/verus.sh</code> and <code>scripts/tla.sh</code> do.</p>\n\
-         <h1>Coverage of formal verification</h1>\n\
-         <h2>Functions</h2><p>{}</p>{}<p class=\"legend\">{legend}</p>\
-         <p>A file is <b>whole</b> if the gate, <code>tests/proved.rs</code>, keeps a contract on each of its \
-         functions. Test code is not counted. Open a row for its functions.</p>\n{functions_view}\n\
-         <h2>Models</h2><p>The TLA+ models. A planted mistake is a change that breaks the model, and that TLC must \
-         report. A traced test is a crash test whose runs <code>scripts/tla.sh</code> replays against the model of its \
-         layer.</p>\n{models_view}\n\
-         <h2>Rules</h2><p>What checks each rule of the project: the table of <code>{RULES}</code>, kept by hand. That \
-         a name in it exists is checked, not that it proves the rule. A rule with a mark has no proof and no model \
-         rule.</p>\n{rules_view}\n\
-         <h2>Trusted</h2><p>What the proofs rest on and Verus does not check: the trusted file of each layer, and \
-         each function marked <code>external</code> or <code>external_body</code>, in proof files too. An \
-         <code>assume</code> or <code>admit</code> inside a proof, and a trait or type that a proof file declares to \
-         Verus, are not looked for.</p>\n{trusted_view}\n\
-         </body></html>\n",
-        in_words(total),
-        bar(total),
+        "<!DOCTYPE html>
+<html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">
+<title>Verification coverage of btree-kv</title><style>{STYLE}</style></head><body>
+<h1>Verification coverage of btree-kv</h1>
+<p>Which functions of <code>src/</code> are proven, and how strongly, and what the TLA+ models check. {commit}</p>
+<h2>Totals</h2>
+<table><tr><th>Level<th>Rule<th>Functions<th>Lines</tr>
+{totals}</table>
+<h2>Files</h2>
+<p>A bar shows the share of each level in the functions of a file. Click on it for the functions. A file is
+<b>whole</b> if the gate, <code>tests/proved.rs</code>, keeps a contract on each of its functions.</p>
+{files}<h2>Models</h2>
+<p>The TLA+ models. A planted mistake is a change that breaks the model, and that TLC must report. A traced test is a
+crash test whose runs <code>scripts/tla.sh</code> replays against the model of its layer.</p>
+{models_view}
+<h2>Rules</h2>
+<p>What checks each rule of the project: the table of <code>{RULES}</code>, kept by hand. That a name in it exists is
+checked, not that it proves the rule. A rule with a mark has no proof and no model rule.</p>
+{rules_view}
+<h2>Trusted</h2>
+<p>What the proofs rest on and Verus does not check: the trusted file of each layer, and each function marked
+<code>external</code> or <code>external_body</code>, in proof files too.</p>
+{trusted_view}
+<h2>Limits</h2>
+<ul>{limits}</ul>
+<h2>How it is counted</h2>
+<ul>{counting}</ul>
+</body></html>
+",
+        commit = esc(commit),
+        totals = totals(total),
+        limits = list(&LIMITS),
+        counting = list(&COUNTING),
     ))
+}
+
+/// The commit that the source is of, and whether it was changed since.
+fn commit(root: &Path) -> String {
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(root).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        out.status.success().then(|| text.trim().to_string())
+    };
+    match (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"])) {
+        (Some(commit), Some(changes)) if changes.is_empty() => format!("Commit {commit}, with no uncommitted changes."),
+        (Some(commit), Some(_)) => format!("Commit {commit}, with uncommitted changes."),
+        _ => "The commit is unknown.".into(),
+    }
 }
 
 /// Every Rust file of a layer, also its proofs and tests: `src/<layer>.rs` and what is below `src/<layer>/`.
@@ -293,7 +352,7 @@ fn models_of_layer(layer: &str, models: &[Model], sources: &[Source]) -> String 
             })
             .collect();
         out += &format!(
-            "<p><code>{}</code>: {} rules, {} planted mistakes, {} changed traces that must be refused</p><ul>{rules}</ul>",
+            "<p><code>{}</code>: {} rules, {} planted mistakes, {} changed traces that must be refused</p><ul class=names>{rules}</ul>",
             esc(&m.cfg),
             m.rules.len(),
             m.mistakes.len(),
@@ -314,11 +373,14 @@ fn models_of_layer(layer: &str, models: &[Model], sources: &[Source]) -> String 
             }
         }
         if !others.is_empty() {
-            lists += &format!("<p>Not traced, in <code>{}</code></p><ul>{others}</ul>", esc(&s.path));
+            lists += &format!(
+                "<p>Not traced, in <code>{}</code></p><ul class=names>{others}</ul>",
+                esc(&s.path)
+            );
         }
     }
     if !traced.is_empty() {
-        lists = format!("<p>Traced</p><ul>{traced}</ul>{lists}");
+        lists = format!("<p>Traced</p><ul class=names>{traced}</ul>{lists}");
     }
     out + &format!("<details><summary>{traced_count} of {all} tests are traced</summary>{lists}</details>")
 }
@@ -406,84 +468,87 @@ fn ships(path: &str) -> bool {
         .any(|part| matches!(part, "proof.rs" | "trusted.rs" | "tests.rs" | "tests"))
 }
 
-/// How many functions are in each state, in the order of `STATES`.
-fn count(functions: &[Function]) -> [usize; 4] {
-    let mut n = [0; 4];
+/// The place of a function in `LEVELS`.
+fn level(f: &Function) -> usize {
+    match f.state {
+        State::Contract if f.external => 2,
+        State::Contract if f.ensures => 0,
+        State::Contract => 1,
+        State::External | State::None => 3,
+        State::Unreadable(_) => 4,
+    }
+}
+
+/// How many functions, and lines of them, are at each level.
+fn count(functions: &[Function]) -> [(usize, usize); LEVELS.len()] {
+    let mut n = [(0, 0); LEVELS.len()];
     for f in functions {
-        n[match f.state {
-            State::Contract => 0,
-            State::External => 1,
-            State::Unreadable(_) => 2,
-            State::None => 3,
-        }] += 1;
+        let n = &mut n[level(f)];
+        *n = (n.0 + 1, n.1 + f.lines);
     }
     n
 }
 
-fn in_words(n: [usize; 4]) -> String {
-    let parts = STATES.iter().zip(n).filter(|(_, n)| *n > 0);
-    let parts: Vec<_> = parts.map(|((_, name), n)| format!("{n} {name}")).collect();
-    format!("{} functions: {}", n.iter().sum::<usize>(), parts.join(", "))
-}
-
-fn bar(n: [usize; 4]) -> String {
-    let parts: String = STATES
+/// The rows of the table of the totals.
+fn totals(n: [(usize, usize); LEVELS.len()]) -> String {
+    let rows: String = LEVELS
         .iter()
         .zip(n)
-        .filter(|(_, n)| *n > 0)
-        .map(|((class, _), n)| format!("<i class=\"{class}\" style=\"flex:{n}\"></i>"))
+        .map(|((letter, name, rule), (functions, lines))| {
+            format!(
+                "<tr><td><span class=\"key {letter}\"><b class=l>{letter}</b></span> {name}</td><td>{}</td>\
+                 <td>{functions}</td><td>{lines}</td></tr>\n",
+                code(rule)
+            )
+        })
         .collect();
-    format!("<span class=\"bar\" aria-hidden=\"true\">{parts}</span>")
+    let (functions, lines) = n.iter().fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
+    format!("{rows}<tr><th>Total</th><td></td><td>{functions}</td><td>{lines}</td></tr>\n")
 }
 
 /// What a file is marked with: whole only if the gate lists it.
 fn mark(path: &str, functions: &[Function]) -> &'static str {
     if WHOLE.contains(&path) {
-        "<b class=\"whole\">whole</b>"
+        " · <b>whole</b>"
     } else if !functions.is_empty() && functions.iter().all(|f| f.state == State::Contract) {
-        "<b class=\"full\">a contract on every function, but not in the gate</b>"
+        " · all, but not in the gate"
     } else {
         ""
     }
 }
 
-/// The row of a file. Opened, it lists the functions with no contract, and why Verus cannot read some.
+/// The row of a file. Opened, it lists its functions, and why Verus does not prove some.
 fn row(path: &str, functions: &[Function]) -> String {
-    if functions.is_empty() {
-        return format!("<p class=\"empty\"><code>{}</code> no function</p>", esc(path));
+    let (mut bar, mut numbers) = (String::new(), Vec::new());
+    for ((letter, name, _), (n, _)) in LEVELS.iter().zip(count(functions)).filter(|(_, (n, _))| *n > 0) {
+        bar += &format!("<span class={letter} style=\"flex:{n}\" title=\"{name}: {n}\"><b class=l>{letter}</b></span>");
+        numbers.push(format!("{letter} {n}"));
     }
-    let n = count(functions);
-    let mut lists = String::new();
-    let mut states: Vec<State> = Vec::new();
-    for f in functions.iter().filter(|f| f.state != State::Contract) {
-        if !states.contains(&f.state) {
-            states.push(f.state);
-        }
-    }
-    states.sort_by_key(|s| *s != State::None); // what can be proved next comes first
-    for state in states {
-        let title = match state {
-            State::Unreadable(why) => format!("Verus cannot read today: {}", code(why)),
-            State::External => "Marked <code>external</code>".into(),
-            _ => "No contract".into(),
-        };
-        let items: String = functions
-            .iter()
-            .filter(|f| f.state == state)
-            .map(|f| format!("<li><code>{}</code>:{}</li>", esc(&f.name), f.line))
-            .collect();
-        lists += &format!("<p>{title}</p><ul>{items}</ul>");
-    }
-    if lists.is_empty() {
-        lists = "<p>Every function has a contract.</p>".into();
-    }
+    let rows: String = functions
+        .iter()
+        .map(|f| {
+            let owner = f.owner.iter().map(|o| format!("{o}::"));
+            let name: String = owner.chain([f.name.clone()]).collect();
+            let why = match f.state {
+                State::Unreadable(why) => code(why),
+                _ if f.external => "Marked <code>external</code>".into(),
+                _ => String::new(),
+            };
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{why}</td></tr>\n",
+                f.line,
+                esc(&name),
+                LEVELS[level(f)].1,
+                f.lines
+            )
+        })
+        .collect();
     format!(
-        "<details><summary><code>{}</code> {} of {} {}{}</summary>{lists}</details>",
-        esc(path),
-        n[0],
-        functions.len(),
+        "<details><summary class=file><span>{}</span><span class=bar>{bar}</span><span>{}{}</span></summary>\n\
+         <table><tr><th>Line<th>Function<th>Level<th>Lines<th>Why not proved</tr>\n{rows}</table></details>\n",
+        esc(path.rsplit('/').next().unwrap()),
+        numbers.join(" · "),
         mark(path, functions),
-        bar(n),
     )
 }
 
@@ -502,37 +567,34 @@ fn code(text: &str) -> String {
         .collect()
 }
 
-/// The colors are the default palette of `docs/diagrams`, light and dark.
+/// The style of the page of librados-rs, and of the views that only this page has. Each level has a pattern besides its
+/// color.
 const STYLE: &str = "
-:root { color-scheme: light dark; --paper: #f5f5f5; --paper-2: #ececec; --ink: #2d3142; --muted: #4f5d75;
-  --silver: #bfc0c0; --accent: #bf4520; --link: #2e5aa8 }
-@media (prefers-color-scheme: dark) { :root { --paper: #2d3142; --paper-2: #393e53; --ink: #f5f5f5; --muted: #bfc0c0;
-  --silver: #4f5d75; --accent: #f08a59; --link: #739fdf } }
-body { max-width: 70rem; margin: 2rem auto; padding: 0 1rem; background: var(--paper); color: var(--ink);
-  font: 15px/1.5 system-ui, sans-serif }
-code, pre { font: 13px/1.5 ui-monospace, monospace; overflow-wrap: anywhere }
-.note { border-left: 4px solid var(--accent); padding: .5rem 1rem; background: var(--paper-2) }
-h2 { margin-top: 3rem; border-bottom: 1px solid var(--silver) }
-details, .empty { margin: .25rem 0; padding: .4rem .8rem; background: var(--paper-2) }
+:root { color-scheme: light dark }
+body { font: 15px/1.5 system-ui, sans-serif; max-width: 72rem; margin: 2rem auto; padding: 0 1rem }
+table { border-collapse: collapse; margin: .5rem 0 1rem }
+th, td { text-align: left; vertical-align: top; padding: .15rem .8rem .15rem 0; border-bottom: 1px solid #8884 }
 summary { cursor: pointer }
-.empty { color: var(--muted) }
-pre { overflow-x: auto }
-.wide { overflow-x: auto }
-table { border-collapse: collapse; min-width: 90rem }
-th, td { border: 1px solid var(--silver); padding: .4rem .6rem; text-align: left; vertical-align: top }
-.informal td:first-child { border-left: 4px solid var(--accent) }
-.informal b { color: var(--accent) }
-ul { columns: 18rem; margin-top: 0 }
-.bar { display: flex; height: .6rem; margin: .3rem 0 }
-.bar i { min-width: 2px }
-.legend span { margin-right: 1.5rem }
-.legend i { display: inline-block; width: .8rem; height: .8rem }
-i.contract { background: var(--link) }
-i.external { background: var(--ink) }
-i.unreadable { background: var(--silver) }
-i.none { background: var(--accent) }
-.whole { color: var(--link) }
-.full { color: var(--accent) }
+.file { display: grid; grid-template-columns: 1rem 14rem 1fr 20rem; gap: 1rem; align-items: center }
+.file::before { content: \"▸\" }
+details[open] > .file::before { content: \"▾\" }
+details { margin: .2rem 0 }
+details[open] { margin-bottom: 1rem }
+.bar { display: flex; gap: 2px; height: 1.2rem }
+.bar span { overflow: hidden; min-width: 3px; text-align: center }
+.key { display: inline-block; width: 2rem; text-align: center }
+b.l { background: #fff; color: #000; padding: 0 .25em; font-size: .75rem }
+.C { background: repeating-linear-gradient(45deg, #f47230 0 5px, #b9440a 5px 7px) }
+.S { background: repeating-linear-gradient(135deg, #00b894 0 5px, #00705a 5px 7px) }
+.T { background: radial-gradient(#7a5300 1.5px, #f2a600 2px) 0 0 / 7px 7px }
+.O { background: repeating-linear-gradient(0deg, #ee7fac 0 4px, #a3205a 4px 6px) }
+.E { background: repeating-linear-gradient(90deg, #999 0 5px, #555 5px 7px) }
+.C, .S, .T, .O, .E { print-color-adjust: exact; forced-color-adjust: none }
+pre, .wide { overflow-x: auto }
+.wide table { min-width: 90rem }
+.wide code { overflow-wrap: anywhere }
+.informal td:first-child { border-left: 4px solid #b9440a; padding-left: .5rem }
+.names { columns: 18rem; margin-top: 0 }
 ";
 
 #[cfg(test)]
@@ -543,23 +605,41 @@ mod tests {
     fn a_file_is_whole_only_if_the_gate_lists_it() {
         let with = "#[cfg_attr(feature = \"verify\", verus_spec(requires proof::pre(p)))]\nfn f() {}\n";
         let mark = |path, text: &str| mark(path, &functions(path, text));
-        assert!(mark(WHOLE[0], with).contains("whole"));
+        assert!(mark(WHOLE[0], with).contains("<b>whole</b>"));
         assert!(mark("src/a.rs", with).contains("not in the gate"));
         assert_eq!(mark("src/a.rs", &format!("{with}fn g() {{}}\n")), "");
         assert_eq!(mark("src/a.rs", "mod b;"), "");
     }
 
     #[test]
-    fn a_row_lists_the_functions_without_a_contract_and_why() {
-        let text = "#[cfg_attr(feature = \"verify\", verus_spec(requires proof::pre(p)))]\nfn proved() {}\n\
-                    async fn waits() {}\nfn open() {}\n";
-        let row = row("src/a.rs", &functions("src/a.rs", text));
-        assert!(row.contains("1 of 3"), "{row}");
-        assert!(!row.contains("proved"), "{row}");
-        let at = |what: &str| row.find(what).unwrap_or_else(|| panic!("no {what}: {row}"));
-        assert!(at("No contract") < at("<code>open</code>:4"));
-        assert!(at("<code>open</code>:4") < at("cannot read today: An <code>async fn</code>"));
-        assert!(at("cannot read today") < at("<code>waits</code>:3"));
+    fn a_row_and_the_totals_show_the_level_of_each_function() {
+        let text = "#[cfg_attr(feature = \"verify\", verus_spec(r => ensures proof::post(r)))]\nfn proved() {}\n\
+                    #[cfg_attr(feature = \"verify\", verus_spec(requires proof::pre(p)))]\nfn safe() {}\n\
+                    #[verifier::external_body]\n\
+                    #[cfg_attr(feature = \"verify\", verus_spec(r => ensures proof::post(r)))]\nfn believed() {}\n\
+                    impl A {\n    fn open() {\n    }\n}\n\
+                    #[verifier::external]\nfn marked() {}\nasync fn waits() {}\n";
+        let functions = functions("src/a.rs", text);
+        let row = row("src/a.rs", &functions);
+        for part in [
+            "<span>a.rs</span>",
+            "<span>C 1 · S 1 · T 1 · O 2 · E 1</span>",
+            "<span class=O style=\"flex:2\" title=\"Outside Verus, open: 2\">",
+            "<tr><td>2</td><td>proved</td><td>Contract</td><td>1</td><td></td></tr>",
+            "<td>safe</td><td>Safe only</td>",
+            "<td>believed</td><td>Trusted</td><td>1</td><td>Marked <code>external</code></td>",
+            "<td>A::open</td><td>Outside Verus, open</td><td>2</td><td></td>",
+            "<td>marked</td><td>Outside Verus, open</td><td>1</td><td>Marked <code>external</code></td>",
+            "<td>waits</td><td>Outside Verus, unreadable</td><td>1</td><td>An <code>async fn</code>",
+        ] {
+            assert!(row.contains(part), "{part}: {row}");
+        }
+        let totals = totals(count(&functions));
+        assert!(totals.contains("a possible gap</td><td>2</td><td>3</td>"), "{totals}");
+        assert!(
+            totals.contains("<th>Total</th><td></td><td>6</td><td>7</td>"),
+            "{totals}"
+        );
     }
 
     #[test]
@@ -596,8 +676,8 @@ mod tests {
             "<code>One</code>, planted mistakes: 2",
             "<code>Two</code>, planted mistakes: 0",
             "1 of 4 tests are traced",
-            "<p>Traced</p><ul><li><code>a_crash_x</code></li></ul>",
-            "in <code>src/kv/tests.rs</code></p><ul><li><code>b</code></li></ul>",
+            "<p>Traced</p><ul class=names><li><code>a_crash_x</code></li></ul>",
+            "in <code>src/kv/tests.rs</code></p><ul class=names><li><code>b</code></li></ul>",
         ] {
             assert!(html.contains(part), "{part}: {html}");
         }
@@ -677,10 +757,12 @@ mod tests {
     /// The whole run, on the repository as it is.
     #[test]
     fn the_page_of_the_repository_is_made() {
-        let page = page(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let page = page(Path::new(env!("CARGO_MANIFEST_DIR")), "Commit x.").unwrap();
         for part in [
-            "<body>\n<p class=\"note\">This page shows where a contract is present",
-            "<code>src/tree/alloc.rs</code>",
+            "what the TLA+ models check. Commit x.</p>",
+            "<h3>src/tree/</h3>\n<details><summary class=file><span>addr.rs</span>",
+            "<td>Bitmap::",
+            "<li>The levels are what the source declares. <code>scripts/verus.sh</code>",
             "<h3>uring</h3>",
             "<code>VisibleBeforeDurable</code>",
             "<code>src/kv/model/Kv.cfg::VisibleBeforeDurable</code>",

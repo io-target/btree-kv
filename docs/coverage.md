@@ -20,7 +20,8 @@ contract is present, not that the proofs pass: `scripts/verus.sh` and
 
 | View | Shows | Filled by |
 |---|---|---|
-| Functions | For each source file, how many shipped functions have a Verus contract | The script, from the source |
+| Totals | How many shipped functions, and lines of them, are at each level: contract, safe only, trusted, or outside Verus | The script, from the source |
+| Files | For each source file, the level of each function, and why Verus does not prove some | The script, from the source |
 | Models | For each TLA+ model: its rules, its planted mistakes, and which tests are replayed against it | The script, from the model files and the test names |
 | Rules | The table below | By hand; the script checks the names in it |
 | Trusted | Every line of the trusted files and every function marked `external`, by layer | The script, from the source |
