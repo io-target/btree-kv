@@ -33,7 +33,7 @@ use crate::tree::page::ChildRef;
 use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
-mod proof;
+pub(super) mod proof;
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SLOT_MAGIC: u32 = 0x5352_5442; // "BTRS"

@@ -157,6 +157,7 @@ pub(crate) struct Entry<'a> {
 }
 
 /// Start a delta page in `p`. Returns the number of bytes in use.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(old(p)) ensures proof::start_post(old(p), final(p), r)))]
 pub(crate) fn start(p: &mut [u8]) -> usize {
     p.fill(0);
     put_u32(p, 16, 0); // no entries yet
@@ -165,6 +166,7 @@ pub(crate) fn start(p: &mut [u8]) -> usize {
 
 /// Bytes in use in a delta page of `psz` bytes after an entry with `len` bytes of changes is added to one with
 /// `used` bytes in use. `None`: it does not fit. A checkpoint plans its delta pages with this before it fills them.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::room_post(used, len, psz, r)))]
 pub(crate) fn room(used: usize, len: usize, psz: usize) -> Option<usize> {
     let end = used.checked_add(ENTRY_HDR)?.checked_add(len)?;
     if end <= psz { Some(end) } else { None }
@@ -174,6 +176,7 @@ pub(crate) fn room(used: usize, len: usize, psz: usize) -> Option<usize> {
 pub(crate) const EMPTY: usize = HDR;
 
 /// Add an entry to a delta page that has `used` bytes in use. `false`: it does not fit, and the page is unchanged.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::open_page(old(p), *old(used)) ensures proof::append_post(old(p), final(p), *old(used), *final(used), e, r)))]
 pub(crate) fn append(p: &mut [u8], used: &mut usize, e: Entry<'_>) -> bool {
     let Some(end) = room(*used, e.changes.len(), p.len()) else {
         return false;
@@ -190,6 +193,7 @@ pub(crate) fn append(p: &mut [u8], used: &mut usize, e: Entry<'_>) -> bool {
 }
 
 /// Finish a delta page for writing at `addr`. Returns its checksum.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(old(p)) ensures proof::seal_post(old(p), final(p), addr, used, r)))]
 pub(crate) fn seal(p: &mut [u8], addr: u64, used: usize) -> u32 {
     put_u32(p, 4, MAGIC);
     put_u64(p, 8, addr);

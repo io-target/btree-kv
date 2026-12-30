@@ -8,6 +8,8 @@ use vstd::prelude::*;
 use super::Entry;
 // stable Rust, which only checks that this file compiles, does not see the spec functions of another file
 #[cfg(verus_only)]
+use crate::tree::meta::proof::{sealed, u32_in, u64_in};
+#[cfg(verus_only)]
 use crate::tree::page::proof::{
     insert_leaf_post, insert_leaf_pre, is_leaf_of, leaf_changes, leaf_still, max_entry_pre, max_key_of, place,
     remove_post, remove_pre, set_value_post, set_value_pre, valid_page, value_of, value_pre, view_of,
@@ -106,6 +108,60 @@ pub open(super) spec fn inside(part: Seq<u8>, bytes: Seq<u8>) -> bool {
 /// The changes of every entry are a piece of `p`, and whole changes from the first byte to the last.
 pub open(super) spec fn entries_ok(p: Seq<u8>, out: Seq<Entry>) -> bool {
     forall|i: int| 0 <= i < out.len() ==> inside(#[trigger] out[i].changes@, p) && whole_changes(out[i].changes@)
+}
+
+/// What `append` needs, and what `start` and `append` leave: `used` lies in the page, and every entry that the page
+/// counts took at least its header.
+pub open(super) spec fn open_page(p: &[u8], used: usize) -> bool {
+    super::HDR <= used <= p.len() <= super::RESTART && super::HDR + super::ENTRY_HDR * u32_in(p, 16) <= used
+}
+
+/// The contract of `start`: the page counts no entry, and the header is in use.
+pub open(super) spec fn start_post(before: &[u8], after: &[u8], r: usize) -> bool {
+    r == super::HDR && after.len() == before.len() && u32_in(after, 16) == 0
+}
+
+/// The contract of `room`: the sum exactly, if it is at most `psz`.
+pub open(super) spec fn room_post(used: usize, len: usize, psz: usize, r: Option<usize>) -> bool {
+    r == if used + super::ENTRY_HDR + len <= psz {
+        Some((used + super::ENTRY_HDR + len) as usize)
+    } else {
+        None::<usize>
+    }
+}
+
+/// The length of an entry as `append` writes it, with the restart bit.
+pub open(super) spec fn len_word(e: Entry) -> u32 {
+    e.changes.len() as u32 | if e.restart { super::RESTART } else { 0u32 }
+}
+
+/// `after` is `before` with the entry `e` written at `at` and counted. No other byte changed.
+pub open(super) spec fn added(before: &[u8], after: &[u8], at: int, e: Entry) -> bool {
+    let end = at + super::ENTRY_HDR + e.changes.len();
+    &&& after.len() == before.len()
+    &&& forall|i: int| 0 <= i < 16 || 20 <= i < at || end <= i < before.len() ==> after[i] == before[i]
+    &&& u32_in(after, 16) == u32_in(before, 16) + 1
+    &&& u64_in(after, at) == e.base.addr && u32_in(after, at + 8) == e.base.crc
+    &&& u64_in(after, at + 12) == e.checkpoint && u32_in(after, at + 20) == len_word(e)
+    &&& after@.subrange(at + super::ENTRY_HDR, end) =~= e.changes@
+}
+
+/// The contract of `append`. `true` exactly when the entry fits: then it is written at `used`, and `now` is its
+/// end. `false`: the page and `used` are as they were.
+pub open(super) spec fn append_post(before: &[u8], after: &[u8], used: usize, now: usize, e: Entry, r: bool) -> bool {
+    let end = used + super::ENTRY_HDR + e.changes.len();
+    &&& r == (end <= before.len())
+    &&& !r ==> after@ == before@ && now == used
+    &&& r ==> now == end && open_page(after, now) && added(before, after, used as int, e)
+}
+
+/// The contract of `seal`: the header names the page, its address and `used`, and the page is sealed with the
+/// checksum that is returned. The count of entries and the entries are as they were.
+pub open(super) spec fn seal_post(before: &[u8], after: &[u8], addr: u64, used: usize, r: u32) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int| 16 <= i < 20 || super::HDR <= i < before.len() ==> after[i] == before[i]
+    &&& u32_in(after, 4) == super::MAGIC && u64_in(after, 8) == addr && u32_in(after, 20) == used as u32
+    &&& sealed(after) && r == u32_in(after, 0)
 }
 
 /// The contract of `entries`.
