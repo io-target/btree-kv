@@ -1,4 +1,5 @@
-//! What Verus proves about the steps of the tree: so far, that it reads [`Core`] at all, and one small function.
+//! What Verus proves about the steps of the tree: so far, that it reads [`Core`] at all, and the small
+//! functions on its plain numbers.
 //! Only the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts:
 //! a plain build erases them.
 
@@ -102,6 +103,50 @@ fn check_entry_keeps_its_contract<D: Device>(c: &Core<D>, key: &[u8], val: &[u8]
         entry_post(c.psz, key, val, r),
 {
     c.check_entry(key, val)
+}
+
+pub open(super) spec fn height_post<D: Device>(c: &Core<D>, r: u8) -> bool {
+    r == c.height
+}
+
+pub open(super) spec fn seq_post<D: Device>(c: &Core<D>, r: u64) -> bool {
+    r == c.seq
+}
+
+pub open(super) spec fn meta_post<D: Device>(c: &Core<D>, r: &[u8]) -> bool {
+    r@ == c.meta@
+}
+
+pub open(super) spec fn page_size_post<D: Device>(c: &Core<D>, r: usize) -> bool {
+    r == c.psz
+}
+
+pub open(super) spec fn began_post<D: Device>(c: &Core<D>, r: bool) -> bool {
+    r == c.ckpt is Some
+}
+
+pub open(super) spec fn has_dead_post<D: Device>(c: &Core<D>, r: bool) -> bool {
+    r == (c.dead.len() > 0)
+}
+
+pub open(super) spec fn fold_skipped_post<D: Device>(c: &Core<D>, r: u64) -> bool {
+    r == c.fold_skipped
+}
+
+/// The number of entries of the map, as `std` counts them, and the bytes of the chains.
+pub open(super) spec fn delta_stats_post<D: Device>(c: &Core<D>, r: (usize, usize)) -> bool {
+    r == (c.dpages.len(), c.chain_bytes)
+}
+
+// Uses each contract. Without these calls Verus would say nothing if a function lost its attribute line: it would only
+// verify less.
+#[expect(dead_code, unused_variables, reason = "only Verus reads it")]
+fn the_numbers_keep_their_contracts<D: Device>(c: &Core<D>) {
+    let (height, seq, meta, psz) = (c.height(), c.seq(), c.meta(), c.page_size());
+    assert(height == c.height && seq == c.seq && meta@ == c.meta@ && psz == c.psz);
+    let (began, dead, skipped, stats) = (c.checkpoint_began(), c.has_dead(), c.fold_skipped(), c.delta_stats());
+    assert(began == c.ckpt is Some && dead == (c.dead.len() > 0) && skipped == c.fold_skipped);
+    assert(stats == (c.dpages.len(), c.chain_bytes));
 }
 
 } // verus!

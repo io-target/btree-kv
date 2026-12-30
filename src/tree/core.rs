@@ -519,16 +519,19 @@ impl<D: Device> Core<D> {
         chain.map_or(0, |c| c.bytes)
     }
 
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::height_post(self, r)))]
     pub fn height(&self) -> u8 {
         self.height
     }
 
     /// The number of the latest checkpoint.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::seq_post(self, r)))]
     pub fn seq(&self) -> u64 {
         self.seq
     }
 
     /// The caller's bytes of the latest checkpoint.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::meta_post(self, r)))]
     pub fn meta(&self) -> &[u8] {
         &self.meta
     }
@@ -547,6 +550,7 @@ impl<D: Device> Core<D> {
         }
     }
 
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::page_size_post(self, r)))]
     pub fn page_size(&self) -> usize {
         self.psz
     }
@@ -776,6 +780,7 @@ impl<D: Device> Core<D> {
     }
 
     /// True from the freeze of a checkpoint until its root slot is durable.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::began_post(self, r)))]
     pub fn checkpoint_began(&self) -> bool {
         self.ckpt.is_some()
     }
@@ -1433,6 +1438,7 @@ impl<D: Device> Core<D> {
     }
 
     /// True if a range delete left subtrees that [`Core::reap`] has not given up yet.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::has_dead_post(self, r)))]
     pub fn has_dead(&self) -> bool {
         !self.dead.is_empty()
     }
@@ -2100,11 +2106,13 @@ impl<D: Device> Core<D> {
     }
 
     /// Chains whose leaf could not be loaded for folding.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::fold_skipped_post(self, r)))]
     pub fn fold_skipped(&self) -> u64 {
         self.fold_skipped
     }
 
     /// Number of delta pages on the device, and bytes of chains in memory.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::delta_stats_post(self, r)))]
     pub fn delta_stats(&self) -> (usize, usize) {
         (self.dpages.len(), self.chain_bytes)
     }
