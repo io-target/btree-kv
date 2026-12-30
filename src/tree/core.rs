@@ -801,7 +801,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Take a page read from the device into memory, after checking it against what its parent says about it.
-    pub fn install(&mut self, want: Want, mut buf: D::Buf) -> Result<()> {
+    pub fn install(&mut self, want: Want, mut buf: D::Buf, limit: usize) -> Result<()> {
         let addr = want.child.addr;
         if self.cache.map().contains_key(&addr) {
             return Ok(());
@@ -831,7 +831,7 @@ impl<D: Device> Core<D> {
             }
         }
         let installed = self.cache.next_install();
-        self.cache.make_room(self.cache_pages());
+        self.cache.make_room(limit);
         self.cache.add_frame(Frame {
             buf: Some(buf),
             addr,
