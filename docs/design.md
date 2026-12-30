@@ -171,6 +171,7 @@ This file describes what is built. It grows with each commit.
 - [59. Verus: a page that arrives from the device](#59-verus-a-page-that-arrives-from-the-device)
 - [60. Verus: what moved into proved functions, and what stays](#60-verus-what-moved-into-proved-functions-and-what-stays)
 - [61. Verus: the hasher of the maps by address, proved whole](#61-verus-the-hasher-of-the-maps-by-address-proved-whole)
+- [62. Verus: the writers of a delta page](#62-verus-the-writers-of-a-delta-page)
 
 ## 1. `io`: the device and the clock
 
@@ -4234,11 +4235,11 @@ bytes read from the device. The proof covers `take`, `take_u16`,
 | `next_change(b)` | `Some` exactly when `b` begins with a whole change; key and value are the bytes right after the lengths, and `b` is the rest |
 | `entries(p, named)` gives `Some` | The changes of each entry are a piece of `p` ("piece" as in section 43), and whole changes up to their last byte |
 
-Not proved: that a good page is accepted, that every entry comes back,
-that its fields, `changes` too, come from the right offsets, and that a
-page is refused if it is not the one `named` or if its entries do not end
-where it says. Two other functions call `next_change`: `pass`, the helper
-of `apply`, has section 55, and `merge` is not under Verus.
+A page that the writers of a delta page made is accepted, and every entry
+comes back as it was: section 62. Not proved: that a page is refused if it
+is not the one `named` or if its entries do not end where it says. Two
+other functions call `next_change`: `pass`, the helper of `apply`, has
+section 55, and `merge` is not under Verus.
 
 | Part | Where |
 |---|---|
@@ -4269,6 +4270,7 @@ they ship.
 |---|---|---|---|
 | `Slot::encode` | `Slot::decode` | `Some`, with every field and the meta | `a_slot_round_trips` in `src/tree/meta/proof.rs` |
 | `encode_bits` | `decode_bits` | `Some`, with the bits and the next page, if the page is named by its address and the checksum that `encode_bits` returned | `a_chain_page_round_trips`, there too |
+| `delta::start`, `append`, `seal` | `delta::entries` | `Some`, with the same entries in the same order, for any number of them (section 62) | `a_delta_page_round_trips` in `src/tree/delta/proof.rs` |
 | `Layout::of`, `superblock` | `superblock_whole`, `read_superblock` | The same layout | `a_superblock_round_trips` in `src/kv/proof.rs` |
 | `encode_meta` | `decode_meta` | The same LSN and replay position | `a_meta_round_trips`, there too |
 | `wal::encode` | `Shape::check_unit` | `Some`, with the same position, blocks and number of records, for a pad unit and for a unit of records | `a_pad_round_trips`, `a_unit_round_trips` in `src/wal/ring/proof.rs` |
@@ -5288,3 +5290,70 @@ Test: a wrong body is refused.
 | `write_u64` has `\|` for `^` | `postcondition not satisfied` |
 | `finish` shifts by 33 | `postcondition not satisfied` |
 | `write` takes chunks of 9 bytes | `precondition not satisfied`, at the slice of `word` |
+
+## 62. Verus: the writers of a delta page
+
+A checkpoint fills each of its delta pages with `delta::start`, one
+`delta::append` per entry, and `delta::seal`. It plans them before with
+`delta::room`. The next open reads the page with `delta::entries`.
+
+| Function | Proved |
+|---|---|
+| All four | No panic |
+| `start(p)` | The page counts no entry; the header is in use |
+| `room(used, len, psz)` | `used + 24 + len` exactly if that is at most `psz`, otherwise `None`. For any numbers: a sum that overflows is `None` too |
+| `append(p, used, e)` gives `true` | Exactly if the entry fits. Its fields and its changes are at the old `used`, `used` is its end, the count is one more, and no other byte changed |
+| `append(p, used, e)` gives `false` | The page and `used` are as they were |
+| `seal(p, addr, used)` | The header has the magic, `addr`, and `used` as a `u32`. The result is the checksum in the page, and it is that of the rest of the page. The count and the entries are as they were |
+| The round trip | A page made by `start`, appends that returned `true`, and `seal` is accepted by `entries` under the address and the checksum of `seal`. `entries` gives the same entries in the same order |
+
+How the round trip is proved:
+
+```
+ start            append (true)             seal                  entries
+   |                   |                      |                      |
+ holds, no entry --> holds, one more --> named_page, the same --> Some(the same)
+                     (lemma appended)    (lemma sealed_page)      (its contract)
+```
+
+`holds` is the invariant of a page that is being written. It ties the bytes
+to a list of entries, and names the place of each one. The function
+`a_delta_page_round_trips` runs the shipped code for a list of any length,
+up to the first entry that does not fit; its contract says that the entry
+does not.
+
+What the callers must keep. Verus does not check it, because no caller has a
+contract yet:
+
+| Asked | By | Why it holds |
+|---|---|---|
+| The page has at least 24 bytes | `start`, `seal` | `Core::blocks_per_page` refuses a page size below `MIN_PAGE`. That the buffer has that length is up to the device |
+| The page has at most 2^31 bytes | `append`, the round trip | `Core::blocks_per_page` refuses a page size above `MAX_PAGE`, 32 KiB. The length of the buffer is up to the device here too |
+| `used` is what `start` or the last `append` left, and nobody else wrote the page | The round trip. `append` asks only what follows from it: `used` lies in the page, and each counted entry took 24 bytes | The checkpoint has both in local variables from `start` to `seal` |
+| The changes of an entry are whole changes | The round trip only | `push_put`, `push_del` and `merge` make them. These have no contract yet. If it did not hold, `entries` would refuse the page |
+
+Small rewrites came first, each plain Rust; the bytes of a page are the
+same:
+
+| In | Rewrite | Why |
+|---|---|---|
+| `room` | A checked sum, and an `if` in place of `Option::filter` | `vstd` has no contract for `filter`. With the checked sum `room` asks nothing of its caller |
+| `append` | `u32_at` in place of `try_into` to an array | Verus refuses it |
+| `append` | The changes first, then the numbers with `put_u64` and `put_u32` | Verus runs out of resources on six copies into ranges |
+| `seal` | The numbers with `put_u64` and `put_u32` | It passed as it was, but with a mistake in another function Verus also ran out of resources here |
+| `start` | It writes the count 0 after it filled the page with zeros | No contract says that four zero bytes read as the number 0 |
+
+No trusted line is new.
+
+Test: a wrong body and a wrong contract are refused.
+
+| Mistake | Verus says |
+|---|---|
+| `start` does not write the count | `postcondition not satisfied` |
+| `room` refuses an entry that fits exactly | `postcondition not satisfied` |
+| `append` writes the count back without adding 1 | `postcondition not satisfied` |
+| `seal` takes the checksum from byte 8 | `postcondition not satisfied` |
+| `entries` turns the restart bit over | `invariant not satisfied at end of loop body` |
+| The contract of `seal` does not say that the count stays | `postcondition not satisfied`, in `sealed_page` |
+| The contract of `append` does not say that a refused entry leaves the page as it was | `loop invariant not satisfied`, in the round trip |
+| The round trip does not ask for whole changes | `postcondition not satisfied`, in the round trip |

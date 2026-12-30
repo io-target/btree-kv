@@ -13,7 +13,7 @@
 //!
 
 use crate::io::crc32c;
-use crate::tree::meta::{u32_at, u64_at};
+use crate::tree::meta::{put_u32, put_u64, u32_at, u64_at};
 use crate::tree::page::{self, ChildRef};
 #[cfg(feature = "verify")]
 use vstd::prelude::*;
@@ -157,50 +157,54 @@ pub(crate) struct Entry<'a> {
 }
 
 /// Start a delta page in `p`. Returns the number of bytes in use.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(old(p)) ensures proof::start_post(old(p), final(p), r)))]
 pub(crate) fn start(p: &mut [u8]) -> usize {
     p.fill(0);
+    put_u32(p, 16, 0); // no entries yet
     HDR
 }
 
 /// Bytes in use in a delta page of `psz` bytes after an entry with `len` bytes of changes is added to one with
 /// `used` bytes in use. `None`: it does not fit. A checkpoint plans its delta pages with this before it fills them.
+#[cfg_attr(feature = "verify", verus_spec(r => ensures proof::room_post(used, len, psz, r)))]
 pub(crate) fn room(used: usize, len: usize, psz: usize) -> Option<usize> {
-    Some(used + ENTRY_HDR + len).filter(|&end| end <= psz)
+    let end = used.checked_add(ENTRY_HDR)?.checked_add(len)?;
+    if end <= psz { Some(end) } else { None }
 }
 
 /// Bytes in use in a delta page without entries.
 pub(crate) const EMPTY: usize = HDR;
 
 /// Add an entry to a delta page that has `used` bytes in use. `false`: it does not fit, and the page is unchanged.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::open_page(old(p), *old(used)) ensures proof::append_post(old(p), final(p), *old(used), *final(used), e, r)))]
 pub(crate) fn append(p: &mut [u8], used: &mut usize, e: Entry<'_>) -> bool {
     let Some(end) = room(*used, e.changes.len(), p.len()) else {
         return false;
     };
     let at = *used;
-    p[at..at + 8].copy_from_slice(&e.base.addr.to_le_bytes());
-    p[at + 8..at + 12].copy_from_slice(&e.base.crc.to_le_bytes());
-    p[at + 12..at + 20].copy_from_slice(&e.checkpoint.to_le_bytes());
-    let len = e.changes.len() as u32 | if e.restart { RESTART } else { 0 };
-    p[at + 20..at + 24].copy_from_slice(&len.to_le_bytes());
     p[at + ENTRY_HDR..end].copy_from_slice(e.changes);
-    let count = u32::from_le_bytes(p[16..20].try_into().unwrap()) + 1;
-    p[16..20].copy_from_slice(&count.to_le_bytes());
+    put_u64(p, at, e.base.addr);
+    put_u32(p, at + 8, e.base.crc);
+    put_u64(p, at + 12, e.checkpoint);
+    put_u32(p, at + 20, e.changes.len() as u32 | if e.restart { RESTART } else { 0 });
+    put_u32(p, 16, u32_at(p, 16) + 1);
     *used = end;
     true
 }
 
 /// Finish a delta page for writing at `addr`. Returns its checksum.
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(old(p)) ensures proof::seal_post(old(p), final(p), addr, used, r)))]
 pub(crate) fn seal(p: &mut [u8], addr: u64, used: usize) -> u32 {
-    p[4..8].copy_from_slice(&MAGIC.to_le_bytes());
-    p[8..16].copy_from_slice(&addr.to_le_bytes());
-    p[20..24].copy_from_slice(&(used as u32).to_le_bytes());
+    put_u32(p, 4, MAGIC);
+    put_u64(p, 8, addr);
+    put_u32(p, 20, used as u32);
     let crc = crc32c(0, &p[4..]);
-    p[0..4].copy_from_slice(&crc.to_le_bytes());
+    put_u32(p, 0, crc);
     crc
 }
 
 /// The entries of the delta page that `named` names. `None`: the bytes are not that page, or it is damaged.
-#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures proof::entries_post(p, r)))]
+#[cfg_attr(feature = "verify", verus_spec(r => requires proof::has_header(p) ensures proof::entries_post(p, named, r)))]
 pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
     let used = u32_at(p, 20) as usize;
     let ours = u32_at(p, 0) == crc32c(0, &p[4..]) && u32_at(p, 0) == named.crc && u32_at(p, 4) == MAGIC;
@@ -209,7 +213,7 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
     }
     let mut out = Vec::new();
     let mut at = HDR;
-    #[cfg_attr(verus_only, verus_spec(invariant proof::entries_inv(p, used, at, out@)))]
+    #[cfg_attr(verus_only, verus_spec(it => invariant proof::entries_inv(p, used, at, out@, it.index@)))]
     for _ in 0..u32_at(p, 16) {
         if used - at < ENTRY_HDR {
             return None;
@@ -223,7 +227,7 @@ pub(crate) fn entries(p: &[u8], named: ChildRef) -> Option<Vec<Entry<'_>>> {
         let changes = &p[at + ENTRY_HDR..end];
         // every change must parse: applying an entry later must not meet damaged bytes
         let mut rest = changes;
-        #[cfg_attr(verus_only, verus_spec(invariant proof::changes_inv(changes@, rest@), decreases rest.len()))]
+        #[cfg_attr(verus_only, verus_spec(invariant proof::changes_inv(p, named, changes@, rest@), decreases rest.len()))]
         while !rest.is_empty() {
             next_change(&mut rest)?;
         }
@@ -390,9 +394,17 @@ mod tests {
     }
 
     #[test]
+    fn room_is_the_sum_if_it_fits() {
+        assert_eq!(room(EMPTY, PSZ - HDR - ENTRY_HDR, PSZ), Some(PSZ));
+        assert_eq!(room(EMPTY, PSZ - HDR - ENTRY_HDR + 1, PSZ), None);
+        assert_eq!(room(EMPTY, usize::MAX, usize::MAX), None, "the sum overflows");
+    }
+
+    #[test]
     fn a_delta_page_gives_back_its_entries_only_as_the_page_that_was_named() {
-        let mut p = vec![0; PSZ];
+        let mut p = vec![0xff; PSZ];
         let mut used = start(&mut p);
+        assert_eq!(p, [0; PSZ]);
         let (mut a, mut b) = (Vec::new(), Vec::new());
         push_put(&mut a, b"k", b"v");
         push_del(&mut b, b"gone");
