@@ -992,9 +992,8 @@ impl<D: Device> Core<D> {
         let new = self.alloc_addr();
         let generation = self.generation;
         self.cache.set_dirty(f, true);
-        let frame = self.cache.frame_mut(f);
-        (frame.addr, frame.generation) = (new, generation);
-        self.cache.readdress(f, old, new);
+        self.cache.frame_mut(f).generation = generation;
+        self.cache.readdress(f, new);
         self.retired.insert(old);
         let named = self.child_ref(f);
         match parent {
@@ -1858,10 +1857,8 @@ impl<D: Device> Core<D> {
         }
         let new = self.cache.frame(f).addr;
         self.cache.set_dirty(f, false);
-        let frame = self.cache.frame_mut(f);
-        frame.addr = base.at.addr;
-        frame.log.clear();
-        self.cache.readdress(f, new, base.at.addr);
+        self.cache.frame_mut(f).log.clear();
+        self.cache.readdress(f, base.at.addr);
         self.alloc.clear(new);
         self.retired.remove(&base.at.addr);
         match parent {

@@ -70,9 +70,10 @@ impl<B: IoBuf> Cache<B> {
         frame
     }
 
-    /// The page in frame `f` moved from the address `old` to `new`.
-    pub(super) fn readdress(&mut self, f: u32, old: u64, new: u64) {
-        self.map.remove(&old);
+    /// The page in frame `f` moves to the address `new`.
+    pub(super) fn readdress(&mut self, f: u32, new: u64) {
+        let from = std::mem::replace(&mut self.frame_mut(f).addr, new);
+        self.map.remove(&from);
         self.map.insert(new, f);
     }
 
