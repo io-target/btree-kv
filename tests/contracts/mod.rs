@@ -20,8 +20,8 @@ pub const WHOLE: &[&str] = &[
 
 /// What Verus cannot read today, and why: (file, functions, reason). `*` is every function of the file; a name is every
 /// function of that name in it that has no contract. An `async fn` needs no entry.
-/// Three functions that use a `RefCell` are not here, because another one of their name in the file uses none:
-/// `SimDevice::new`, `Sleep::poll` and the `fmt` of `Wal`.
+/// `SimDevice::new` and `Sleep::poll` use a `RefCell` and are not here, because another function of their name in the
+/// file uses none.
 pub const UNREADABLE: &[(&str, &[&str], &str)] = &[
     (
         "src/uring.rs",
@@ -61,6 +61,8 @@ pub const UNREADABLE: &[(&str, &[&str], &str)] = &[
     (
         "src/tree/tree.rs",
         &[
+            "new",
+            "drop",
             "fmt",
             "with",
             "freeze_step",
@@ -73,10 +75,19 @@ pub const UNREADABLE: &[(&str, &[&str], &str)] = &[
         REF_CELL,
     ),
     ("src/kv.rs", &["set_checkpoint_hook"], REF_CELL),
+    ("src/io/device.rs", &["fmt"], FMT),
+    ("src/io/sim.rs", &["fmt"], FMT),
+    ("src/wal.rs", &["fmt"], FMT),
+    ("src/tree/core.rs", &["fmt"], FMT),
+    ("src/tree/error.rs", &["fmt"], FMT),
+    ("src/kv.rs", &["fmt"], FMT),
 ];
 
 const REF_CELL: &str = "Its body uses a `RefCell`, which Verus refuses (docs/research/verus-tla-proof-plan.md, \
                         section 3.2)";
+
+const FMT: &str = "It writes with `write!` or `debug_struct`, which Verus refuses. The guide of Verus lists `Debug` and \
+                   printing as not supported (docs/research/verus-tla-proof-plan.md, sections 3.1 and 3.2)";
 
 /// Why Verus reads no `async fn`.
 pub const ASYNC: &str = "An `async fn`. Verus refuses `RefCell` and an `async fn` of a trait, such as `Device`, and \
