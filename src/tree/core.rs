@@ -1571,7 +1571,7 @@ impl<D: Device> Core<D> {
         }
         if left == 0 {
             self.emptied.push((key.to_vec(), leaf));
-        } else if used < Self::thin(self.psz) {
+        } else if used < self.thin() {
             self.thinned.push(key.to_vec());
         }
     }
@@ -1586,8 +1586,8 @@ impl<D: Device> Core<D> {
     }
 
     /// A leaf with fewer bytes in use than this is worth merging: a third of a page.
-    fn thin(psz: usize) -> usize {
-        (psz - page::HDR) / 3
+    fn thin(&self) -> usize {
+        (self.psz - page::HDR) / 3
     }
 
     /// Structural clean-up after a change: unlink the leaves a delete left empty.
@@ -1629,7 +1629,7 @@ impl<D: Device> Core<D> {
         let Some(&Hop { frame: parent, index }) = self.path.last() else {
             return;
         };
-        if page::nslots(self.cache.buf(leaf)) == 0 || page::used(self.cache.buf(leaf)) >= Self::thin(self.psz) {
+        if page::nslots(self.cache.buf(leaf)) == 0 || page::used(self.cache.buf(leaf)) >= self.thin() {
             return;
         }
         // counted without prefixes: the two pages may not share theirs
