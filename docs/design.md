@@ -5146,7 +5146,7 @@ Some arithmetic stays, and no proof covers it:
 | Where | What it computes | Can it overflow? |
 |---|---|---|
 | `Tree::open` | The block of a page: its address times the blocks of a page | No: before it follows a chain, `open` compares the page count of the slot with the device, and `in_tree` lets only an address below that count through. So the block is one of the device |
-| `Misses::note` in `src/tree/tree.rs` | Four times the cache limit: how often a batch may miss a page | Yes, if the limit is above `usize::MAX / 4`: the caller set it so, or `Tree::check` runs meanwhile, which lifts it to `usize::MAX`. A build with overflow checks panics; without them, a limit that the caller set so can give `BatchTooLarge` too early |
+| `Misses::note` in `src/tree/tree.rs` | Four times the cache limit: how often a batch may miss a page | No: the product stops at `usize::MAX` |
 | `Wal::read_unit`, `later_unit`, `next_unit` | The bytes of a buffer: the blocks of a unit times the block size | No: a unit of records has at most 64 blocks, and of a pad unit only the first block is read or written |
 | `Wal::later_unit` | The walk over the free blocks: `(head.block + next) % blocks`, and the steps of `next` | No, on any real device: the head is in the ring and `next` is below the free blocks, so the sum is less than twice the blocks of the ring |
 
