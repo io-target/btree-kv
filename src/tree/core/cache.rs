@@ -78,7 +78,7 @@ impl<B: IoBuf> Cache<B> {
         let frame = self.frames[f as usize].take().expect("a live frame");
         self.map.remove(&frame.addr);
         self.free_frames.push(f);
-        self.dirty -= usize::from(frame.dirty);
+        self.dirty -= frame.dirty as usize;
         frame
     }
 
@@ -114,7 +114,7 @@ impl<B: IoBuf> Cache<B> {
     }
 
     pub(super) fn add_frame(&mut self, frame: Frame<B>) -> u32 {
-        let addr = frame.addr;
+        let (addr, dirty) = (frame.addr, frame.dirty);
         let f = match self.free_frames.pop() {
             Some(f) => {
                 self.frames[f as usize] = Some(frame);
@@ -126,14 +126,14 @@ impl<B: IoBuf> Cache<B> {
             }
         };
         self.map.insert(addr, f);
-        self.dirty += usize::from(self.frame(f).dirty);
+        self.dirty += dirty as usize;
         f
     }
 
     /// Set the dirty mark of frame `f`, keeping the count of dirty pages right.
     pub(super) fn set_dirty(&mut self, f: u32, dirty: bool) {
         let was = std::mem::replace(&mut self.frame_mut(f).dirty, dirty);
-        self.dirty = self.dirty + usize::from(dirty) - usize::from(was);
+        self.dirty = self.dirty + dirty as usize - was as usize;
     }
 
     /// Forget a clean page; it stays on the device.
