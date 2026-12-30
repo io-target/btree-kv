@@ -2,9 +2,12 @@ use std::fmt;
 use std::rc::Rc;
 
 #[cfg(feature = "verify")]
-mod proof;
+pub(super) mod proof;
 
 /// A buffer a [`Device`] reads into and writes from. Its length is a whole number of blocks.
+///
+/// A rule for whoever implements it: `as_ref` and `as_mut` give the same bytes each time, until they are written
+/// through `as_mut`. The tree checks a page once, when it comes from the device, and trusts its bytes after that.
 pub trait IoBuf: AsRef<[u8]> + AsMut<[u8]> + 'static {
     /// The buffer as shared bytes that no longer change, for example a page that was read and goes out to a network.
     ///

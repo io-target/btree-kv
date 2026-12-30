@@ -14,30 +14,96 @@ pub struct ExGeometry(super::Geometry);
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExError(super::Error);
 
-// The same for a trait. No member has a contract, so nothing is said of a result. But Verus takes it that a member
-// without one returns for every input: a caller's `as_ref` or `alloc` that panics is outside the proofs.
-// `AsRef` and `AsMut` are here because every layer may name `io`, and a trait can be declared once only. Their bound
-// must be the one `std` gives them, and only the Rust of Verus can name it.
-#[cfg(verus_only)]
-#[verifier::external_trait_specification]
-pub trait ExAsRef<T: core::marker::PointeeSized>: core::marker::PointeeSized {
-    type ExternalTraitSpecificationFor: AsRef<T>;
-
-    fn as_ref(&self) -> &T;
-}
-
-#[cfg(verus_only)]
-#[verifier::external_trait_specification]
-pub trait ExAsMut<T: core::marker::PointeeSized>: core::marker::PointeeSized {
-    type ExternalTraitSpecificationFor: AsMut<T>;
-
-    fn as_mut(&mut self) -> &mut T;
-}
-
+// The same for a trait. Verus takes it that a member returns for every input: a caller's `as_ref` or `alloc` that
+// panics is outside the proofs.
 #[verifier::external_trait_specification]
 #[expect(dead_code, reason = "only Verus reads it")]
 pub trait ExIoBuf: AsRef<[u8]> + AsMut<[u8]> + 'static {
     type ExternalTraitSpecificationFor: super::IoBuf;
+}
+
+/// The bytes of a buffer, and what is trusted of them. It is all the proofs know of a caller's buffer type.
+///
+/// `AsRef` and `AsMut` are declared here because every layer may name `io`, and a trait can be declared once only.
+/// Their bound must be the one `std` gives them, and only the Rust of Verus can name it: so the module is for Verus
+/// only.
+#[cfg(verus_only)]
+pub mod buf {
+    use super::super::IoBuf;
+    use vstd::prelude::*;
+
+    // The contract of `as_ref` says something only of a type for which `obeys_as_ref_spec` holds, as `vstd` does it
+    // for `Borrow`. Nothing says that it holds of a type, but `io_buf_keeps_its_bytes` of an `IoBuf`.
+    #[verifier::external_trait_specification]
+    #[verifier::external_trait_extension(AsRefSpec via AsRefSpecImpl)]
+    pub trait ExAsRef<T: core::marker::PointeeSized>: core::marker::PointeeSized {
+        type ExternalTraitSpecificationFor: AsRef<T>;
+
+        spec fn obeys_as_ref_spec() -> bool;
+
+        spec fn as_ref_spec(&self) -> &T;
+
+        fn as_ref(&self) -> (r: &T)
+            ensures
+                Self::obeys_as_ref_spec() ==> r == self.as_ref_spec(),
+        ;
+    }
+
+    // The same for `as_mut`. `as_mut_spec` gets the two borrows whole, because `old` and `final` do not take a type
+    // with the bound of `std`.
+    #[verifier::external_trait_specification]
+    #[verifier::external_trait_extension(AsMutSpec via AsMutSpecImpl)]
+    pub trait ExAsMut<T: core::marker::PointeeSized>: core::marker::PointeeSized {
+        type ExternalTraitSpecificationFor: AsMut<T>;
+
+        spec fn obeys_as_mut_spec() -> bool;
+
+        spec fn as_mut_spec(this: &mut Self, r: &mut T) -> bool;
+
+        fn as_mut(&mut self) -> (r: &mut T)
+            ensures
+                Self::obeys_as_mut_spec() ==> Self::as_mut_spec(self, r),
+        ;
+    }
+
+    /// The bytes of a buffer: what `as_ref` gives.
+    pub open spec fn bytes<B: IoBuf>(b: &B) -> Seq<u8> {
+        <B as AsRefSpec<[u8]>>::as_ref_spec(b)@
+    }
+
+    /// The buffer type `B` keeps the rule of `IoBuf`: `as_ref` gives `bytes`, `as_mut` gives the same bytes, and what
+    /// is written through `as_mut` is `bytes` afterwards.
+    #[verifier::prophetic]
+    pub open spec fn kept<B: IoBuf>() -> bool {
+        &&& <B as AsRefSpec<[u8]>>::obeys_as_ref_spec()
+        &&& <B as AsMutSpec<[u8]>>::obeys_as_mut_spec()
+        &&& forall|b: &mut B, r: &mut [u8]| #[trigger]
+            <B as AsMutSpec<[u8]>>::as_mut_spec(b, r) ==> r@ == bytes(&*b) && final(r)@ == bytes(&*final(b))
+    }
+
+    /// Trusted: every buffer type keeps the rule that the documentation of `IoBuf` states for whoever implements it. It
+    /// is true of a type that keeps the rule: its bytes change only by a write through its own `as_mut`, so they are a
+    /// function of the buffer, as `bytes` says. `Vec<u8>` keeps it with `bytes(v) == v@`, as `vstd` says of its
+    /// `as_ref`. The fields of a type that only points to its bytes must stay hidden from the proofs.
+    pub axiom fn io_buf_keeps_its_bytes<B: IoBuf>()
+        ensures
+            kept::<B>(),
+    ;
+
+    // What the rule gives: `as_ref` after a write through `as_mut` has the byte that was written, and the others as they
+    // were. If `as_ref` or `as_mut` loses its contract, Verus refuses this.
+    #[expect(dead_code, reason = "only Verus reads it")]
+    fn a_write_is_read_back<B: IoBuf>(mut b: B)
+        requires
+            bytes(&b).len() > 0,
+    {
+        proof!(io_buf_keeps_its_bytes::<B>());
+        let ghost was = bytes(&b);
+        b.as_mut()[0] = 7;
+        let now = b.as_ref();
+        assert(now@ == was.update(0, 7));
+    }
+
 }
 
 // Only the members that do not wait: Verus cannot read an `async fn` of a trait.

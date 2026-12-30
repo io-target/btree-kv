@@ -35,6 +35,9 @@ The first release on crates.io.
 - Devices: `io::file::FileDevice`, `sim::SimDevice` with faults and crashes
   for tests, and `uring::UringDevice` with the feature `uring` (Linux).
   Its `open_with` syncs the file once in the modes `WriteThrough` and `Fua`.
+- The documentation of `io::IoBuf` has a rule for whoever implements it:
+  `as_ref` and `as_mut` give the same bytes each time, until they are
+  written through `as_mut`.
 - `io::Device::quiesce` returns when every request that was started
   before it has ended, also the request of a call that was dropped. The
   default returns at once; a device that wraps another one must pass

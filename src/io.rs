@@ -21,6 +21,8 @@ pub mod sim;
 mod slice;
 #[cfg(feature = "verify")]
 pub(crate) mod trusted;
+#[cfg(verus_only)]
+pub(crate) use device::proof::buf;
 
 pub use clock::Clock;
 pub use device::{Device, Error, Geometry, IoBuf, IoResult, Result};

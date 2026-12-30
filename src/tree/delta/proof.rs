@@ -268,13 +268,13 @@ pub open(super) spec fn applied(old: Map<Seq<u8>, Seq<u8>>, new: Map<Seq<u8>, Se
 }
 
 /// What `apply` needs: a valid leaf.
-pub open(super) spec fn apply_pre(p: Seq<u8>) -> bool {
+pub open(in crate::tree) spec fn apply_pre(p: Seq<u8>) -> bool {
     valid_page(p) && is_leaf_of(p)
 }
 
 /// The contract of `apply`. `Ok`: the leaf is valid, the changes are whole, and the map of the leaf is the old one
 /// with the changes applied. `Err`: nothing is said of the page.
-pub open(super) spec fn apply_post(old: Seq<u8>, new: Seq<u8>, s: Seq<u8>, r: Result<(), &'static str>) -> bool {
+pub open(in crate::tree) spec fn apply_post(old: Seq<u8>, new: Seq<u8>, s: Seq<u8>, r: Result<(), &'static str>) -> bool {
     r is Ok ==> leaf_still(old, new) && whole_changes(s) && applied(view_of(old), view_of(new), s)
 }
 

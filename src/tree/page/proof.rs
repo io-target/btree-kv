@@ -3397,6 +3397,7 @@ pub open spec fn arrives_post(
     r matches Ok(checkpoint) ==> {
         &&& p.len() == psz && valid_page(p@)
         &&& sealed_at(p@, child.addr) && crc_in(p@) == child.crc && level_of(p@) == level
+        &&& level == 0 ==> is_leaf_of(p@)
         &&& checkpoint == lsn_of(p@)
     }
 }

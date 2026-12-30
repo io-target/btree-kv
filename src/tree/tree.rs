@@ -433,8 +433,11 @@ impl<D: Device + Clone> Tree<D> {
         let _loading = Loading(self, addr);
         let (r, buf) = self.dev.read_at(block, self.dev.alloc_for_read(psz)).await;
         self.reads.set(self.reads.get() + 1);
-        r.map_err(Error::Io)
-            .and_then(|()| self.core.borrow_mut().install(want, buf))
+        r.map_err(Error::Io).and_then(|()| {
+            let mut core = self.core.borrow_mut();
+            let limit = core.cache_pages();
+            core.install(want, buf, limit)
+        })
     }
 
     /// Call `f` with the value of `key`, which lies in a page of the tree. `None`: there is no such key.
@@ -3141,7 +3144,8 @@ pub(crate) mod tests {
                 level: 0,
                 scan: false,
             };
-            tree.core.borrow_mut().install(want, buf).unwrap();
+            let limit = tree.core.borrow().cache_pages();
+            tree.core.borrow_mut().install(want, buf, limit).unwrap();
             assert_eq!(tree.core.borrow().cache.state_of(old.addr), PageState::Absent);
             block_on(checkpoint).unwrap();
         }
@@ -5195,7 +5199,8 @@ pub(crate) mod tests {
         r.unwrap();
         // meanwhile a range delete drops that leaf, unread: it lies between the two ends of the range
         block_on(tree.del_range(&key(1000, 8), &key(4000, 8))).unwrap();
-        tree.core.borrow_mut().install(want, buf).unwrap();
+        let limit = tree.core.borrow().cache_pages();
+        tree.core.borrow_mut().install(want, buf, limit).unwrap();
         assert_eq!(
             tree.core.borrow().cache.state_of(want.child.addr),
             PageState::Absent,
@@ -5226,7 +5231,8 @@ pub(crate) mod tests {
         r.unwrap();
         block_on(tree.del_range(&key(1000, 8), &key(4000, 8))).unwrap();
         block_on(tree.checkpoint_begin(|| ())).unwrap();
-        tree.core.borrow_mut().install(want, buf).unwrap();
+        let limit = tree.core.borrow().cache_pages();
+        tree.core.borrow_mut().install(want, buf, limit).unwrap();
         assert_eq!(
             tree.core.borrow().cache.state_of(want.child.addr),
             PageState::Absent,
@@ -5269,7 +5275,8 @@ pub(crate) mod tests {
             [bitmap, lists, deltas, dir].concat().contains(&addr)
         });
         assert!(taken, "the store uses the address for itself");
-        tree.core.borrow_mut().install(want, buf).unwrap();
+        let limit = tree.core.borrow().cache_pages();
+        tree.core.borrow_mut().install(want, buf, limit).unwrap();
         assert_eq!(tree.core.borrow().cache.state_of(addr), PageState::Absent);
         assert!(block_on(tree.check()).is_ok());
     }

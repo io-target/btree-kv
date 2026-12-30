@@ -84,6 +84,20 @@ pub assume_specification<T>[ core::mem::replace::<T> ](dest: &mut T, src: T) -> 
 /// is a `mem::replace` of the content.
 pub assume_specification<T>[ core::cell::Cell::<T>::replace ](cell: &core::cell::Cell<T>, val: T) -> T;
 
+/// `std`: "Returns `true` if the option is a `Some` and the value inside of it matches a predicate." In the words of
+/// `vstd`'s contract for `Option::map`.
+pub assume_specification<T, F: FnOnce(T) -> bool>[ Option::<T>::is_some_and ](o: Option<T>, f: F) -> (r: bool)
+    requires
+        o.is_some() ==> f.requires((o.unwrap(),)),
+    ensures
+        o.is_none() ==> !r,
+        o.is_some() ==> f.ensures((o.unwrap(),), r),
+;
+
+/// A cell with the value. Nothing is said of the value, as for `replace`. `std`: "Creates a new `Cell` containing the
+/// given value." It cannot panic: it wraps the value.
+pub assume_specification<T>[ core::cell::Cell::<T>::new ](value: T) -> core::cell::Cell<T>;
+
 /// The hasher of the maps by address is a valid one: two hashers it builds give the same hash after the same writes.
 /// `BuildHasherDefault` makes each one with `default`, which gives the number 0, and `AddrHasher` has no other state
 /// and calls nothing that could differ from one time to the next. In the words of `vstd`'s axiom for the default
