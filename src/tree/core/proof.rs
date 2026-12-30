@@ -50,11 +50,6 @@ pub struct ExHop(Hop);
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExCkpt<B>(Ckpt<B>);
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[expect(dead_code, reason = "only Verus reads it")]
-pub struct ExAddrHasher(crate::tree::addr::AddrHasher);
-
 // Two types of `std` that `vstd` does not declare: the hasher of the maps by address, and the cell of `referenced`.
 #[verifier::external_type_specification]
 #[verifier::external_body]
