@@ -211,8 +211,9 @@ pub open(super) spec fn evict_pre<B: IoBuf>(c: Cache<B>, f: u32) -> bool {
     holds_page(&c, f) && !c.frames@[f as int].unwrap().dirty
 }
 
+/// The length is for `make_room`, which ends because the map gets shorter.
 pub open(super) spec fn evict_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32) -> bool {
-    gone(old, now, f)
+    gone(old, now, f) && now.map@.len() == old.map@.len() - 1
 }
 
 /// What nothing checks: no frame holds a page of this address yet, and with one more place there are still fewer
@@ -269,6 +270,60 @@ pub open(super) spec fn state_of_post<B: IoBuf>(c: &Cache<B>, addr: u64, r: Page
 
 pub open(super) spec fn dirty_pages_post<B: IoBuf>(c: &Cache<B>, r: usize) -> bool {
     r == count(marks(c.frames@))
+}
+
+/// What nothing checks: fewer than `u64::MAX` evictions so far.
+pub open(super) spec fn evict_one_pre<B: IoBuf>(c: Cache<B>) -> bool {
+    inv(&c) && c.evictions < u64::MAX
+}
+
+/// The page in frame `f` left. It was clean, and its buffer was not out.
+pub open(super) spec fn left<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32) -> bool {
+    &&& holds_buf(&old, f)
+    &&& !old.frames@[f as int].unwrap().dirty
+    &&& now.frames@ == old.frames@.update(f as int, None)
+    &&& now.map@ == old.map@.remove(old.frames@[f as int].unwrap().addr)
+    &&& now.map@.len() == old.map@.len() - 1
+}
+
+/// The contract of `evict_one`: `true` if one page left, `false` if none did. Which one is not said: that depends on
+/// the "used lately" bit, of which the proofs know nothing.
+pub open(super) spec fn evict_one_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, r: bool) -> bool {
+    &&& inv(&now)
+    &&& now.cache_pages == old.cache_pages && now.installs == old.installs
+    &&& if r {
+        now.evictions == old.evictions + 1 && exists|f: u32| #![trigger old.frames@[f as int]] left(old, now, f)
+    } else {
+        now == Cache { hand: now.hand, ..old }
+    }
+}
+
+/// The loop of `evict_one`: until a page leaves, only the hand moves.
+pub open(super) spec fn turning<B: IoBuf>(old: Cache<B>, now: Cache<B>, n: usize) -> bool {
+    &&& evict_one_pre(old) && inv(&now)
+    &&& n == now.frames@.len()
+    &&& now == Cache { hand: now.hand, ..old }
+}
+
+/// What nothing checks: the count of evictions has room for every page in memory.
+pub open(super) spec fn make_room_pre<B: IoBuf>(c: Cache<B>) -> bool {
+    inv(&c) && c.evictions + c.map@.len() < u64::MAX
+}
+
+/// The contract of `make_room`: a page that left was clean, and its buffer was not out. Every other frame is as before.
+pub open(super) spec fn make_room_post<B: IoBuf>(old: Cache<B>, now: Cache<B>) -> bool {
+    &&& inv(&now)
+    &&& now.cache_pages == old.cache_pages && now.installs == old.installs
+    &&& now.frames@.len() == old.frames@.len()
+    &&& forall|i: int| 0 <= i < old.frames@.len() ==> #[trigger] now.frames@[i] == old.frames@[i] || {
+        &&& now.frames@[i] is None
+        &&& !old.frames@[i].unwrap().dirty && old.frames@[i].unwrap().buf is Some
+    }
+}
+
+/// The loop of `make_room`.
+pub open(super) spec fn making_room<B: IoBuf>(old: Cache<B>, now: Cache<B>) -> bool {
+    make_room_pre(now) && make_room_post(old, now)
 }
 
 /// The loop of `count_dirty`: `n` is the count of the first `i` places.
