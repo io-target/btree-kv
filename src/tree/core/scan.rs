@@ -52,7 +52,7 @@ impl<D: Device> Core<D> {
         let mut range = Range::default();
         let mut frame = self.resident(self.root, self.height - 1)?;
         for level in (1..self.height).rev() {
-            let p = self.buf(frame);
+            let p = self.cache.buf(frame);
             let i = page::route(p, &cur.next);
             range = self.narrow(range, frame, i)?;
             if i + 1 < page::nslots(p) {
@@ -68,7 +68,7 @@ impl<D: Device> Core<D> {
             };
         }
         self.check_leaf(range, frame)?;
-        let p = self.buf(frame);
+        let p = self.cache.buf(frame);
         let from = page::search(p, &cur.next).unwrap_or_else(|i| i);
         let mut key = std::mem::take(&mut cur.key);
         for i in from..page::nslots(p) {
@@ -101,9 +101,9 @@ impl<D: Device> Core<D> {
     pub fn find_le(&self, key: &[u8]) -> Try<Option<Pos>> {
         // most keys lie between two keys of their leaf: then it is the right one, as in `find`
         let frame = self.find_leaf(key)?;
-        match page::search(self.buf(frame), key) {
+        match page::search(self.cache.buf(frame), key) {
             Ok(index) => return Ok(Some(Pos { frame, index })),
-            Err(i) if i > 0 && i < page::nslots(self.buf(frame)) => return Ok(Some(Pos { frame, index: i - 1 })),
+            Err(i) if i > 0 && i < page::nslots(self.cache.buf(frame)) => return Ok(Some(Pos { frame, index: i - 1 })),
             Err(_) => {}
         }
         // descend, and note the nearest subtree to the left: the answer is its last key if this leaf has none
@@ -111,7 +111,7 @@ impl<D: Device> Core<D> {
         let mut range = Range::default();
         let mut frame = self.resident(self.root, self.height - 1)?;
         for level in (1..self.height).rev() {
-            let p = self.buf(frame);
+            let p = self.cache.buf(frame);
             let i = page::route(p, key);
             if i > 0 {
                 left = Some((range, frame, i - 1, level));
@@ -120,7 +120,7 @@ impl<D: Device> Core<D> {
             frame = self.resident(page::child(p, i), level - 1)?;
         }
         self.check_leaf(range, frame)?;
-        let at = match page::search(self.buf(frame), key) {
+        let at = match page::search(self.cache.buf(frame), key) {
             Ok(i) => Some(i),
             Err(i) => i.checked_sub(1),
         };
@@ -133,11 +133,11 @@ impl<D: Device> Core<D> {
         loop {
             range = self.narrow(range, frame, index)?;
             level -= 1;
-            frame = self.resident(page::child(self.buf(frame), index), level)?;
+            frame = self.resident(page::child(self.cache.buf(frame), index), level)?;
             if level == 0 {
                 self.check_leaf(range, frame)?;
             }
-            let Some(last) = page::nslots(self.buf(frame)).checked_sub(1) else {
+            let Some(last) = page::nslots(self.cache.buf(frame)).checked_sub(1) else {
                 debug_assert!(false, "an empty page below the root");
                 return Ok(None);
             };

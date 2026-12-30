@@ -1,0 +1,194 @@
+//! The page cache of the tree: the pages in memory, each in a frame, the map that finds a frame by the address of its
+//! page, and the clock that chooses the page to evict.
+//!
+//! It knows neither the bitmap nor the running checkpoint: a step that needs one of them too is in `core.rs`.
+
+use super::{Frame, PageState};
+use crate::io::IoBuf;
+use crate::tree::addr::AddrMap;
+use std::slice::GetDisjointMutError;
+
+#[cfg(feature = "verify")]
+mod proof;
+
+#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
+pub(crate) struct Cache<B> {
+    frames: Vec<Option<Frame<B>>>,
+    free_frames: Vec<u32>,
+    map: AddrMap<u32>,
+    /// Number of frames with the dirty mark: kept as a count, because every commit asks for it.
+    dirty: usize,
+    /// Most pages to keep in memory. Dirty pages cannot leave, so there may be more for a while.
+    cache_pages: usize,
+    /// The clock hand: the next frame to look at for eviction.
+    hand: usize,
+    /// Counts installs and evictions.
+    installs: u64,
+    evictions: u64,
+}
+
+impl<B: IoBuf> Cache<B> {
+    pub(super) fn new(cache_pages: usize) -> Self {
+        Cache {
+            frames: Vec::new(),
+            free_frames: Vec::new(),
+            map: AddrMap::default(),
+            dirty: 0,
+            cache_pages,
+            hand: 0,
+            installs: 0,
+            evictions: 0,
+        }
+    }
+
+    /// The limit it was made with. [`Core::cache_pages`](super::Core::cache_pages) says if it applies now.
+    pub(super) fn limit(&self) -> usize {
+        self.cache_pages
+    }
+
+    /// The frame of each page in memory, by the address of the page.
+    pub(super) fn map(&self) -> &AddrMap<u32> {
+        &self.map
+    }
+
+    /// All frames; `None`: an empty place.
+    pub(super) fn frames(&self) -> &[Option<Frame<B>>] {
+        &self.frames
+    }
+
+    /// Two frames at once, to move entries from one page to the other.
+    pub(super) fn pair_mut(&mut self, a: u32, b: u32) -> Result<[&mut Option<Frame<B>>; 2], GetDisjointMutError> {
+        self.frames.get_disjoint_mut([a as usize, b as usize])
+    }
+
+    /// Take the page in frame `f` out of memory, dirty or not.
+    pub(super) fn take(&mut self, f: u32) -> Frame<B> {
+        let frame = self.frames[f as usize].take().expect("a live frame");
+        self.map.remove(&frame.addr);
+        self.free_frames.push(f);
+        self.dirty -= usize::from(frame.dirty);
+        frame
+    }
+
+    /// The page in frame `f` moved from the address `old` to `new`.
+    pub(super) fn readdress(&mut self, f: u32, old: u64, new: u64) {
+        self.map.remove(&old);
+        self.map.insert(new, f);
+    }
+
+    /// Count an install, and return its number.
+    pub(super) fn next_install(&mut self) -> u64 {
+        self.installs += 1;
+        self.installs
+    }
+
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::live(self, f) ensures proof::frame_post(self, f, r)))]
+    pub(super) fn frame(&self, f: u32) -> &Frame<B> {
+        self.frames[f as usize].as_ref().expect("a live frame")
+    }
+
+    pub(super) fn frame_mut(&mut self, f: u32) -> &mut Frame<B> {
+        self.frames[f as usize].as_mut().expect("a live frame")
+    }
+
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::in_memory(self, f)))]
+    pub(super) fn buf(&self, f: u32) -> &[u8] {
+        self.frame(f).buf.as_ref().expect("the page is in memory").as_ref()
+    }
+
+    pub(super) fn buf_mut(&mut self, f: u32) -> &mut [u8] {
+        self.frame_mut(f).buf.as_mut().expect("the page is in memory").as_mut()
+    }
+
+    pub(super) fn add_frame(&mut self, frame: Frame<B>) -> u32 {
+        let addr = frame.addr;
+        let f = match self.free_frames.pop() {
+            Some(f) => {
+                self.frames[f as usize] = Some(frame);
+                f
+            }
+            None => {
+                self.frames.push(Some(frame));
+                (self.frames.len() - 1) as u32
+            }
+        };
+        self.map.insert(addr, f);
+        self.dirty += usize::from(self.frame(f).dirty);
+        f
+    }
+
+    /// Set the dirty mark of frame `f`, keeping the count of dirty pages right.
+    pub(super) fn set_dirty(&mut self, f: u32, dirty: bool) {
+        let was = std::mem::replace(&mut self.frame_mut(f).dirty, dirty);
+        self.dirty = self.dirty + usize::from(dirty) - usize::from(was);
+    }
+
+    /// Forget a clean page; it stays on the device.
+    pub fn evict(&mut self, f: u32) {
+        let frame = self.frames[f as usize].take().expect("a live frame");
+        debug_assert!(!frame.dirty);
+        debug_assert_eq!(self.map.get(&frame.addr), Some(&f), "one frame per address");
+        self.map.remove(&frame.addr);
+        self.free_frames.push(f);
+    }
+
+    /// Where the page at `addr` is right now.
+    pub fn state_of(&self, addr: u64) -> PageState {
+        match self.map.get(&addr) {
+            None => PageState::Absent,
+            Some(&f) if self.frame(f).buf.is_some() => PageState::Ready,
+            Some(_) => PageState::Busy,
+        }
+    }
+
+    /// Evict pages until there is room for one more, as far as pages can leave.
+    pub fn make_room(&mut self, limit: usize) {
+        while self.map.len() >= limit && self.evict_one() {}
+    }
+
+    /// CLOCK: go round the frames; a page that was used since the hand last passed gets another round, the first one
+    /// that was not is evicted. A page cannot leave while it is dirty, while its buffer is out, or shortly after it
+    /// came in (the task that asked for it has not used it yet). `false`: no page can leave now.
+    fn evict_one(&mut self) -> bool {
+        let n = self.frames.len();
+        let fresh = (self.cache_pages / 2) as u64;
+        for _ in 0..2 * n {
+            let f = self.hand;
+            self.hand = (self.hand + 1) % n;
+            let Some(frame) = &self.frames[f] else {
+                continue;
+            };
+            let just_came = frame.installed.is_some_and(|at| self.installs - at < fresh);
+            if frame.dirty || frame.buf.is_none() || just_came {
+                continue;
+            }
+            if !frame.referenced.replace(false) {
+                self.evict(f as u32);
+                self.evictions += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Number of dirty pages in memory.
+    pub fn dirty_pages(&self) -> usize {
+        debug_assert_eq!(self.dirty, self.frames.iter().flatten().filter(|f| f.dirty).count());
+        self.dirty
+    }
+
+    #[cfg(test)]
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    /// Forget every clean page, so that the next use loads it again.
+    #[cfg(test)]
+    pub fn evict_clean(&mut self) {
+        for f in 0..self.frames.len() as u32 {
+            if self.frames[f as usize].as_ref().is_some_and(|fr| !fr.dirty) {
+                self.evict(f);
+            }
+        }
+    }
+}

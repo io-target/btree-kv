@@ -50,6 +50,8 @@ against the source.
  src/tree/page.rs              the slotted page
  src/tree/page/proof.rs        what Verus proves about `validate`, the read accessors, `rebuild`, `clear`, the inserts, `remove`, `set_value` and `split` (feature `verify`)
  src/tree/core.rs              Core: every step that does not wait
+ src/tree/core/cache.rs        Cache: the pages in memory, the map by address, the choice of the page to evict
+ src/tree/core/cache/proof.rs  what Verus proves about `frame` and `buf` (feature `verify`)
  src/tree/core/scan.rs         Cursor, one scan step, predecessor
  src/tree/tree.rs              Tree: the async layer
  src/tree/batch.rs             Batch and its byte format
@@ -132,7 +134,8 @@ most files. The tests of `core.rs` are in `tree.rs`.
 | File | Lines | Key items | Notes |
 |---|---|---|---|
 | `page.rs` | 1,333 | `search`, `route`, `insert_leaf`, `insert_child`, `remove`, `split`, `seal`, `validate`, `ChildRef` | Plain functions over `&[u8]`. After `validate` returns `Ok`, no accessor can panic |
-| `core.rs` | 2,215 | `Core`, `Frame`, `Want`, `Stop`, `PageState`, `Base`, `Ckpt` | The heart. See the table below |
+| `core.rs` | 2,670 | `Core`, `Frame`, `Want`, `Stop`, `PageState`, `Base`, `Ckpt` | The heart. See the table below |
+| `core/cache.rs` | 194 | `Cache` | Its fields are private to the file. It knows neither the bitmap nor the running checkpoint |
 | `core/scan.rs` | 135 | `Cursor`, `Core::scan_leaf`, predecessor | A cursor is a key |
 | `tree.rs` | 2,595 | `Tree`, `Config` | Two thirds of the file are tests. `make_available` turns a `Want` into a read or a wait |
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
@@ -146,7 +149,7 @@ Where things are inside `core.rs`:
 
 | Topic | Functions |
 |---|---|
-| Cache | `add_frame`, `resident`, `install`, `evict_one`, `state_of` |
+| Cache | `resident`, `install`; in `core/cache.rs`: `add_frame`, `make_room`, `evict_one`, `state_of` |
 | Copy on write | `touch`, `new_page`, `drop_page` |
 | Point operations | `find`, `put_in`, `del_in`, `split_page`, `add_child` |
 | Batch | `apply` (prepare, then apply), `check_entry` |
@@ -260,7 +263,7 @@ A short path for someone in a hurry: stops 3, 8, 9 and 12.
 | Where is the root slot written? | `Tree::checkpoint_end`, `Core::ckpt_slot_page` |
 | How does group commit work? | `Wal::durable` |
 | How does replay find the end of the log? | `Wal::open`, `read_unit` |
-| How does eviction choose a page? | `Core::evict_one` |
+| How does eviction choose a page? | `Cache::evict_one` |
 | Where are checkpoint triggers? | `Store::wants_checkpoint`, `Store::run`, `Config::check` |
 | What makes a commit wait? | The loop in `Store::commit_with` |
 | Where is a new file written in full? | `io::file::fill` (crate-private) |

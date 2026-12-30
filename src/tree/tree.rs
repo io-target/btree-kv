@@ -120,7 +120,8 @@ impl<D: Device> Drop for NoLimit<'_, D> {
         // the closure of a read may drop a check, and the tree is borrowed there: then the next page that comes in,
         // or the end of a checkpoint, makes room
         if let Ok(mut core) = self.0.try_borrow_mut() {
-            core.make_room();
+            let limit = core.cache_pages();
+            core.cache.make_room(limit);
         }
     }
 }
@@ -412,7 +413,7 @@ impl<D: Device + Clone> Tree<D> {
         let addr = want.child.addr;
         let (state, psz, block) = {
             let core = self.core.borrow();
-            (core.state_of(addr), core.page_size(), core.block_of(addr))
+            (core.cache.state_of(addr), core.page_size(), core.block_of(addr))
         };
         match state {
             PageState::Ready => return Ok(()),
@@ -957,13 +958,13 @@ impl<D: Device + Clone> Tree<D> {
 
     /// Number of dirty pages in memory.
     pub fn dirty_pages(&self) -> usize {
-        self.core.borrow().dirty_pages()
+        self.core.borrow().cache.dirty_pages()
     }
 
     /// Number of pages evicted so far.
     #[cfg(test)]
     pub fn evictions(&self) -> u64 {
-        self.core.borrow().evictions()
+        self.core.borrow().cache.evictions()
     }
 
     /// Number of pages in memory.
@@ -975,7 +976,7 @@ impl<D: Device + Clone> Tree<D> {
     /// Forget every clean page, so that the next use loads it again.
     #[cfg(test)]
     pub fn evict_clean(&self) {
-        self.core.borrow_mut().evict_clean();
+        self.core.borrow_mut().cache.evict_clean();
     }
 }
 
@@ -2148,7 +2149,7 @@ pub(crate) mod tests {
             if let Some(level) = evicted {
                 let mut core = t.0.core.borrow_mut();
                 let f = core.clean_pages(level)[0].0;
-                core.evict(f);
+                core.cache.evict(f);
             }
             // entry 2 lies wholly inside the range
             block_on(t.0.del_range(&from, &to)).unwrap();
@@ -2196,7 +2197,7 @@ pub(crate) mod tests {
                         let entry = usize::from(state == "evicted");
                         let waits = page::child(core.page_mut(second), entry);
                         let f = core.clean_pages(level - 1).iter().find(|p| p.1 == waits).unwrap().0;
-                        core.evict(f);
+                        core.cache.evict(f);
                     }
                 }
                 let mut b = Batch::new();
@@ -2266,7 +2267,7 @@ pub(crate) mod tests {
             let named = page::child(core.page_mut(above[1].0), 1);
             page::set_child(core.page_mut(above[0].0), 1, named);
             let f = core.clean_pages(1).iter().find(|p| p.1 == named).unwrap().0;
-            core.evict(f);
+            core.cache.evict(f);
         }
         // everything before the page goes, so that its separator leads to it
         let end = [below(&start), vec![0]].concat();
@@ -2297,7 +2298,7 @@ pub(crate) mod tests {
             page::set_child(p, 0, named);
             let keys = (page::key(p, 2).into_owned(), page::key(p, 1).into_owned());
             let f = core.clean_pages(1).iter().find(|p| p.1 == named).unwrap().0;
-            core.evict(f);
+            core.cache.evict(f);
             (keys.0, keys.1, named.addr)
         };
         // the entries 0 and 1 stay, a read brings the dead page in, and then entry 1 goes too
@@ -2369,7 +2370,7 @@ pub(crate) mod tests {
         {
             let mut core = t.0.core.borrow_mut();
             let f = core.clean_pages(0)[0].0;
-            core.evict(f);
+            core.cache.evict(f);
         }
         block_on(t.0.del_range(&below(&from), &to)).unwrap();
         // the checkpoint reads the dead page, and it is refused
@@ -2605,7 +2606,7 @@ pub(crate) mod tests {
             let mut core = t.0.core.borrow_mut();
             let addr = core.clean_pages(0)[0].1.addr;
             core.chain_on(ChildRef { addr, crc: 7 }, 1, vec![0; 60 << 10]);
-            core.evict_clean();
+            core.cache.evict_clean();
         }
         let mut flush = std::pin::pin!(t.0.checkpoint(&[]));
         let ended = (0..10_000).find_map(|_| poll_once(flush.as_mut()));
@@ -2628,7 +2629,7 @@ pub(crate) mod tests {
         t.apply(&b).unwrap();
         // The whole page above these leaves dies. The way to their keys now leads to the page on the left, which is not
         // in memory and damaged on the device.
-        t.0.core.borrow_mut().evict(left);
+        t.0.core.borrow_mut().cache.evict(left);
         t.dev().flip_byte(at.addr, 100);
         block_on(t.0.del_range(&from, &to)).unwrap();
         t.flush();
@@ -2669,7 +2670,7 @@ pub(crate) mod tests {
             {
                 let mut core = t.0.core.borrow_mut();
                 core.write_whole();
-                core.evict(above[evicted].0);
+                core.cache.evict(above[evicted].0);
             }
             let mut b = Batch::new();
             if again {
@@ -3141,7 +3142,7 @@ pub(crate) mod tests {
                 scan: false,
             };
             tree.core.borrow_mut().install(want, buf).unwrap();
-            assert_eq!(tree.core.borrow().state_of(old.addr), PageState::Absent);
+            assert_eq!(tree.core.borrow().cache.state_of(old.addr), PageState::Absent);
             block_on(checkpoint).unwrap();
         }
         // that address stays a page of the bitmap: the next whole bitmap gives it up, once
@@ -3358,7 +3359,7 @@ pub(crate) mod tests {
                     page::set_child(root, damaged, good);
                     if state == "evicted" {
                         let f = core.clean_pages(level).iter().find(|p| p.1 == good).unwrap().0;
-                        core.evict(f);
+                        core.cache.evict(f);
                     }
                 }
                 // entry 4 lies wholly inside the range, and the pages of the entries 3 and 5 get empty
@@ -3406,7 +3407,7 @@ pub(crate) mod tests {
                     let sep = (0..6).map(|i| page::key(root, i).into_owned()).collect();
                     if !cached {
                         let f = core.clean_pages(0)[4].0;
-                        core.evict(f);
+                        core.cache.evict(f);
                     }
                     sep
                 };
@@ -3450,12 +3451,12 @@ pub(crate) mod tests {
                 let shared = core.clean_pages(0).iter().find(|p| p.1 == named).unwrap().0;
                 (from, to, lost, named.addr, shared)
             };
-            t.0.core.borrow_mut().evict(shared);
+            t.0.core.borrow_mut().cache.evict(shared);
             block_on(t.0.del_range(&from, &to)).unwrap();
             let bad = block_on(t.0.get(&lost));
             assert!(matches!(bad, Err(Error::Corrupt(_))), "{second}: {bad:?}");
             // the page is gone: its address is not in use
-            assert_eq!(t.0.core.borrow().state_of(addr), PageState::Absent, "{second}");
+            assert_eq!(t.0.core.borrow().cache.state_of(addr), PageState::Absent, "{second}");
         }
     }
 
@@ -3607,7 +3608,7 @@ pub(crate) mod tests {
                 let sep = [2, 3, 5].map(|i| page::key(root, i).into_owned());
                 if !cached {
                     let f = core.clean_pages(0).iter().find(|p| p.1 == good).unwrap().0;
-                    core.evict(f);
+                    core.cache.evict(f);
                 }
                 (sep, good.addr)
             };
@@ -3725,7 +3726,7 @@ pub(crate) mod tests {
                     };
                     for child in evicted {
                         let f = core.frame_at(child.addr);
-                        core.evict(f);
+                        core.cache.evict(f);
                     }
                 }
                 if state == "damaged" {
@@ -3749,7 +3750,7 @@ pub(crate) mod tests {
                         assert_eq!(got, Ok(Some(vec![0; 300])), "{at} {n}");
                     }
                 }
-                let stays = t.0.core.borrow().state_of(way[0].addr) != PageState::Absent;
+                let stays = t.0.core.borrow().cache.state_of(way[0].addr) != PageState::Absent;
                 assert_eq!(stays, state == "damaged", "{at}");
             }
         }
@@ -3772,7 +3773,7 @@ pub(crate) mod tests {
                 }
                 let mut core = t.0.core.borrow_mut();
                 core.chain_on_root(changes);
-                core.evict_clean();
+                core.cache.evict_clean();
             } else {
                 {
                     let mut core = t.0.core.borrow_mut();
@@ -5196,7 +5197,7 @@ pub(crate) mod tests {
         block_on(tree.del_range(&key(1000, 8), &key(4000, 8))).unwrap();
         tree.core.borrow_mut().install(want, buf).unwrap();
         assert_eq!(
-            tree.core.borrow().state_of(want.child.addr),
+            tree.core.borrow().cache.state_of(want.child.addr),
             PageState::Absent,
             "the stale leaf stays out"
         );
@@ -5227,7 +5228,7 @@ pub(crate) mod tests {
         block_on(tree.checkpoint_begin(|| ())).unwrap();
         tree.core.borrow_mut().install(want, buf).unwrap();
         assert_eq!(
-            tree.core.borrow().state_of(want.child.addr),
+            tree.core.borrow().cache.state_of(want.child.addr),
             PageState::Absent,
             "the end of the checkpoint frees this address"
         );
@@ -5269,7 +5270,7 @@ pub(crate) mod tests {
         });
         assert!(taken, "the store uses the address for itself");
         tree.core.borrow_mut().install(want, buf).unwrap();
-        assert_eq!(tree.core.borrow().state_of(addr), PageState::Absent);
+        assert_eq!(tree.core.borrow().cache.state_of(addr), PageState::Absent);
         assert!(block_on(tree.check()).is_ok());
     }
 }

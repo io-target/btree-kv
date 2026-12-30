@@ -1,4 +1,4 @@
-//! What Verus proves about the steps of the tree: so far, that it reads [`Core`] at all, and three small functions.
+//! What Verus proves about the steps of the tree: so far, that it reads [`Core`] at all, and one small function.
 //! Only the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts:
 //! a plain build erases them.
 
@@ -68,22 +68,6 @@ pub struct ExBuildHasherDefault<H>(core::hash::BuildHasherDefault<H>);
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExCell<T: ?Sized>(core::cell::Cell<T>);
 
-/// Frame `f` holds a page.
-pub open(super) spec fn live<D: Device>(c: &Core<D>, f: u32) -> bool {
-    f < c.frames@.len() && c.frames@[f as int] is Some
-}
-
-/// The contract of `frame`: the frame in place `f`, and no other.
-pub open(super) spec fn frame_post<D: Device>(c: &Core<D>, f: u32, r: &Frame<D::Buf>) -> bool {
-    c.frames@[f as int] == Some(*r)
-}
-
-/// Frame `f` holds a page, and its buffer is not out for a device write. Then no `expect` in `buf` fails. What the
-/// `as_ref` of the buffer does is up to its type.
-pub open(super) spec fn in_memory<D: Device>(c: &Core<D>, f: u32) -> bool {
-    live(c, f) && c.frames@[f as int].unwrap().buf is Some
-}
-
 /// What `check_entry` needs: a page so large that `max_entry` does not go below zero, and two lengths whose sum is a
 /// `usize`. Rust gives the second for any two slices, since none is longer than `isize::MAX`; Verus does not know it.
 pub open(super) spec fn entry_pre(psz: usize, key: &[u8], val: &[u8]) -> bool {
@@ -113,27 +97,8 @@ pub open(super) spec fn entry_post(psz: usize, key: &[u8], val: &[u8], r: Result
     }
 }
 
-// If `frame` loses its contract, Verus refuses this call. Without the call, Verus would pass and verify less.
-#[expect(dead_code, reason = "only Verus reads it")]
-fn frame_keeps_its_contract<D: Device>(c: &Core<D>, f: u32) -> (r: &Frame<D::Buf>)
-    requires
-        live(c, f),
-    ensures
-        frame_post(c, f, r),
-{
-    c.frame(f)
-}
-
-// The same for `buf`.
-#[expect(dead_code, reason = "only Verus reads it")]
-fn buf_keeps_its_contract<D: Device>(c: &Core<D>, f: u32) -> &[u8]
-    requires
-        in_memory(c, f),
-{
-    c.buf(f)
-}
-
-// The same for `check_entry`.
+// If `check_entry` loses its contract, Verus refuses this call. Without the call, Verus would pass and verify
+// less.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn check_entry_keeps_its_contract<D: Device>(c: &Core<D>, key: &[u8], val: &[u8]) -> (r: Result<()>)
     requires
