@@ -2171,6 +2171,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Bytes of directory entries in one directory page.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::sized(self) ensures proof::dir_page_post(self, r)))]
     fn dir_page_bytes(&self) -> usize {
         meta::bits_per_page(self.psz) / meta::DIR_ENTRY * meta::DIR_ENTRY
     }

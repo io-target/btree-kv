@@ -48,7 +48,7 @@ const INCOMPAT_KNOWN: u64 = 0;
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SLOT_HDR: usize = 128;
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
-const BITS_HDR: usize = 32;
+pub(super) const BITS_HDR: usize = 32;
 /// Longest caller meta a root slot carries.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 pub const MAX_META: usize = 256;

@@ -13,6 +13,7 @@ use crate::tree::Result;
 #[cfg(verus_only)]
 use crate::tree::{
     alloc::proof as alloc,
+    meta::{BITS_HDR, DIR_ENTRY},
     page::proof::{max_entry_pre, max_key_of},
     page::{HDR, MAX_PAGE, MIN_PAGE},
 };
@@ -220,6 +221,11 @@ pub open(super) spec fn thin_post<D: Device>(c: &Core<D>, r: usize) -> bool {
     r == (c.psz - HDR) / 3
 }
 
+/// The most whole entries that the room of a page holds, in bytes. At least one: the callers divide by it.
+pub open(super) spec fn dir_page_post<D: Device>(c: &Core<D>, r: usize) -> bool {
+    r == (c.psz - BITS_HDR) / DIR_ENTRY as int * DIR_ENTRY && r >= DIR_ENTRY
+}
+
 // Uses each contract. Without these calls Verus would say nothing if a function lost its attribute line: it would only
 // verify less.
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
@@ -238,6 +244,8 @@ fn the_numbers_keep_their_contracts<D: Device>(c: &Core<D>, addr: u64)
     assert(alloc::free_post(c.alloc, free));
     proof!(a_page_has_a_block(c, addr));
     let (block, thin) = (c.block_of(addr), c.thin());
+    let dir = c.dir_page_bytes();
+    assert(dir == (c.psz - BITS_HDR) / DIR_ENTRY as int * DIR_ENTRY && dir > 0);
     assert(block == addr * c.bpp && thin == (c.psz - HDR) / 3);
 }
 
