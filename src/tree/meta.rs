@@ -95,7 +95,7 @@ fn chain_at(p: &[u8], at: usize) -> (ChildRef, u32) {
 }
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::holds(old(p), at, 4) ensures proof::put_u32_post(old(p), final(p), at, v)))]
-fn put_u32(p: &mut [u8], at: usize, v: u32) {
+pub(super) fn put_u32(p: &mut [u8], at: usize, v: u32) {
     p[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 

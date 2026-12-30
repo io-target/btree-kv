@@ -13,7 +13,7 @@
 //!
 
 use crate::io::crc32c;
-use crate::tree::meta::{u32_at, u64_at};
+use crate::tree::meta::{put_u32, put_u64, u32_at, u64_at};
 use crate::tree::page::{self, ChildRef};
 #[cfg(feature = "verify")]
 use vstd::prelude::*;
@@ -178,25 +178,23 @@ pub(crate) fn append(p: &mut [u8], used: &mut usize, e: Entry<'_>) -> bool {
         return false;
     };
     let at = *used;
-    p[at..at + 8].copy_from_slice(&e.base.addr.to_le_bytes());
-    p[at + 8..at + 12].copy_from_slice(&e.base.crc.to_le_bytes());
-    p[at + 12..at + 20].copy_from_slice(&e.checkpoint.to_le_bytes());
-    let len = e.changes.len() as u32 | if e.restart { RESTART } else { 0 };
-    p[at + 20..at + 24].copy_from_slice(&len.to_le_bytes());
     p[at + ENTRY_HDR..end].copy_from_slice(e.changes);
-    let count = u32_at(p, 16) + 1;
-    p[16..20].copy_from_slice(&count.to_le_bytes());
+    put_u64(p, at, e.base.addr);
+    put_u32(p, at + 8, e.base.crc);
+    put_u64(p, at + 12, e.checkpoint);
+    put_u32(p, at + 20, e.changes.len() as u32 | if e.restart { RESTART } else { 0 });
+    put_u32(p, 16, u32_at(p, 16) + 1);
     *used = end;
     true
 }
 
 /// Finish a delta page for writing at `addr`. Returns its checksum.
 pub(crate) fn seal(p: &mut [u8], addr: u64, used: usize) -> u32 {
-    p[4..8].copy_from_slice(&MAGIC.to_le_bytes());
-    p[8..16].copy_from_slice(&addr.to_le_bytes());
-    p[20..24].copy_from_slice(&(used as u32).to_le_bytes());
+    put_u32(p, 4, MAGIC);
+    put_u64(p, 8, addr);
+    put_u32(p, 20, used as u32);
     let crc = crc32c(0, &p[4..]);
-    p[0..4].copy_from_slice(&crc.to_le_bytes());
+    put_u32(p, 0, crc);
     crc
 }
 
