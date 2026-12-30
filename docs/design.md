@@ -5129,21 +5129,43 @@ Test: a wrong body and a weaker contract are refused.
 
 `Core<D: Device>` in `src/tree/core.rs` holds every step of the tree that
 does not wait. Verus can put a contract on a method only if it knows the
-type of `self`, and the traits and types in it. Now it does, and three small
-functions have the first contracts.
+type of `self`, and the traits and types in it. Now it does. Two functions of
+the cache, `check_entry` and the functions on the plain numbers of `Core`
+have contracts.
 
 The page cache is a type of its own, `Cache<B>` in `src/tree/core/cache.rs`:
 the frames, the map by address, the free places, the count of dirty frames
 and the clock. `Core` has it in one field and reaches it only through its
 functions. It names no `Device`. What also needs the bitmap or the running
-checkpoint stays in `Core`. `frame` and `buf` are functions of `Cache`,
-`check_entry` is one of `Core`.
+checkpoint stays in `Core`. `frame` and `buf` are functions of `Cache`, the
+others here are functions of `Core`.
 
 | Function | Proved |
 |---|---|
 | `frame(f)` | It gives the frame in place `f`, and does not panic |
 | `buf(f)` | Neither `expect` in it fails, nor the index. Nothing about the bytes, or about the `as_ref` of the buffer type |
 | `check_entry(key, val)` | `Ok` exactly if the key has at most `psz / 8` bytes, and key and value together at most `psz / 4 - 32`. Otherwise `KeyTooLong` or `EntryTooLarge`, the key first, with the length and the limit that it passed |
+| `height`, `seq`, `meta`, `page_size`, `fold_skipped` | They give their field |
+| `checkpoint_began`, `has_dead` | `true` exactly if there is a checkpoint, or a dead subtree |
+| `delta_stats` | The number of entries of the map of delta pages, and the bytes of the chains |
+| `free_pages` | What `Bitmap::free` gives (section 57). Outside `alloc.rs` that contract and the validity of the bitmap are closed names: a proof in `core.rs` that needs more needs a lemma of `alloc` first |
+| `block_of(addr)` | The address times the blocks of a page, and the product fits in a `u64` |
+| `thin` | A third of a page after its header. The difference does not go below zero |
+| `dir_page_bytes` | The most whole directory entries that fit in a page after its header, in bytes. At least one, so its callers do not divide by zero |
+
+The last three rest on an invariant of three numbers, `sized` in
+`src/tree/core/proof.rs`. `Core::with` sets them, and nothing changes them
+after it:
+
+| What holds | Why |
+|---|---|
+| The page size is between `MIN_PAGE` and `MAX_PAGE` | `blocks_per_page` refuses any other |
+| A page has at least one block | `blocks_per_page` refuses a page that is not a whole number of blocks |
+| The pages times the blocks of a page fit in a `u64` | The pages are the blocks of the device divided by the blocks of a page |
+
+A lemma proves that these follow from what `blocks_per_page` checks and
+`with` computes. That the two functions do so is read and not proved: they
+have no contract.
 
 What Verus had to be told:
 
@@ -5158,7 +5180,7 @@ What Verus had to be told:
 | Part | Where |
 |---|---|
 | The types and the functions, as they ship, with one attribute line each | `src/tree/core.rs`, `src/tree/core/cache.rs` |
-| The contract of `check_entry`, and the types in the fields | `src/tree/core/proof.rs` |
+| The contracts of the functions of `Core`, `sized`, and the types in the fields | `src/tree/core/proof.rs` |
 | The contracts of `frame` and `buf` | `src/tree/core/cache/proof.rs` |
 | The traits | `src/io/device/proof.rs` |
 | Trusted | `as_ref`, `as_mut`, `geometry`, `alloc` and `alloc_for_read` return for every input, whatever type a caller brings: Verus takes that of a declared member without a contract. Nothing is said of their results |
@@ -5180,9 +5202,19 @@ contract yet:
 | `buf`: its buffer is not out for a device write | An `expect` in `buf` stops the program otherwise |
 | `check_entry`: a page has at least `MIN_PAGE` bytes | `Core::with` calls `blocks_per_page`, which refuses a smaller one |
 | `check_entry`: the two lengths add up to a `usize` | No slice of bytes is longer than `isize::MAX`. Verus does not know it |
+| `thin`, `dir_page_bytes`: `sized` | The table above |
+| `free_pages`: the bitmap is valid | Every function of `alloc.rs` is proved to keep it valid (section 57) |
+| `block_of`: the product fits in a `u64` | A lemma proves it from `sized` for every page of the device. `Tree` asks only for such pages: `in_tree` checked the address of a page to read, and the address of a page to write comes from the bitmap or is that of a root slot or its copy |
 
 Not proved: every other function of `core.rs` and `cache.rs`, and what `buf` returns. The
-second needs a trusted contract for `as_ref` of every buffer type.
+second needs a trusted contract for `as_ref` of every buffer type. Four
+functions on plain numbers are among the first:
+
+| Function | Why it has no contract |
+|---|---|
+| `max_delta_pages` | `4 * delta_cap` can overflow: section 60 |
+| `skip_fold`, `ckpt_reserve` | The contract would ask for a bound that no code keeps, or not far enough: section 60 |
+| `blocks_per_page` | It calls `usize::is_power_of_two`, for which `vstd` has no contract. It would need one more trusted line |
 
 Test: a wrong contract and a wrong body are refused.
 
@@ -5194,6 +5226,13 @@ Test: a wrong contract and a wrong body are refused.
 | The contract of `frame` does not ask that the frame holds a page | `precondition not satisfied`, at its `expect` |
 | The contract of `buf` does not ask for the buffer | `precondition not satisfied`, at its `expect` |
 | `buf` loses its attribute line | `cannot use function`, in the proof file |
+| `height`, `seq`, `meta`, `page_size` or `fold_skipped` gives something else than its field | `postcondition not satisfied` |
+| `checkpoint_began` or `has_dead` gives the opposite; `delta_stats` gives its two numbers the other way round | `postcondition not satisfied` |
+| `free_pages` gives one more | `postcondition not satisfied`, and `possible arithmetic underflow/overflow` |
+| `block_of` gives the address | `postcondition not satisfied` |
+| `block_of` does not ask that the product fits | `possible arithmetic underflow/overflow` |
+| `sized` does not bound the pages times the blocks of a page | `postcondition not satisfied`, at the lemma for `block_of` |
+| `thin` is a half; `dir_page_bytes` is not a whole number of entries | `postcondition not satisfied` |
 
 ## 59. Verus: a page that arrives from the device
 
@@ -5244,6 +5283,9 @@ Some arithmetic stays, and no proof covers it:
 | `Misses::note` in `src/tree/tree.rs` | Four times the cache limit: how often a batch may miss a page | No: the product stops at `usize::MAX` |
 | `Wal::read_unit`, `later_unit`, `next_unit` | The bytes of a buffer: the blocks of a unit times the block size | No: a unit of records has at most 64 blocks, and of a pad unit only the first block is read or written |
 | `Wal::later_unit` | The walk over the free blocks: `(head.block + next) % blocks`, and the steps of `next` | No, on any real device: the head is in the ring and `next` is below the free blocks, so the sum is less than twice the blocks of the ring |
+| `Core::max_delta_pages` | Four times `delta_cap`, by the page size | **Yes**, from `delta_cap = usize::MAX / 4 + 1` on: nothing checks that field of the configuration. A build with overflow checks panics in `create`; a release build wraps: with that value the bound is 0 and no leaf deltas are written, with others, such as `usize::MAX`, it stays large |
+| `Core::skip_fold` | One more leaf that could not be loaded | Not in practice: it takes 2^64 failed reads. But no code bounds the count |
+| `Core::ckpt_reserve` | The bytes of the delta directory and of the bitmap | Not in practice: the map of delta pages would not fit in memory. But no code bounds its length far enough: the limit for a new entry is a sixteenth of the pages of the device |
 
 The rest of the arithmetic in the async code is counters, times, and sizes
 from the configuration and the geometry.
