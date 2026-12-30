@@ -172,6 +172,8 @@ This file describes what is built. It grows with each commit.
 - [60. Verus: what moved into proved functions, and what stays](#60-verus-what-moved-into-proved-functions-and-what-stays)
 - [61. Verus: the hasher of the maps by address, proved whole](#61-verus-the-hasher-of-the-maps-by-address-proved-whole)
 - [62. Verus: the writers of a delta page](#62-verus-the-writers-of-a-delta-page)
+- [63. Verus: the invariant of the page cache](#63-verus-the-invariant-of-the-page-cache)
+- [64. Verus: a page enters the cache only after it was checked](#64-verus-a-page-enters-the-cache-only-after-it-was-checked)
 
 ## 1. `io`: the device and the clock
 
@@ -4865,8 +4867,8 @@ change leaves one possible map, and that a put wins over a later delete.
 | `leaf_changes` | `src/tree/page/proof.rs` |
 | Trusted | Nothing new |
 
-What the caller must keep. Verus does not check it; the reasons are read
-from the code. The one caller is `install`:
+What the caller must keep. The one caller is `install`, and Verus checks it
+there (section 64):
 
 | `apply` asks | Why it holds |
 |---|---|
@@ -4874,8 +4876,7 @@ from the code. The one caller is `install`:
 | `p` is a leaf | `install` refuses a page of another level than its parent says, and a chain on a page that is not at level 0. `validate` ties kind to level |
 
 Not proved: that `apply` gives `Ok` for whole changes that fit, because the
-contract says only what holds after an `Ok`; that the caller keeps this; that
-the changes fit; that the tree names each key once in a list; anything about
+contract says only what holds after an `Ok`; that the changes fit; that the tree names each key once in a list; anything about
 `merge`.
 
 Test: a wrong body and a wrong contract are refused.
@@ -5139,12 +5140,12 @@ and the clock. `Core` has it in one field and reaches it only through its
 functions. It names no `Device`. What also needs the bitmap or the running
 checkpoint stays in `Core`. `frame` and `buf` are functions of `Cache`, the
 others here are functions of `Core`. The cache has an invariant and more
-contracts since: section 63.
+contracts since: section 63. `Core::install` has one too: section 64.
 
 | Function | Proved |
 |---|---|
 | `frame(f)` | It gives the frame in place `f`, and does not panic |
-| `buf(f)` | Neither `expect` in it fails, nor the index. Nothing about the bytes, or about the `as_ref` of the buffer type |
+| `buf(f)` | Neither `expect` in it fails, nor the index. Nothing about the bytes |
 | `check_entry(key, val)` | `Ok` exactly if the key has at most `psz / 8` bytes, and key and value together at most `psz / 4 - 32`. Otherwise `KeyTooLong` or `EntryTooLarge`, the key first, with the length and the limit that it passed |
 | `height`, `seq`, `meta`, `page_size`, `fold_skipped` | They give their field |
 | `checkpoint_began`, `has_dead` | `true` exactly if there is a checkpoint, or a dead subtree |
@@ -5173,9 +5174,9 @@ What Verus had to be told:
 | Of | Said |
 |---|---|
 | `IoBuf`, `Device` | That they exist, with `Buf`, `geometry`, `alloc` and `alloc_for_read`. The `async fn`s are left out |
-| `AsRef`, `AsMut` | The same. `std` gives them a bound that stable Rust cannot name, so `lib.rs` turns on a second nightly feature, `sized_hierarchy`, behind `cfg(verus_only)` |
+| `AsRef`, `AsMut` | The same, and since `install` has a contract, the bytes of an `IoBuf`: section 64. `std` gives them a bound that stable Rust cannot name, so `lib.rs` turns on a second nightly feature, `sized_hierarchy`, behind `cfg(verus_only)` |
 | `Core`, `Cache` | One attribute on each type |
-| `Frame`, `Base`, `PageState` | Their fields and variants |
+| `Frame`, `Base`, `PageState`, `Want`, `Chain`, `Ckpt`, `Frozen` | Their fields and variants |
 | The other types in a field of `Core` | Only that they exist. No contract can speak of their fields. A proof that needs one opens the type first |
 
 | Part | Where |
@@ -5184,7 +5185,7 @@ What Verus had to be told:
 | The contracts of the functions of `Core`, `sized`, and the types in the fields | `src/tree/core/proof.rs` |
 | The contracts of `frame` and `buf` | `src/tree/core/cache/proof.rs` |
 | The traits | `src/io/device/proof.rs` |
-| Trusted | `as_ref`, `as_mut`, `geometry`, `alloc` and `alloc_for_read` return for every input, whatever type a caller brings: Verus takes that of a declared member without a contract. Nothing is said of their results |
+| Trusted | `as_ref`, `as_mut`, `geometry`, `alloc` and `alloc_for_read` return for every input, whatever type a caller brings: Verus takes that of a declared member. Of the results, only what section 64 says of `as_ref` and `as_mut` |
 
 **Two impls that Verus does not see.** Verus panics on the impls that
 forward `Device` for `&D` and for `Rc<D>`
@@ -5199,7 +5200,7 @@ contract yet:
 
 | Asked | Why it holds |
 |---|---|
-| `frame`, `buf`: the invariant of the cache (section 63) | Every function of `Cache` keeps it, `frame_mut` and `pair_mut` if the caller does its part. The steps of `Core` have no contract yet |
+| `frame`, `buf`: the invariant of the cache (section 63) | Every function of `Cache` keeps it, `frame_mut` and `pair_mut` if the caller does its part. Of the steps of `Core` that use it, only `install` has a contract |
 | `frame`, `buf`: frame `f` holds a page | The index or the `expect` in `frame` stops the program otherwise |
 | `buf`: its buffer is not out for a device write | An `expect` in `buf` stops the program otherwise |
 | `check_entry`: a page has at least `MIN_PAGE` bytes | `Core::with` calls `blocks_per_page`, which refuses a smaller one |
@@ -5208,9 +5209,8 @@ contract yet:
 | `free_pages`: the bitmap is valid | Every function of `alloc.rs` is proved to keep it valid (section 57) |
 | `block_of`: the product fits in a `u64` | A lemma proves it from `sized` for every page of the device. `Tree` asks only for such pages: `in_tree` checked the address of a page to read, and the address of a page to write comes from the bitmap or is that of a root slot or its copy |
 
-Not proved: every other function of `core.rs`, and what `buf` returns. The
-second needs a trusted contract for `as_ref` of every buffer type. Four
-functions on plain numbers are among the first:
+Not proved: every other function of `core.rs` but `install`, and what `buf`
+returns. Four functions on plain numbers are among the first:
 
 | Function | Why it has no contract |
 |---|---|
@@ -5249,9 +5249,9 @@ not want, calls `arrives`, applies the delta chain and adds the frame.
 | `Ok` | `p` has `psz` bytes and is a valid page (section 49). It was written to the address `child` names, has the checksum `child` names, over its own bytes, and is at `level` |
 | `Ok(n)` | `n` is the checkpoint number in the header |
 
-Not proved: that every good page is accepted, which error comes back, and
-that `install` calls `arrives` with what the parent says. `install` has no
-contract yet; a proof of it can start from this one.
+Not proved: that every good page is accepted, and which error comes back.
+That `install` calls `arrives` with what the parent says, and heeds the
+answer, is proved: section 64.
 
 The check of a page that is in memory already, `Core::is_named`, is another
 one: it takes the checksum from the frame, because a dirty page has none
@@ -5264,8 +5264,9 @@ satisfied`.
 
 Verus reads no `async fn` here, and no body that borrows a `RefCell`. So
 checks and arithmetic moved out of such code into functions of bytes and
-plain numbers, each with a contract. `Core::install` is no such code, but has
-no contract yet: its check moved so that the check has one.
+plain numbers, each with a contract. `Core::install` is no such code: its
+check moved so that the check has a contract of its own. `install` has one
+since: section 64.
 
 | From | To | Functions | Section |
 |---|---|---|---|
@@ -5424,11 +5425,12 @@ With it, "frame `f` holds a page" follows from a lookup. The function
 | Function | Proved |
 |---|---|
 | `new` | An empty cache with the invariant |
-| `limit`, `map`, `frames` | They give the field |
+| `limit`, `frames` | They give the field |
+| `map` | It gives the field, and a lookup of an address in it tells whether its page is in memory |
 | `frame`, `buf` | As in section 58 |
 | `state_of` | `Absent` exactly if no frame holds the page of the address; `Ready` or `Busy` by the buffer of that frame |
 | `dirty_pages` | The number of dirty frames. Its `debug_assert` holds |
-| `next_install` | The next number, and nothing else changes |
+| `admit` | The page of the frame is in memory, in this frame with the number of its install. Every other page in memory was there before, in the same frame. The invariant holds |
 | `frame_mut`, `pair_mut` | Only the frames that were lent change. The invariant holds again if the caller left the address, the dirty mark and the install number as they were |
 | `buf_mut` | Only the buffer of the frame changes, so the invariant holds |
 | `take`, `evict` | The place is empty, the map has lost its address, and the invariant holds. Both `debug_assert`s of `evict` hold |
@@ -5455,6 +5457,7 @@ Some bodies changed first, in commits with no Verus in them:
 | `pair_mut` | `split_at_mut`; it gives the two frames | Verus does not support `get_disjoint_mut` |
 | `take`, `add_frame`, `set_dirty` | `dirty as usize` | `vstd` says nothing of the result of `usize::from(bool)` |
 | `dirty_pages` | A loop in `count_dirty` | Verus does not support `flatten` |
+| `next_install`, `make_room`, `add_frame` | `install` calls `admit`, which does the three steps | `core.rs` cannot read the contracts of the three: they speak of private fields |
 | `evict_one` | `matches!` in place of `is_some_and` | Verus checks a closure on its own, where nothing says that `installs - at` does not go below zero |
 
 | Part | Where |
@@ -5465,8 +5468,8 @@ Some bodies changed first, in commits with no Verus in them:
 | Trusted, new: the hasher of the maps by address is a valid one (`addr_hasher_is_valid`) | `src/tree/trusted.rs` |
 | Trusted, new: `Cell::replace` returns. Nothing is said of the value | `src/tree/trusted.rs` |
 
-What the caller must keep. Verus does not check it, because no caller has a
-contract yet:
+What the caller must keep. Verus checks it in `install` (section 64). No other
+caller has a contract yet:
 
 | Asked | Why it holds |
 |---|---|
@@ -5475,21 +5478,22 @@ contract yet:
 | `buf_mut`: its buffer is not out for a device write | An `expect` stops the program otherwise |
 | `pair_mut`: two different frames, and both hold a page | The same |
 | `evict`: the page is clean | `evict_one` looks at the mark, and that is proved. No other shipped function calls it |
-| `add_frame`: no frame holds the address yet | `install` looks it up first; `new_page` has the address from the bitmap |
+| `add_frame`: no frame holds the address yet | `install` looks it up first, and `make_room` brings no page in: proved. `new_page` has the address from the bitmap |
 | `add_frame`: a free place, or fewer than `i32::MAX - 1` places | Nothing checks it. It is 8 TiB of pages or more |
-| `add_frame`: the install number of the frame, if it has one, is not above `installs` | `install` has it from `next_install`; `new_page` gives none |
+| `add_frame`: the install number of the frame, if it has one, is not above `installs` | `admit` has just counted it: proved. `new_page` gives none |
 | `readdress`: no other frame holds the new address | `touch` has it from the bitmap; `settle` goes back to the address of the version on the device, which was not free |
-| `next_install`: fewer than `u64::MAX` installs | Nothing checks it. No run lasts that long |
+| `admit`: fewer than `u64::MAX` installs | Nothing checks it. No run lasts that long |
 | `make_room`: the evictions so far and the pages in memory add up to less than `u64::MAX` | The same |
 
-Not proved: that `Core` keeps what the table asks.
+Not proved: that the functions of `Core` other than `install` keep what the
+table asks.
 
 Test: a wrong body and a wrong contract are refused.
 
 | Mistake | Verus says |
 |---|---|
 | `new` starts the count at 1 | `postcondition not satisfied` |
-| `limit` gives `hand`; `frames` gives an empty slice; `next_install` gives `evictions`; `dirty_pages` gives `hand` | `postcondition not satisfied`, for each |
+| `limit` gives `hand`; `frames` gives an empty slice; `dirty_pages` gives `hand` | `postcondition not satisfied`, for each |
 | The contract of `map` says nothing | `precondition not satisfied`, in `a_lookup_gives_a_frame` |
 | `frame` or `frame_mut` gives frame 0 | `postcondition not satisfied` |
 | `buf_mut` sets the dirty mark too | `postcondition not satisfied` |
@@ -5508,8 +5512,85 @@ Test: a wrong body and a wrong contract are refused.
 | The hand moves on without the modulo | `loop invariant not satisfied` |
 | The hand moves once before the loop, also in an empty cache | `possible division by zero` |
 | `at - installs` | `possible arithmetic underflow/overflow` |
+| `admit` gives the frame the number of the next install | `precondition not satisfied`, at `add_frame` |
 | `make_room` changes the limit | `postcondition not satisfied` |
 | The contract of `evict_one` does not say that the page was clean | `invariant not satisfied at end of loop body`, in `make_room` |
 | `add_frame` does not ask for an install number that was given | `postcondition not satisfied`, in the lemma `added` |
 | The contract of `frame_mut` does not ask the caller to leave the install number alone | `assertion failed`, in `lending` and `lending_two` |
 | A lemma that ends with `false`, from what is trusted of the map | `postcondition not satisfied` |
+
+## 64. Verus: a page enters the cache only after it was checked
+
+`Core::install` takes a page from the device into the cache. Its check,
+`arrives`, is proved (section 59), and so is every step of the cache (section
+63). The contract of `install` joins the two: it is the first proof that goes
+from the bytes of the device to a page in memory.
+
+```
+ want, buf ──> in memory already? ──> given up? ──> arrives ──> delta chain ──> admit
+                      │ yes              │ yes         │ Err         │ Err         │
+                      v                  v             v             v             v
+                 Ok, cache as it was ────┘        Err, cache as it was      Ok, page is in
+```
+
+| After | Proved |
+|---|---|
+| `Ok` | The invariant of the cache holds. The cache is as it was, or the page came in |
+| `Ok`, and the page came in | `arrives` had accepted the bytes the buffer had at the call: a valid page of the page size, written to the address the caller wanted, with the checksum and at the level the caller wanted. The page was not in memory before. Its frame has that address, and names that version as its base. The buffer in it holds a valid page of the page size, at level 0 a leaf, and is the one that was checked, unchanged, if the page is no leaf or the tree has no delta chain at its address. Every other page in memory was there before, in the same frame |
+| `Err` | The cache is as it was |
+| Always | No panic |
+
+Nothing is said about what a delta chain does to the bytes, but that the page
+is a valid leaf before and after each entry. Nor is it said that a page that
+left to make room was clean: `make_room` proves that (section 63), and the
+contract of `install` does not pass it on. `no_tree_page`, which `install`
+asks if the tree gave the page up, is proved not to panic, and no more.
+
+**What is trusted of a caller's buffer type.** The buffer is of a type that
+the caller brings, and `install` reads it with `as_ref`. A proof must know
+that the bytes it checked are the bytes that stay. So the documentation of
+`IoBuf` has a rule for whoever implements it: `as_ref` and `as_mut` give the
+same bytes each time, until they are written through `as_mut`. The proofs
+assume the rule of every `IoBuf`, in one axiom, `io_buf_keeps_its_bytes`. It
+is the only assumption about the values that a caller's type gives.
+
+| Question | Answer |
+|---|---|
+| How is it said? | `bytes(b)` stands for the bytes of a buffer. `as_ref` gives them, `as_mut` gives them too, and what is written through `as_mut` is `bytes(b)` afterwards |
+| Does it hold for any `AsRef`? | No, nothing is assumed of a type that is no `IoBuf` |
+| Which type breaks it? | One whose bytes change in another way: two buffers that share memory, or a `Cell` behind `as_ref`. The tree would then keep a page that nobody checked, with or without a proof |
+| Is it used elsewhere? | No. `buf` and `buf_mut` of the cache say nothing of the bytes |
+
+| Part | Where |
+|---|---|
+| `install`, with one attribute line and one loop invariant | `src/tree/core.rs` |
+| The contract | `src/tree/core/proof.rs` |
+| `admit`, and what `core.rs` sees of the cache | `src/tree/core/cache.rs`, `src/tree/core/cache/proof.rs` |
+| Trusted, new: the rule of `IoBuf`, and the contracts of `as_ref` and `as_mut` that it switches on | `src/io/device/proof.rs` |
+| Trusted, new: `Option::is_some_and` gives what its closure gives, and `false` for `None` | `src/tree/trusted.rs` |
+| Trusted, new: `Cell::new` returns. Nothing is said of the value | `src/tree/trusted.rs` |
+
+What the caller must keep. Verus does not check it, because `Tree` calls
+`install` from an `async fn`:
+
+| Asked | Why it holds |
+|---|---|
+| The invariant of the cache | Section 63 |
+| The bitmap is valid | Every function of `alloc.rs` keeps it (section 57) |
+| `vstd` can speak of the map of the delta chains | It says so of a new map, and of every map that `insert` and the like leave. No function of `Core` that changes this one is proved |
+| Room for one more: fewer than `u64::MAX` installs, and evictions with the pages in memory; fewer than `i32::MAX - 1` places | Nothing checks it: section 63 |
+
+The caller also gives the cache limit. `Core::cache_pages` reads a `Cell`, and
+the proof would have to trust one more function for it. `install` asks nothing
+of the number.
+
+Test: a wrong body is refused, and the contract is not empty.
+
+| Mistake | Verus says |
+|---|---|
+| `install` does not call `arrives` | `postcondition not satisfied`, and `invariant not satisfied before loop` |
+| `install` ignores the answer: `unwrap_or(0)` | The same |
+| `install` asks `arrives` for level 0, not for the level wanted | `postcondition not satisfied` |
+| The frame has no buffer, or a new one in place of the one that was checked | `postcondition not satisfied`, for each |
+| `assert(false)` after a call of `install` | `assertion failed` |
+| `a_write_is_read_back` does not use the axiom | `assertion failed`: without it nothing is known of the bytes |
