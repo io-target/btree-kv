@@ -184,7 +184,7 @@ pub(crate) fn append(p: &mut [u8], used: &mut usize, e: Entry<'_>) -> bool {
     let len = e.changes.len() as u32 | if e.restart { RESTART } else { 0 };
     p[at + 20..at + 24].copy_from_slice(&len.to_le_bytes());
     p[at + ENTRY_HDR..end].copy_from_slice(e.changes);
-    let count = u32::from_le_bytes(p[16..20].try_into().unwrap()) + 1;
+    let count = u32_at(p, 16) + 1;
     p[16..20].copy_from_slice(&count.to_le_bytes());
     *used = end;
     true
