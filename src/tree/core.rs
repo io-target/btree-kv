@@ -3,8 +3,8 @@
 //! Nothing here awaits. A step works on the pages that are in memory. When it needs a page that is not, it returns a
 //! [`Want`] and has changed nothing. The async layer in `tree.rs` loads the page and runs the step again.
 //!
-//! Pages are linked by address: a parent holds the address of a child, and `map` finds the frame of a page in memory
-//! by that address.
+//! Pages are linked by address: a parent holds the address of a child, and the cache (`cache.rs`) finds the frame of a
+//! page in memory by that address.
 //!
 //! **Shadow addresses.** A page that was written is never written again in place. When a clean page is first changed
 //! it gets a new address at once, and its parent is changed to name that address; so the whole way from the root to a
@@ -30,9 +30,11 @@ const FOLD_AT: usize = 75;
 const FOLD_LONGEST: usize = 4096;
 const FOLD_OLDEST: usize = 64;
 
+mod cache;
 #[cfg(feature = "verify")]
 mod proof;
 mod scan;
+use cache::Cache;
 pub use scan::Cursor;
 
 /// A page that must be in memory before a step can go on.
@@ -216,11 +218,9 @@ pub(crate) struct Core<D: Device> {
     bpp: u64,
     /// Pages the device holds.
     pages: u64,
-    frames: Vec<Option<Frame<D::Buf>>>,
+    pub cache: Cache<D::Buf>,
     /// Where [`Core::draft`] goes on.
     draft_next: u32,
-    free_frames: Vec<u32>,
-    map: AddrMap<u32>,
     root: ChildRef,
     /// Levels of the tree: 1 when the root is a leaf.
     height: u8,
@@ -243,8 +243,6 @@ pub(crate) struct Core<D: Device> {
     dir_head: ChildRef,
     /// The set of delta pages changed since the directory was written.
     dir_dirty: bool,
-    /// Number of frames with the dirty mark: kept as a count, because every commit asks for it.
-    dirty: usize,
     /// Leaf versions whose chains wait to be folded back into a whole leaf, oldest first from the end; and how many
     /// were folded since the latest freeze. `fold_built`: the queue was built since then, so an empty one is not
     /// built again.
@@ -283,15 +281,8 @@ pub(crate) struct Core<D: Device> {
     unreadable: AddrSet,
     /// Dead subtrees that could not be read: their pages stay in use until a repair.
     leaked: u64,
-    /// Most pages to keep in memory. Dirty pages cannot leave, so there may be more for a while.
-    cache_pages: usize,
     /// Calls of `Tree::check` that run now. The cache limit applies only while there is none.
     pub checks: Cell<usize>,
-    /// The clock hand: the next frame to look at for eviction.
-    hand: usize,
-    /// Counts installs and evictions.
-    installs: u64,
-    evictions: u64,
     /// The interior pages of the latest [`Core::locate`], root first.
     path: Vec<Hop>,
     /// Counts the changes of the tree's shape: a page added or dropped, an entry of an interior page added or
@@ -313,7 +304,7 @@ impl<D: Device> std::fmt::Debug for Core<D> {
         f.debug_struct("Core")
             .field("root", &self.root)
             .field("height", &self.height)
-            .field("pages_in_memory", &self.map.len())
+            .field("pages_in_memory", &self.cache.map().len())
             .finish_non_exhaustive()
     }
 }
@@ -330,10 +321,8 @@ impl<D: Device> Core<D> {
             psz,
             bpp,
             pages: geo.blocks / bpp,
-            frames: Vec::new(),
+            cache: Cache::new(cfg.cache_pages),
             draft_next: 0,
-            free_frames: Vec::new(),
-            map: AddrMap::default(),
             root: ChildRef::default(),
             height: 1,
             alloc: Bitmap::new(geo.blocks / bpp),
@@ -346,7 +335,6 @@ impl<D: Device> Core<D> {
             dir: Vec::new(),
             dir_head: ChildRef::default(),
             dir_dirty: false,
-            dirty: 0,
             fold_queue: Vec::new(),
             fold_built: false,
             folded: 0,
@@ -366,11 +354,7 @@ impl<D: Device> Core<D> {
             dead: Vec::new(),
             unreadable: AddrSet::default(),
             leaked: 0,
-            cache_pages: cfg.cache_pages,
             checks: Cell::new(0),
-            hand: 0,
-            installs: 0,
-            evictions: 0,
             path: Vec::new(),
             shape: 0,
             plan: Vec::new(),
@@ -557,7 +541,7 @@ impl<D: Device> Core<D> {
     /// The cache limit that applies now.
     pub fn cache_pages(&self) -> usize {
         if self.checks.get() == 0 {
-            self.cache_pages
+            self.cache.limit()
         } else {
             usize::MAX
         }
@@ -575,14 +559,14 @@ impl<D: Device> Core<D> {
     /// Addresses of the pages in memory.
     #[cfg(test)]
     pub fn loaded_addrs(&self) -> Vec<u64> {
-        self.map.keys().copied().collect()
+        self.cache.map().keys().copied().collect()
     }
 
     /// Addresses of the leaves in memory.
     #[cfg(test)]
     pub fn loaded_leaves(&self) -> Vec<u64> {
-        let leaf = |&(_, &f): &(&u64, &u32)| page::is_leaf(self.buf(f));
-        self.map.iter().filter(leaf).map(|(&a, _)| a).collect()
+        let leaf = |&(_, &f): &(&u64, &u32)| page::is_leaf(self.cache.buf(f));
+        self.cache.map().iter().filter(leaf).map(|(&a, _)| a).collect()
     }
 
     /// The root page, to damage it: for tests of [`Core::check`].
@@ -591,7 +575,7 @@ impl<D: Device> Core<D> {
         let Ok(f) = self.resident(self.root, self.height - 1) else {
             panic!("the root is not in memory");
         };
-        self.buf_mut(f)
+        self.cache.buf_mut(f)
     }
 
     #[cfg(test)]
@@ -602,7 +586,12 @@ impl<D: Device> Core<D> {
     /// Let the next checkpoint write every dirty page whole.
     #[cfg(test)]
     pub fn write_whole(&mut self) {
-        self.frames.iter_mut().flatten().for_each(|f| f.whole |= f.dirty);
+        for f in 0..self.cache.frames().len() as u32 {
+            if self.cache.frames()[f as usize].is_some() {
+                let frame = self.cache.frame_mut(f);
+                frame.whole |= frame.dirty;
+            }
+        }
     }
 
     /// The clean pages in memory at `level`, in key order: the frame, what the parent names, and the first key.
@@ -620,7 +609,7 @@ impl<D: Device> Core<D> {
                 )
             })
         };
-        let mut pages: Vec<_> = self.frames.iter().enumerate().filter_map(page).collect();
+        let mut pages: Vec<_> = self.cache.frames().iter().enumerate().filter_map(page).collect();
         pages.sort_by(|a, b| a.2.cmp(&b.2));
         pages
     }
@@ -628,13 +617,13 @@ impl<D: Device> Core<D> {
     /// The frame of the page at `addr`, which must be in memory.
     #[cfg(test)]
     pub fn frame_at(&self, addr: u64) -> u32 {
-        self.map[&addr]
+        self.cache.map()[&addr]
     }
 
     /// The page in frame `f`, to damage it.
     #[cfg(test)]
     pub fn page_mut(&mut self, f: u32) -> &mut [u8] {
-        self.buf_mut(f)
+        self.cache.buf_mut(f)
     }
 
     /// Give the root, which must be in memory, an entry of a delta chain, as a wrong delta page would: for the test
@@ -665,33 +654,15 @@ impl<D: Device> Core<D> {
 
     #[cfg(test)]
     pub fn pages_in_memory(&self) -> usize {
-        self.map.len()
+        self.cache.map().len()
     }
 
     // ------------------------------------------------------------ frames
 
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::live(self, f) ensures proof::frame_post(self, f, r)))]
-    fn frame(&self, f: u32) -> &Frame<D::Buf> {
-        self.frames[f as usize].as_ref().expect("a live frame")
-    }
-
-    fn frame_mut(&mut self, f: u32) -> &mut Frame<D::Buf> {
-        self.frames[f as usize].as_mut().expect("a live frame")
-    }
-
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::in_memory(self, f)))]
-    fn buf(&self, f: u32) -> &[u8] {
-        self.frame(f).buf.as_ref().expect("the page is in memory").as_ref()
-    }
-
-    fn buf_mut(&mut self, f: u32) -> &mut [u8] {
-        self.frame_mut(f).buf.as_mut().expect("the page is in memory").as_mut()
-    }
-
     /// How a parent names the dirty page in frame `f`. The checksum is filled in when the page is written.
     fn child_ref(&self, f: u32) -> ChildRef {
         ChildRef {
-            addr: self.frame(f).addr,
+            addr: self.cache.frame(f).addr,
             crc: 0,
         }
     }
@@ -700,36 +671,13 @@ impl<D: Device> Core<D> {
         self.alloc.alloc().expect("space was reserved before the change")
     }
 
-    fn add_frame(&mut self, frame: Frame<D::Buf>) -> u32 {
-        let addr = frame.addr;
-        let f = match self.free_frames.pop() {
-            Some(f) => {
-                self.frames[f as usize] = Some(frame);
-                f
-            }
-            None => {
-                self.frames.push(Some(frame));
-                (self.frames.len() - 1) as u32
-            }
-        };
-        self.map.insert(addr, f);
-        self.dirty += usize::from(self.frame(f).dirty);
-        f
-    }
-
-    /// Set the dirty mark of frame `f`, keeping the count of dirty pages right.
-    fn set_dirty(&mut self, f: u32, dirty: bool) {
-        let was = std::mem::replace(&mut self.frame_mut(f).dirty, dirty);
-        self.dirty = self.dirty + usize::from(dirty) - usize::from(was);
-    }
-
     /// A new empty page in memory, dirty, at a fresh address.
     fn new_page(&mut self, kind: u8, level: u8) -> u32 {
         self.shape += 1;
         let mut buf = self.dev.alloc(self.psz);
         page::init(buf.as_mut(), kind, level);
         let addr = self.alloc_addr();
-        self.add_frame(Frame {
+        self.cache.add_frame(Frame {
             buf: Some(buf),
             addr,
             dirty: true,
@@ -747,10 +695,7 @@ impl<D: Device> Core<D> {
     fn drop_page(&mut self, f: u32) {
         self.shape += 1;
         let frozen = self.is_frozen(f);
-        let frame = self.frames[f as usize].take().expect("a live frame");
-        self.map.remove(&frame.addr);
-        self.free_frames.push(f);
-        self.dirty -= usize::from(frame.dirty);
+        let frame = self.cache.take(f);
         if frozen {
             // the running checkpoint still writes it: it keeps the image, and the next checkpoint frees the page
             let ck = self.ckpt.as_mut().expect("a checkpoint is running");
@@ -764,21 +709,12 @@ impl<D: Device> Core<D> {
         }
     }
 
-    /// Forget a clean page; it stays on the device.
-    pub fn evict(&mut self, f: u32) {
-        let frame = self.frames[f as usize].take().expect("a live frame");
-        debug_assert!(!frame.dirty);
-        debug_assert_eq!(self.map.get(&frame.addr), Some(&f), "one frame per address");
-        self.map.remove(&frame.addr);
-        self.free_frames.push(f);
-    }
-
     /// The frame of the page `child` names, if it is in memory and its buffer is not out for a write.
     fn resident(&self, child: ChildRef, level: u8) -> Try<u32> {
-        match self.map.get(&child.addr) {
-            Some(&f) if self.frame(f).buf.is_some() => {
+        match self.cache.map().get(&child.addr) {
+            Some(&f) if self.cache.frame(f).buf.is_some() => {
                 self.is_named(f, child, level)?;
-                self.frame(f).referenced.set(true);
+                self.cache.frame(f).referenced.set(true);
                 Ok(f)
             }
             _ => {
@@ -808,10 +744,10 @@ impl<D: Device> Core<D> {
     /// Check the page in frame `f` against what its parent says about it. [`Core::install`] checked it against the
     /// parent that asked for it; a damaged page can name the same address, at another level or as another version.
     fn is_named(&self, f: u32, child: ChildRef, level: u8) -> Result<()> {
-        let frame = self.frame(f);
+        let frame = self.cache.frame(f);
         // a dirty page has no checksum yet
         let other = !frame.dirty && frame.base.is_none_or(|base| base.at.crc != child.crc);
-        if other || page::level(self.buf(f)) != level {
+        if other || page::level(self.cache.buf(f)) != level {
             let addr = child.addr;
             return Err(Error::Corrupt(format!(
                 "page {addr}: in memory, but not the page its parent names"
@@ -823,8 +759,8 @@ impl<D: Device> Core<D> {
     /// Like [`Core::resident`] for a leaf a scan reads: the use is not noted, so a long scan does not push out the
     /// pages of point reads.
     fn resident_for_scan(&self, child: ChildRef) -> Try<u32> {
-        match self.map.get(&child.addr) {
-            Some(&f) if self.frame(f).buf.is_some() => {
+        match self.cache.map().get(&child.addr) {
+            Some(&f) if self.cache.frame(f).buf.is_some() => {
                 self.is_named(f, child, 0)?;
                 Ok(f)
             }
@@ -844,15 +780,6 @@ impl<D: Device> Core<D> {
         self.ckpt.is_some()
     }
 
-    /// Where the page at `addr` is right now.
-    pub fn state_of(&self, addr: u64) -> PageState {
-        match self.map.get(&addr) {
-            None => PageState::Absent,
-            Some(&f) if self.frame(f).buf.is_some() => PageState::Ready,
-            Some(_) => PageState::Busy,
-        }
-    }
-
     /// True if no page of the tree is at `addr`. The tree gave it up: the address is free, or it will be when the
     /// running checkpoint or the next one is durable. Or the store uses it for itself: a root slot, a delta page, or a
     /// page of the bitmap, of the change lists or of the delta directory. All but the slots get their address before
@@ -869,7 +796,7 @@ impl<D: Device> Core<D> {
     /// Take a page read from the device into memory, after checking it against what its parent says about it.
     pub fn install(&mut self, want: Want, mut buf: D::Buf) -> Result<()> {
         let addr = want.child.addr;
-        if self.map.contains_key(&addr) {
+        if self.cache.map().contains_key(&addr) {
             return Ok(());
         }
         // The read may have started before the tree gave this page up (a range delete, or a change that moved it):
@@ -896,16 +823,16 @@ impl<D: Device> Core<D> {
                 delta::apply(buf.as_mut(), changes).map_err(bad)?;
             }
         }
-        self.installs += 1;
-        self.make_room();
-        self.add_frame(Frame {
+        let installed = self.cache.next_install();
+        self.cache.make_room(self.cache_pages());
+        self.cache.add_frame(Frame {
             buf: Some(buf),
             addr,
             dirty: false,
             generation: 0,
             // a page a scan brought in is not marked as used: it leaves before the pages of point reads
             referenced: Cell::new(!want.scan),
-            installed: Some(self.installs),
+            installed: Some(installed),
             base: Some(base),
             whole: false,
             log: Vec::new(),
@@ -914,64 +841,13 @@ impl<D: Device> Core<D> {
         Ok(())
     }
 
-    /// Evict pages until there is room for one more, as far as pages can leave.
-    pub fn make_room(&mut self) {
-        while self.map.len() >= self.cache_pages() && self.evict_one() {}
-    }
-
-    /// CLOCK: go round the frames; a page that was used since the hand last passed gets another round, the first one
-    /// that was not is evicted. A page cannot leave while it is dirty, while its buffer is out, or shortly after it
-    /// came in (the task that asked for it has not used it yet). `false`: no page can leave now.
-    fn evict_one(&mut self) -> bool {
-        let n = self.frames.len();
-        let fresh = (self.cache_pages / 2) as u64;
-        for _ in 0..2 * n {
-            let f = self.hand;
-            self.hand = (self.hand + 1) % n;
-            let Some(frame) = &self.frames[f] else {
-                continue;
-            };
-            let just_came = frame.installed.is_some_and(|at| self.installs - at < fresh);
-            if frame.dirty || frame.buf.is_none() || just_came {
-                continue;
-            }
-            if !frame.referenced.replace(false) {
-                self.evict(f as u32);
-                self.evictions += 1;
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Number of dirty pages in memory.
-    pub fn dirty_pages(&self) -> usize {
-        debug_assert_eq!(self.dirty, self.frames.iter().flatten().filter(|f| f.dirty).count());
-        self.dirty
-    }
-
-    #[cfg(test)]
-    pub fn evictions(&self) -> u64 {
-        self.evictions
-    }
-
-    /// Forget every clean page, so that the next use loads it again.
-    #[cfg(test)]
-    pub fn evict_clean(&mut self) {
-        for f in 0..self.frames.len() as u32 {
-            if self.frames[f as usize].as_ref().is_some_and(|fr| !fr.dirty) {
-                self.evict(f);
-            }
-        }
-    }
-
     // ------------------------------------------------------------ descent
 
     /// The frame of the leaf that holds `key`.
     fn find_leaf(&self, key: &[u8]) -> Try<u32> {
         let mut f = self.resident(self.root, self.height - 1)?;
         for level in (1..self.height).rev() {
-            let p = self.buf(f);
+            let p = self.cache.buf(f);
             f = self.resident(page::child(p, page::route(p, key)), level - 1)?;
         }
         Ok(f)
@@ -982,7 +858,7 @@ impl<D: Device> Core<D> {
         self.path.clear();
         let mut f = self.resident(self.root, self.height - 1)?;
         for level in (1..self.height).rev() {
-            let p = self.buf(f);
+            let p = self.cache.buf(f);
             let index = page::route(p, key);
             let child = page::child(p, index);
             self.path.push(Hop { frame: f, index });
@@ -1016,7 +892,7 @@ impl<D: Device> Core<D> {
         let mut range = Range::default();
         let mut f = self.resident(self.root, self.height - 1)?;
         for level in (1..self.height).rev() {
-            let p = self.buf(f);
+            let p = self.cache.buf(f);
             let index = page::route(p, key);
             range = self.narrow(range, f, index)?;
             f = self.resident(page::child(p, index), level - 1)?;
@@ -1028,7 +904,7 @@ impl<D: Device> Core<D> {
     /// in `range`, its own.
     fn narrow<'a>(&'a self, range: Range<'a>, f: u32, index: usize) -> Result<Range<'a>> {
         let Range { mut low, mut high } = range;
-        let p = self.buf(f);
+        let p = self.cache.buf(f);
         let n = page::nslots(p);
         // entry 0 also takes the keys below its own key, so its separator may lie below the range
         if n > 1
@@ -1048,7 +924,7 @@ impl<D: Device> Core<D> {
 
     /// Check that the keys of the leaf in frame `f` lie in `range`.
     fn check_leaf(&self, Range { low, high }: Range<'_>, f: u32) -> Result<()> {
-        let p = self.buf(f);
+        let p = self.cache.buf(f);
         let n = page::nslots(p);
         // an empty leaf would be in every range, so two parents could name it
         if (n == 0 && self.height > 1)
@@ -1063,7 +939,7 @@ impl<D: Device> Core<D> {
     fn out_of_range(&self, f: u32) -> Error {
         Error::Corrupt(format!(
             "page {}: not in the range its parent gives it",
-            self.frame(f).addr
+            self.cache.frame(f).addr
         ))
     }
 
@@ -1088,36 +964,35 @@ impl<D: Device> Core<D> {
     /// The old address stays in use until the next checkpoint is durable.
     fn touch(&mut self, f: u32, parent: Option<(u32, usize)>) {
         let frozen = self.is_frozen(f);
-        if self.frame(f).dirty && !frozen {
+        if self.cache.frame(f).dirty && !frozen {
             return;
         }
-        let old = self.frame(f).addr;
+        let old = self.cache.frame(f).addr;
         if frozen {
             let mut copy = self.dev.alloc(self.psz);
-            copy.as_mut().copy_from_slice(self.buf(f));
+            copy.as_mut().copy_from_slice(self.cache.buf(f));
             self.ckpt
                 .as_mut()
                 .expect("a checkpoint is running")
                 .images
                 .insert(old, copy);
             // the copy is written at the old address; the page in memory no longer builds on a version on the device
-            let frame = self.frame_mut(f);
+            let frame = self.cache.frame_mut(f);
             (frame.base, frame.whole) = (None, false);
             frame.log.clear();
             frame.draft = None;
         }
         let new = self.alloc_addr();
         let generation = self.generation;
-        self.set_dirty(f, true);
-        let frame = self.frame_mut(f);
+        self.cache.set_dirty(f, true);
+        let frame = self.cache.frame_mut(f);
         (frame.addr, frame.generation) = (new, generation);
-        self.map.remove(&old);
-        self.map.insert(new, f);
+        self.cache.readdress(f, old, new);
         self.retired.insert(old);
         let named = self.child_ref(f);
         match parent {
             None => self.root = named,
-            Some((pf, index)) => page::set_child(self.buf_mut(pf), index, named),
+            Some((pf, index)) => page::set_child(self.cache.buf_mut(pf), index, named),
         }
     }
 
@@ -1126,10 +1001,10 @@ impl<D: Device> Core<D> {
     /// Where the entry of `key` is. `None`: there is no such key.
     pub fn find(&self, key: &[u8]) -> Try<Option<Pos>> {
         let frame = self.find_leaf(key)?;
-        match page::search(self.buf(frame), key) {
+        match page::search(self.cache.buf(frame), key) {
             Ok(index) => Ok(Some(Pos { frame, index })),
             // a key between two keys of the leaf belongs to that leaf
-            Err(i) if i > 0 && i < page::nslots(self.buf(frame)) => Ok(None),
+            Err(i) if i > 0 && i < page::nslots(self.cache.buf(frame)) => Ok(None),
             // at its end, the leaf can be one of another place, which a damaged page names here
             Err(_) => self.check_way(key).map(|()| None),
         }
@@ -1137,12 +1012,12 @@ impl<D: Device> Core<D> {
 
     /// The key at `pos`, written to `out`: its leaf may store the first bytes of its keys only once.
     pub fn key_into(&self, pos: Pos, out: &mut Vec<u8>) {
-        page::key_into(self.buf(pos.frame), pos.index, out);
+        page::key_into(self.cache.buf(pos.frame), pos.index, out);
     }
 
     /// The value at `pos`, in place.
     pub fn value(&self, pos: Pos) -> &[u8] {
-        page::value(self.buf(pos.frame), pos.index)
+        page::value(self.cache.buf(pos.frame), pos.index)
     }
 
     // ------------------------------------------------------------ writes
@@ -1266,7 +1141,7 @@ impl<D: Device> Core<D> {
                 Op::Del { key } => {
                     let leaf = planned(self, n, key);
                     n += 1;
-                    if page::search(self.buf(leaf), key).is_ok() {
+                    if page::search(self.cache.buf(leaf), key).is_ok() {
                         self.touch_path(leaf);
                         self.del_in(leaf, key);
                     }
@@ -1301,7 +1176,7 @@ impl<D: Device> Core<D> {
             if l.frame == h.frame {
                 self.want_shared(l.frame, level, l.index + 1..h.index, damaged)?;
             } else {
-                let n = page::nslots(self.buf(l.frame));
+                let n = page::nslots(self.cache.buf(l.frame));
                 self.want_shared(l.frame, level, l.index + 1..n, damaged)?;
                 self.want_shared(h.frame, level, 0..h.index, damaged)?;
             }
@@ -1312,7 +1187,7 @@ impl<D: Device> Core<D> {
     /// Ask for the pages that both an entry in `gone` and another one of the interior page in frame `f` name. One of
     /// the two entries is damaged, and only the keys of the page tell which. A sound tree has no such page.
     fn want_shared(&self, f: u32, level: u8, gone: std::ops::Range<usize>, damaged: &[ChildRef]) -> Try<()> {
-        let p = self.buf(f);
+        let p = self.cache.buf(f);
         if gone.is_empty() {
             return Ok(());
         }
@@ -1327,7 +1202,7 @@ impl<D: Device> Core<D> {
         {
             // Not in memory, and the two entries name different versions: no read can take the page on the device for
             // both, so the damage is found without a look at it. A read through the damaged entry would be an error.
-            if self.state_of(child.addr) == PageState::Absent && !stay.clone().any(|c| c == child) {
+            if self.cache.state_of(child.addr) == PageState::Absent && !stay.clone().any(|c| c == child) {
                 continue;
             }
             // Damaged on the device: a read through the entry that stays is an error too. The batch must not fail for
@@ -1348,7 +1223,7 @@ impl<D: Device> Core<D> {
     fn telling_page(&self, mut child: ChildRef, mut level: u8) -> Try<u32> {
         loop {
             let f = self.resident(child, level)?;
-            let p = self.buf(f);
+            let p = self.cache.buf(f);
             if level == 0 || page::nslots(p) != 1 {
                 return Ok(f);
             }
@@ -1360,7 +1235,7 @@ impl<D: Device> Core<D> {
     /// way there is not in memory or damaged, or no key of the page can tell.
     fn own_entry(&self, child: ChildRef, level: u8) -> Option<(u32, usize)> {
         let of = self.telling_page(child, level).ok()?;
-        let p = self.buf(of);
+        let p = self.cache.buf(of);
         // the last key: the first one of an interior page may lie below its range
         let key = match page::nslots(p) {
             // the newest note: after an older one, a split may have moved that key to another leaf
@@ -1379,7 +1254,7 @@ impl<D: Device> Core<D> {
         self.touch_path(leaf);
         let leaf = self.locate(b).expect("prepared");
         self.touch_path(leaf);
-        let root = self.map[&self.root.addr];
+        let root = self.cache.map()[&self.root.addr];
         self.del_range_in(root, &Arc::new((a.to_vec(), b.to_vec())), true, true);
     }
 
@@ -1388,7 +1263,7 @@ impl<D: Device> Core<D> {
     /// keys at or above the range.
     fn del_range_in(&mut self, f: u32, range: &Arc<(Vec<u8>, Vec<u8>)>, low: bool, high: bool) {
         let (a, b) = (range.0.as_slice(), range.1.as_slice());
-        let p = self.buf(f);
+        let p = self.cache.buf(f);
         let n = page::nslots(p);
         if page::is_leaf(p) {
             let from = if low {
@@ -1402,12 +1277,12 @@ impl<D: Device> Core<D> {
                 n
             };
             for i in (from..to).rev() {
-                page::remove(self.buf_mut(f), i);
+                page::remove(self.cache.buf_mut(f), i);
             }
             if to > from {
-                self.frame_mut(f).whole = true;
+                self.cache.frame_mut(f).whole = true;
             }
-            if to > from && page::nslots(self.buf(f)) == 0 && self.height > 1 {
+            if to > from && page::nslots(self.cache.buf(f)) == 0 && self.height > 1 {
                 // `finish` finds this leaf again on the way to `a` or to `b`
                 self.emptied.push((if low { a.to_vec() } else { b.to_vec() }, f));
             } else if to > from && self.height > 1 {
@@ -1422,9 +1297,9 @@ impl<D: Device> Core<D> {
         let (first, last) = (i.map_or(0, |i| i + 1), j.unwrap_or(n));
         if first < last {
             let kept: AddrSet = (0..first).chain(last..n).map(|c| page::child(p, c).addr).collect();
-            self.frame_mut(f).whole = true;
+            self.cache.frame_mut(f).whole = true;
             for c in (first..last).rev() {
-                let child = page::child(self.buf(f), c);
+                let child = page::child(self.cache.buf(f), c);
                 if !kept.contains(&child.addr) {
                     self.dead.push(Dead {
                         child,
@@ -1442,25 +1317,25 @@ impl<D: Device> Core<D> {
                     self.emptied.retain(|e| e.1 != of);
                 }
                 // else this entry is a damaged one: the page belongs to another entry, maybe of another parent
-                page::remove(self.buf_mut(f), c);
+                page::remove(self.cache.buf_mut(f), c);
             }
         }
         if let Some(i) = i {
-            let left = self.map[&page::child(self.buf(f), i).addr];
+            let left = self.cache.map()[&page::child(self.cache.buf(f), i).addr];
             self.del_range_in(left, range, true, j == Some(i));
         }
         if let Some(j) = j
             && i != Some(j)
         {
             // after the removal it is the first child that was not removed
-            let right = self.map[&page::child(self.buf(f), first).addr];
+            let right = self.cache.map()[&page::child(self.cache.buf(f), first).addr];
             self.del_range_in(right, range, false, true);
         }
     }
 
     /// Drop the page in frame `f`, which died in the delete of `range`. Returns its children: they are dead too.
     fn give_up(&mut self, f: u32, range: &Arc<(Vec<u8>, Vec<u8>)>) -> Vec<Dead> {
-        let p = self.buf(f);
+        let p = self.cache.buf(f);
         let level = page::level(p);
         let n = if level > 0 { page::nslots(p) } else { 0 };
         let dead = |i| Dead {
@@ -1488,21 +1363,21 @@ impl<D: Device> Core<D> {
         while (past || first.is_none())
             && let Some(Dead { child, level, range }) = dead.pop()
         {
-            match self.map.get(&child.addr) {
-                Some(&f) if self.frame(f).buf.is_some() => {
+            match self.cache.map().get(&child.addr) {
+                Some(&f) if self.cache.frame(f).buf.is_some() => {
                     // A page of another level is not the one the dead parent named: it is a page of the tree, and
                     // it stays. The checksum is not compared: a leaf that was dirty when it died may have been
                     // written since, and nothing brings the dead reference to a leaf up to date.
-                    if page::level(self.buf(f)) != level {
+                    if page::level(self.cache.buf(f)) != level {
                         continue;
                     }
-                    let p = self.buf(f);
+                    let p = self.cache.buf(f);
                     let n = page::nslots(p);
                     // A page of the tree with a key in the range is on the way to one of its ends, or got the key later:
                     // it is dirty until the next freeze, and that waits for the dead pages. So a clean page with such a
                     // key is the one that died, also if the tree names it: then a damaged entry does. The last key
                     // tells, as the first one of an interior page may lie below its range. So its only one does not.
-                    let died = !self.frame(f).dirty
+                    let died = !self.cache.frame(f).dirty
                         && child.addr != self.root.addr
                         && n > usize::from(level > 0)
                         && (range.0.as_slice() < &*page::key(p, n - 1) && &*page::key(p, n - 1) < range.1.as_slice());
@@ -1589,7 +1464,7 @@ impl<D: Device> Core<D> {
     }
 
     fn put_in(&mut self, leaf: u32, key: &[u8], val: &[u8]) {
-        let p = self.buf_mut(leaf);
+        let p = self.cache.buf_mut(leaf);
         let at = match page::search(p, key) {
             Ok(i) if page::set_value(p, i, val) => {
                 self.log_key(leaf, key);
@@ -1605,12 +1480,12 @@ impl<D: Device> Core<D> {
             self.log_key(leaf, key);
             return;
         }
-        let at = page::split_point(self.buf(leaf), key);
+        let at = page::split_point(self.cache.buf(leaf), key);
         let right = self.split_page(leaf, at);
         // The key lies between the two pages if the split was at its place. Then it may go to either, and it goes to
         // the one with more room: the right one becomes its page, and the separator is the key itself. The room is
         // counted for this key, because a page that is small thanks to a long prefix grows if the key cuts it.
-        let (l, r) = (self.buf(leaf), self.buf(right));
+        let (l, r) = (self.cache.buf(leaf), self.cache.buf(right));
         let first = (page::nslots(r) > 0).then(|| page::key(r, 0).into_owned());
         let above_left = page::nslots(l) == 0 || page::key(l, page::nslots(l) - 1).as_ref() < key;
         let to_right = match &first {
@@ -1623,7 +1498,7 @@ impl<D: Device> Core<D> {
             _ => key.to_vec(),
         };
         let into = if to_right { right } else { leaf };
-        let p = self.buf_mut(into);
+        let p = self.cache.buf_mut(into);
         let at = page::search(p, key).expect_err("the key was removed");
         assert!(page::insert_leaf(p, at, key, val), "an entry fits after one split");
         self.add_child(self.path.len(), &sep, right);
@@ -1631,13 +1506,10 @@ impl<D: Device> Core<D> {
 
     /// Move the entries of `left` from index `at` on to a new page and return that page.
     fn split_page(&mut self, left: u32, at: usize) -> u32 {
-        let (kind, level) = (page::kind(self.buf(left)), page::level(self.buf(left)));
+        let (kind, level) = (page::kind(self.cache.buf(left)), page::level(self.cache.buf(left)));
         let right = self.new_page(kind, level);
-        self.frame_mut(left).whole = true;
-        let [l, r] = self
-            .frames
-            .get_disjoint_mut([left as usize, right as usize])
-            .expect("two different frames");
+        self.cache.frame_mut(left).whole = true;
+        let [l, r] = self.cache.pair_mut(left, right).expect("two different frames");
         let (l, r) = (l.as_mut().unwrap(), r.as_mut().unwrap());
         page::split(l.buf.as_mut().unwrap().as_mut(), r.buf.as_mut().unwrap().as_mut(), at);
         right
@@ -1651,19 +1523,19 @@ impl<D: Device> Core<D> {
             // the root was split: a new root above both halves
             let old = self.root;
             let root = self.new_page(INTERIOR, self.height);
-            let p = self.buf_mut(root);
+            let p = self.cache.buf_mut(root);
             assert!(page::insert_child(p, 0, b"", old) && page::insert_child(p, 1, sep, right_ref));
             self.root = self.child_ref(root);
             self.height += 1;
             return;
         }
         let Hop { frame: parent, index } = self.path[depth - 1];
-        if index == 0 && sep <= page::suffix(self.buf(parent), 0) {
+        if index == 0 && sep <= page::suffix(self.cache.buf(parent), 0) {
             // The page that was split is the first child, and it holds keys below its separator: the children before
             // it were removed. It is linked again under its lowest key, which lies in the range of the parent.
-            let left_ref = page::child(self.buf(parent), 0);
-            let low = page::key(self.buf(self.map[&left_ref.addr]), 0).into_owned();
-            page::remove(self.buf_mut(parent), 0);
+            let left_ref = page::child(self.cache.buf(parent), 0);
+            let low = page::key(self.cache.buf(self.cache.map()[&left_ref.addr]), 0).into_owned();
+            page::remove(self.cache.buf_mut(parent), 0);
             // if this splits the parent, the half that stays has room for the second entry too
             self.add_entry(depth, 0, &low, left_ref);
         }
@@ -1674,22 +1546,22 @@ impl<D: Device> Core<D> {
     /// page if it is full.
     fn add_entry(&mut self, depth: usize, index: usize, sep: &[u8], child: ChildRef) {
         let parent = self.path[depth - 1].frame;
-        self.frame_mut(parent).whole = true;
-        if page::insert_child(self.buf_mut(parent), index, sep, child) {
+        self.cache.frame_mut(parent).whole = true;
+        if page::insert_child(self.cache.buf_mut(parent), index, sep, child) {
             return;
         }
-        let at = page::split_point(self.buf(parent), sep);
+        let at = page::split_point(self.cache.buf(parent), sep);
         let uncle = self.split_page(parent, at);
-        let up = page::key(self.buf(uncle), 0).into_owned();
+        let up = page::key(self.cache.buf(uncle), 0).into_owned();
         let into = if sep < up.as_slice() { parent } else { uncle };
-        let p = self.buf_mut(into);
+        let p = self.cache.buf_mut(into);
         let at = page::search(p, sep).expect_err("a new separator");
         assert!(page::insert_child(p, at, sep, child), "an entry fits after one split");
         self.add_child(depth - 1, &up, uncle);
     }
 
     fn del_in(&mut self, leaf: u32, key: &[u8]) {
-        let p = self.buf_mut(leaf);
+        let p = self.cache.buf_mut(leaf);
         let i = page::search(p, key).expect("the key is there");
         page::remove(p, i);
         let (left, used) = (page::nslots(p), page::used(p));
@@ -1706,7 +1578,7 @@ impl<D: Device> Core<D> {
 
     /// Note that a put or delete changed `key` in the leaf `f`: it goes into the delta entry if the leaf settles.
     fn log_key(&mut self, f: u32, key: &[u8]) {
-        let frame = self.frame_mut(f);
+        let frame = self.cache.frame_mut(f);
         frame.draft = None;
         if frame.base.is_some() && !frame.whole {
             frame.log.push(key.to_vec());
@@ -1734,7 +1606,7 @@ impl<D: Device> Core<D> {
                 continue;
             }
             // a put may have filled the leaf again
-            if page::nslots(self.buf(leaf)) == 0 && self.height > 1 {
+            if page::nslots(self.cache.buf(leaf)) == 0 && self.height > 1 {
                 self.unlink(leaf);
             }
         }
@@ -1745,7 +1617,7 @@ impl<D: Device> Core<D> {
             };
             // A merge changes the parent, so it must be changeable. It is if the leaf is, and the leaf that the key of
             // an unlinked one leads to need not be.
-            if self.frame(leaf).dirty && !self.is_frozen(leaf) {
+            if self.cache.frame(leaf).dirty && !self.is_frozen(leaf) {
                 self.merge(leaf);
             }
         }
@@ -1757,29 +1629,29 @@ impl<D: Device> Core<D> {
         let Some(&Hop { frame: parent, index }) = self.path.last() else {
             return;
         };
-        if page::nslots(self.buf(leaf)) == 0 || page::used(self.buf(leaf)) >= Self::thin(self.psz) {
+        if page::nslots(self.cache.buf(leaf)) == 0 || page::used(self.cache.buf(leaf)) >= Self::thin(self.psz) {
             return;
         }
         // counted without prefixes: the two pages may not share theirs
-        let used = page::full_used(self.buf(leaf));
+        let used = page::full_used(self.cache.buf(leaf));
         let room = (self.psz - page::HDR) * 65 / 100;
-        let n = page::nslots(self.buf(parent));
+        let n = page::nslots(self.cache.buf(parent));
         // (left, right) as entries of the parent: the leaf with the neighbour before it, or after it
         for (l, r) in [(index.wrapping_sub(1), index), (index, index + 1)] {
             if l >= n || r >= n {
                 continue;
             }
             let other = if l == index { r } else { l };
-            let named = page::child(self.buf(parent), other);
-            let Some(&of) = self.map.get(&named.addr) else {
+            let named = page::child(self.cache.buf(parent), other);
+            let Some(&of) = self.cache.map().get(&named.addr) else {
                 continue;
             };
             // A page that is not the leaf the parent names is left alone: the call that goes to it gets the error. In a
             // damaged parent the entry can also name `leaf` itself.
-            if of == leaf || self.frame(of).buf.is_none() || self.is_named(of, named, 0).is_err() {
+            if of == leaf || self.cache.frame(of).buf.is_none() || self.is_named(of, named, 0).is_err() {
                 continue;
             }
-            if used + page::full_used(self.buf(of)) > room {
+            if used + page::full_used(self.cache.buf(of)) > room {
                 continue;
             }
             // A wrong parent can name a good leaf in the wrong place. If the two were joined, the keys would be out of
@@ -1791,12 +1663,9 @@ impl<D: Device> Core<D> {
             let (lf, rf) = if l == index { (leaf, of) } else { (of, leaf) };
             // the left page takes the entries; the right page and its entry in the parent go
             self.touch(lf, Some((parent, l)));
-            self.frame_mut(lf).whole = true;
-            self.frame_mut(parent).whole = true;
-            let [left, right] = self
-                .frames
-                .get_disjoint_mut([lf as usize, rf as usize])
-                .expect("two frames");
+            self.cache.frame_mut(lf).whole = true;
+            self.cache.frame_mut(parent).whole = true;
+            let [left, right] = self.cache.pair_mut(lf, rf).expect("two frames");
             let (left, right) = (
                 left.as_mut().unwrap().buf.as_mut().unwrap(),
                 right.as_ref().unwrap().buf.as_ref().unwrap(),
@@ -1809,7 +1678,7 @@ impl<D: Device> Core<D> {
                     "it fits"
                 );
             }
-            page::remove(self.buf_mut(parent), r);
+            page::remove(self.cache.buf_mut(parent), r);
             self.drop_page(rf);
             self.collapse_root();
             return;
@@ -1827,10 +1696,10 @@ impl<D: Device> Core<D> {
             let Ok(root) = self.resident(self.root, self.height - 1) else {
                 break;
             };
-            if page::nslots(self.buf(root)) != 1 {
+            if page::nslots(self.cache.buf(root)) != 1 {
                 break;
             }
-            let child = page::child(self.buf(root), 0);
+            let child = page::child(self.cache.buf(root), 0);
             if self.resident(child, self.height - 2).is_err() {
                 break;
             }
@@ -1846,8 +1715,8 @@ impl<D: Device> Core<D> {
         for depth in (0..self.path.len()).rev() {
             self.drop_page(f);
             let Hop { frame: parent, index } = self.path[depth];
-            self.frame_mut(parent).whole = true;
-            let p = self.buf_mut(parent);
+            self.cache.frame_mut(parent).whole = true;
+            let p = self.cache.buf_mut(parent);
             page::remove(p, index);
             if page::nslots(p) > 0 {
                 break;
@@ -1884,8 +1753,8 @@ impl<D: Device> Core<D> {
         // settle what can settle: afterwards those pages are clean, at their old addresses
         let mut entries = Vec::new();
         self.pending = 0;
-        if let Some(&root) = self.map.get(&self.root.addr)
-            && self.frame(root).dirty
+        if let Some(&root) = self.cache.map().get(&self.root.addr)
+            && self.cache.frame(root).dirty
         {
             self.settle(root, None, &mut entries);
         }
@@ -1899,10 +1768,15 @@ impl<D: Device> Core<D> {
         let (plan, dir_due) = self.plan_delta_pages(entries);
         // the dirty pages that are left, every child before its parent, the root last
         let (mut order, mut also) = (Vec::new(), Vec::new());
-        if let Some(&root) = self.map.get(&self.root.addr)
-            && self.frame(root).dirty
+        if let Some(&root) = self.cache.map().get(&self.root.addr)
+            && self.cache.frame(root).dirty
         {
-            self.dirty_below(root, None, (&mut order, &mut also), &mut vec![false; self.frames.len()]);
+            self.dirty_below(
+                root,
+                None,
+                (&mut order, &mut also),
+                &mut vec![false; self.cache.frames().len()],
+            );
         }
         let retired = std::mem::take(&mut self.retired);
         let clean = order.is_empty() && retired.is_empty() && plan.is_empty() && !dir_due && self.seq > 0;
@@ -1941,15 +1815,15 @@ impl<D: Device> Core<D> {
     /// free again.
     fn settle(&mut self, f: u32, parent: Option<(u32, usize)>, entries: &mut Vec<Pending>) -> bool {
         let mut child_written = false;
-        let leaf = page::is_leaf(self.buf(f));
+        let leaf = page::is_leaf(self.cache.buf(f));
         if !leaf {
-            for i in 0..page::nslots(self.buf(f)) {
+            for i in 0..page::nslots(self.cache.buf(f)) {
                 if let Some(c) = self.dirty_child(f, i) {
                     child_written |= self.settle(c, Some((f, i)), entries);
                 }
             }
         }
-        let frame = self.frame(f);
+        let frame = self.cache.frame(f);
         let Some(base) = frame.base else {
             return true;
         };
@@ -1958,14 +1832,14 @@ impl<D: Device> Core<D> {
         }
         // Only the entry this walk came through is corrected. If it is a damaged one, the good entry would be left with
         // an address that is free: the page waits for the entry that its own keys lead to.
-        let p = self.buf(f);
+        let p = self.cache.buf(f);
         let way = self.parent_of((self.root, self.height - 1), &first_key(p), page::level(p));
         if way.ok() != Some(parent) {
             return true;
         }
         let mut changes = Vec::new();
         if leaf && !frame.log.is_empty() {
-            changes = match self.frame_mut(f).draft.take() {
+            changes = match self.cache.frame_mut(f).draft.take() {
                 Some(draft) => draft,
                 None => self.entry_changes(f),
             };
@@ -1973,18 +1847,17 @@ impl<D: Device> Core<D> {
                 return true;
             }
         }
-        let new = self.frame(f).addr;
-        self.set_dirty(f, false);
-        let frame = self.frame_mut(f);
+        let new = self.cache.frame(f).addr;
+        self.cache.set_dirty(f, false);
+        let frame = self.cache.frame_mut(f);
         frame.addr = base.at.addr;
         frame.log.clear();
-        self.map.remove(&new);
-        self.map.insert(base.at.addr, f);
+        self.cache.readdress(f, new, base.at.addr);
         self.alloc.clear(new);
         self.retired.remove(&base.at.addr);
         match parent {
             None => self.root = base.at,
-            Some((pf, index)) => page::set_child(self.buf_mut(pf), index, base.at),
+            Some((pf, index)) => page::set_child(self.cache.buf_mut(pf), index, base.at),
         }
         if !changes.is_empty() {
             self.pending += changes.len();
@@ -2000,7 +1873,7 @@ impl<D: Device> Core<D> {
         // tenth of the time of a run of overwrites
         let mut changes = std::mem::take(&mut self.scratch);
         changes.clear();
-        let (p, frame) = (self.buf(f), self.frame(f));
+        let (p, frame) = (self.cache.buf(f), self.cache.frame(f));
         let mut keys: Vec<&[u8]> = frame.log.iter().map(Vec::as_slice).collect();
         keys.sort_unstable();
         keys.dedup();
@@ -2023,19 +1896,19 @@ impl<D: Device> Core<D> {
             return false;
         }
         let (mut built, mut seen) = (0, 0);
-        while (self.draft_next as usize) < self.frames.len() {
+        while (self.draft_next as usize) < self.cache.frames().len() {
             if built == budget || seen == 16 * budget {
                 return true;
             }
             let f = self.draft_next;
             (self.draft_next, seen) = (f + 1, seen + 1);
-            let Some(frame) = &self.frames[f as usize] else {
+            let Some(frame) = &self.cache.frames()[f as usize] else {
                 continue;
             };
             let wanted = frame.dirty && !frame.whole && frame.draft.is_none() && !frame.log.is_empty();
             if wanted && frame.base.is_some() && frame.buf.is_some() {
                 let changes = self.entry_changes(f);
-                self.frame_mut(f).draft = Some(changes);
+                self.cache.frame_mut(f).draft = Some(changes);
                 built += 1;
             }
         }
@@ -2047,13 +1920,18 @@ impl<D: Device> Core<D> {
     #[cfg(test)]
     pub fn chain_of(&self, key: &[u8]) -> usize {
         let f = self.find_leaf(key).expect("the leaf is in memory");
-        self.frame(f).base.map_or(0, |base| self.chain_len(base))
+        self.cache.frame(f).base.map_or(0, |base| self.chain_len(base))
     }
 
     /// Number of leaves with an entry built ahead.
     #[cfg(test)]
     pub fn drafts(&self) -> usize {
-        self.frames.iter().flatten().filter(|f| f.draft.is_some()).count()
+        self.cache
+            .frames()
+            .iter()
+            .flatten()
+            .filter(|f| f.draft.is_some())
+            .count()
     }
 
     /// Most delta pages to have on the device: four times the cap, and at most a sixteenth of the device.
@@ -2187,8 +2065,8 @@ impl<D: Device> Core<D> {
             // version that is gone can come back, because the store uses its address again.
             let alive = self.chain_len(base) > 0 && !self.no_tree_page(addr);
             if alive && self.alloc.free() > self.ckpt_reserve() + 256 {
-                let f = match self.map.get(&addr) {
-                    Some(&f) if self.frame(f).buf.is_some() => f,
+                let f = match self.cache.map().get(&addr) {
+                    Some(&f) if self.cache.frame(f).buf.is_some() => f,
                     _ => {
                         let want = Want {
                             child: base.at,
@@ -2198,13 +2076,13 @@ impl<D: Device> Core<D> {
                         return Err(want.into());
                     }
                 };
-                let frame = self.frame(f);
-                if !frame.dirty && frame.base == Some(base) && page::nslots(self.buf(f)) > 0 {
-                    let key = page::key(self.buf(f), 0).into_owned();
+                let frame = self.cache.frame(f);
+                if !frame.dirty && frame.base == Some(base) && page::nslots(self.cache.buf(f)) > 0 {
+                    let key = page::key(self.cache.buf(f), 0).into_owned();
                     let leaf = self.locate(&key)?;
                     if leaf == f {
                         self.touch_path(leaf);
-                        self.frame_mut(leaf).whole = true;
+                        self.cache.frame_mut(leaf).whole = true;
                         self.folded += 1;
                         self.fold_freed += self.chain_len(base);
                     }
@@ -2375,10 +2253,10 @@ impl<D: Device> Core<D> {
     /// The frame of the child that entry `i` of the interior page in frame `f` names, if it is dirty. A page that is
     /// not of the level below is not that child: a damaged entry can name any page, also one above.
     fn dirty_child(&self, f: u32, i: usize) -> Option<u32> {
-        let p = self.buf(f);
+        let p = self.cache.buf(f);
         let named = page::child(p, i);
-        let &child = self.map.get(&named.addr)?;
-        let dirty = self.frame(child).dirty && self.is_named(child, named, page::level(p) - 1).is_ok();
+        let &child = self.cache.map().get(&named.addr)?;
+        let dirty = self.cache.frame(child).dirty && self.is_named(child, named, page::level(p) - 1).is_ok();
         dirty.then_some(child)
     }
 
@@ -2392,7 +2270,7 @@ impl<D: Device> Core<D> {
         (order, also): (&mut Vec<Frozen>, &mut Vec<Frozen>),
         seen: &mut [bool],
     ) {
-        let (p, addr) = (self.buf(frame), self.frame(frame).addr);
+        let (p, addr) = (self.cache.buf(frame), self.cache.frame(frame).addr);
         if std::mem::replace(&mut seen[frame as usize], true) {
             also.push(Frozen { addr, parent });
             return;
@@ -2410,7 +2288,7 @@ impl<D: Device> Core<D> {
 
     /// True if the page in frame `f` belongs to the running checkpoint and is not written yet.
     fn is_frozen(&self, f: u32) -> bool {
-        let frame = self.frame(f);
+        let frame = self.cache.frame(f);
         frame.dirty && self.ckpt.as_ref().is_some_and(|ck| frame.generation <= ck.generation)
     }
 
@@ -2423,8 +2301,8 @@ impl<D: Device> Core<D> {
         let (mut buf, live) = match ck.images.remove(&addr) {
             Some(buf) => (buf, false),
             None => {
-                let f = self.map[&addr];
-                (self.frame_mut(f).buf.take().expect("the page is in memory"), true)
+                let f = self.cache.map()[&addr];
+                (self.cache.frame_mut(f).buf.take().expect("the page is in memory"), true)
             }
         };
         let named = ChildRef {
@@ -2439,7 +2317,7 @@ impl<D: Device> Core<D> {
         for (pa, index) in parent.into_iter().chain(also) {
             match ck.images.get_mut(&pa) {
                 Some(image) => page::set_child(image.as_mut(), index, named),
-                None => page::set_child(self.buf_mut(self.map[&pa]), index, named),
+                None => page::set_child(self.cache.buf_mut(self.cache.map()[&pa]), index, named),
             }
         }
         if live {
@@ -2481,9 +2359,9 @@ impl<D: Device> Core<D> {
     /// Put `named` where the subtree `top` names the page with that address, found on the way to `key`.
     fn name_below(&mut self, top: (ChildRef, u8), key: &[u8], level: u8, named: ChildRef) {
         if let Ok(Some((f, i))) = self.parent_of(top, key, level)
-            && page::child(self.buf(f), i).addr == named.addr
+            && page::child(self.cache.buf(f), i).addr == named.addr
         {
-            page::set_child(self.buf_mut(f), i, named);
+            page::set_child(self.cache.buf_mut(f), i, named);
         }
     }
 
@@ -2493,7 +2371,7 @@ impl<D: Device> Core<D> {
         let (mut child, mut parent) = (top.0, None);
         for lv in (level + 1..=top.1).rev() {
             let f = self.resident(child, lv)?;
-            let p = self.buf(f);
+            let p = self.cache.buf(f);
             let i = page::route(p, key);
             (child, parent) = (page::child(p, i), Some((f, i)));
         }
@@ -2503,7 +2381,7 @@ impl<D: Device> Core<D> {
     /// True if the tree names the page at `addr`, found on the way to `key`, its first key.
     fn is_live(&self, addr: u64, level: u8, key: &[u8]) -> Try<bool> {
         let parent = self.parent_of((self.root, self.height - 1), key, level)?;
-        Ok(self.root.addr == addr || parent.is_some_and(|(f, i)| page::child(self.buf(f), i).addr == addr))
+        Ok(self.root.addr == addr || parent.is_some_and(|(f, i)| page::child(self.cache.buf(f), i).addr == addr))
     }
 
     /// After the write of a page from [`Core::ckpt_take`]: give the buffer back; `written`: the page is clean now.
@@ -2511,9 +2389,9 @@ impl<D: Device> Core<D> {
         if live {
             let checkpoint = self.seq + 1;
             let crc = page::stored_crc(buf.as_ref());
-            let f = self.map[&addr];
-            self.set_dirty(f, !written);
-            let frame = self.frame_mut(f);
+            let f = self.cache.map()[&addr];
+            self.cache.set_dirty(f, !written);
+            let frame = self.cache.frame_mut(f);
             frame.buf = Some(buf);
             if written {
                 // the page in memory is exactly this version: it is the base of what comes next
@@ -2652,7 +2530,7 @@ impl<D: Device> Core<D> {
             }
         }
         // the pages it wrote are clean now: back under the limit
-        self.make_room();
+        self.cache.make_room(self.cache_pages());
     }
 
     // ------------------------------------------------------------ checks
@@ -2666,8 +2544,8 @@ impl<D: Device> Core<D> {
         let mut seen = Vec::new();
         let mut last: Option<Vec<u8>> = None;
         let keys = self.check_page(self.root, self.height - 1, None, None, &mut last, &mut seen)?;
-        if seen.len() != self.map.len() {
-            let bad = format!("{} pages in memory, {} reached", self.map.len(), seen.len());
+        if seen.len() != self.cache.map().len() {
+            let bad = format!("{} pages in memory, {} reached", self.cache.map().len(), seen.len());
             return Err(Error::Corrupt(bad).into());
         }
         // every page in use is accounted for: a root slot, a tree page, a bitmap page, or one waiting to be freed
@@ -2717,7 +2595,7 @@ impl<D: Device> Core<D> {
             // the operation that goes this way gets the error
             Err(Stop::Err(_)) => {}
             Ok(f) if level > 0 => {
-                let p = self.buf(f);
+                let p = self.cache.buf(f);
                 for i in 0..page::nslots(p) {
                     self.absent_below(page::child(p, i), level - 1, out);
                 }
@@ -2741,7 +2619,7 @@ impl<D: Device> Core<D> {
     ) -> Try<usize> {
         let f = self.resident(child, level)?;
         seen.push(child.addr);
-        let p = self.buf(f);
+        let p = self.cache.buf(f);
         let n = page::nslots(p);
         let bad = |why: &str| Stop::Err(Error::Corrupt(format!("page {}: {why}", child.addr)));
         if page::level(p) != level || page::is_leaf(p) != (level == 0) {
@@ -2750,7 +2628,7 @@ impl<D: Device> Core<D> {
         if n == 0 && (level > 0 || self.height > 1) {
             return Err(bad("empty"));
         }
-        if !self.frame(f).dirty && self.frame(f).base.is_none_or(|base| base.at.crc != child.crc) {
+        if !self.cache.frame(f).dirty && self.cache.frame(f).base.is_none_or(|base| base.at.crc != child.crc) {
             return Err(bad("clean, but not the version its parent names"));
         }
         if level > 0 {
