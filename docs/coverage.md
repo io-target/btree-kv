@@ -23,8 +23,20 @@ contract is present, not that the proofs pass: `scripts/verus.sh` and
 | Totals | How many shipped functions, and lines of them, are at each level: contract, safe only, trusted, or outside Verus | The script, from the source |
 | Files | For each source file, the level of each function, and why Verus does not prove some | The script, from the source |
 | Models | For each TLA+ model: its rules, its planted mistakes, and which tests are replayed against it | The script, from the model files and the test names |
-| Rules | The table below | By hand; the script checks the names in it |
+| Rules | The table of section 2 | By hand; the script checks the names in it |
 | Trusted | Every line of the trusted files and every function marked `external`, by layer | The script, from the source |
+
+A function outside Verus is *open* or *unreadable*. Open is a possible gap:
+nobody wrote its contract, and no reason against one is listed. Unreadable
+means that Verus cannot read the function today, so its label says nothing
+about whether it is right:
+
+| Unreadable | Why |
+|---|---|
+| Every `async fn` without a contract | Verus refuses most of those here |
+| A function that borrows a `RefCell`, if `UNREADABLE` in `tests/contracts/mod.rs` names it | `std`'s `RefCell` is not supported |
+| Every `fmt` of `Debug` and `Display` | `write!` and `debug_struct` are not supported. That of `Tree` borrows a `RefCell` |
+| Everything in `src/uring.rs` | `unsafe` code, and the proofs run without the feature `uring` |
 
 ## 2. The rules, and what checks each
 
