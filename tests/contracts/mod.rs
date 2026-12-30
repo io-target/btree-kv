@@ -12,6 +12,7 @@
 
 /// The files that are proved whole. A module in a file of its own needs its own entry.
 pub const WHOLE: &[&str] = &[
+    "src/tree/addr.rs",
     "src/tree/alloc.rs",
     "src/tree/batch.rs",
     "src/tree/meta.rs",

@@ -6,16 +6,26 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+#[cfg(feature = "verify")]
+use vstd::prelude::*;
+
+#[cfg(feature = "verify")]
+mod proof;
+
 /// Multiplies the address by a large odd number and folds the high half into the low half, so that both the bucket
 /// (low bits) and the tag (high bits) of the table depend on every bit of the address.
+#[cfg_attr(feature = "verify", verus_verify)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AddrHasher(u64);
 
+#[cfg_attr(feature = "verify", verus_verify)]
 impl Hasher for AddrHasher {
+    #[cfg_attr(feature = "verify", verus_spec(ensures proof::write_u64_post(*old(self), x, *final(self))))]
     fn write_u64(&mut self, x: u64) {
         self.0 = (self.0 ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 
+    #[cfg_attr(feature = "verify", verus_spec())]
     fn write(&mut self, bytes: &[u8]) {
         for chunk in bytes.chunks(8) {
             let mut word = [0u8; 8];
@@ -24,6 +34,7 @@ impl Hasher for AddrHasher {
         }
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::finish_post(*self, r)))]
     fn finish(&self) -> u64 {
         self.0 ^ (self.0 >> 32)
     }
