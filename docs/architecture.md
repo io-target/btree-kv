@@ -101,8 +101,8 @@ crate. With it, the lints in `Cargo.toml` deny it everywhere but in
 
  the tree area, in pages:
 
- | slot A | slot B | tree pages, delta pages, directory pages, bitmap and change list pages, in any order |
-   page 0   page 1
+ | slot A | slot B | tree, delta, directory, bitmap and change list pages, in any order | copy of A | copy of B |
+   page 0   page 1                                                                        the last two pages
 ```
 
 ### 2.2 What each part holds
@@ -111,7 +111,7 @@ crate. With it, the lints in `Cargo.toml` deny it everywhere but in
 |---|---|---|
 | Superblock | Magic, version, feature bits, block and page size, store id, where the log and the tree start, checksum. Block 1 is a copy | Once, at `create` |
 | Log ring | Units: header + records + padding to a whole block | At every commit group |
-| Root slot A / B | Checkpoint number, root page, height, bitmap head, change list head, delta directory, caller meta | Last step of a checkpoint; number `n` goes to slot `n & 1` |
+| Root slot A / B | Checkpoint number, root page, height, bitmap head, change list head, delta directory, caller meta | Last step of a checkpoint; number `n` goes to slot `n & 1` and to its copy |
 | Tree page | Slotted leaf or interior page; 8 KiB by default | At a checkpoint, to a new address |
 | Delta page | Small changes of many leaves, packed | At a checkpoint |
 | Bitmap pages | One bit per page: in use or free | Whole at the first checkpoint, and when the change lists would grow longer than the bitmap |
@@ -122,12 +122,13 @@ and the tree could also live on two drives.
 
 ### 2.3 The format version
 
-This is format 2: superblock version 2, root slot version 3, tree page
+This is format 3: superblock version 3, root slot version 3, tree page
 version 2 with a header of 32 bytes.
 
 Formats, byte by byte: [`disk-format.md`](disk-format.md). How they came
 to be: [`design.md`](design.md) sections 2 (page), 8.1 (slots, bitmap),
-9 (log unit), 19 (delta page) and 36 (format 2).
+9 (log unit), 19 (delta page) and 36 (format 2). Format 3 added the copies
+of the root slots (8.1).
 
 ## 3. The one rule: no change spans an `.await`
 
@@ -266,7 +267,7 @@ sequenceDiagram
     S->>W: durable(L).await
     Note over S,W: the checkpoint must never be ahead of the log
     S->>T: checkpoint_end(meta = L and where replay starts)
-    T->>D: root slot A or B, then sync
+    T->>D: root slot A or B and its copy, then sync
     Note over D: the COMMIT POINT of the checkpoint
     Note over T: free the pages the old checkpoint used
     S->>W: release(start): the log forgets up to L
@@ -281,7 +282,7 @@ the new pages until the root slot is written.
 | If a crash happens | After restart |
 |---|---|
 | Before the root slot is written | The previous checkpoint is whole; the log replays the rest |
-| While the root slot is written (torn) | Its checksum fails; the other slot wins |
+| While the root slot and its copy are written | If one is whole: this checkpoint. If both are torn, their checksums fail; the other slot wins |
 | After | This checkpoint |
 
 ### 5.3 What keeps it cheap
@@ -300,22 +301,23 @@ Details: [`design.md`](design.md) sections 6.3, 8, 11, 19 to 22, 29 and
 
 ```mermaid
 flowchart TD
-    open["Store::open(dev, cfg, replay)<br/>quiesces and syncs the device first"] --> sb{"superblock in block 0,<br/>or its copy in block 1:<br/>whole, version 2,<br/>no unknown feature bit?"}
+    open["Store::open(dev, cfg, replay)<br/>quiesces and syncs the device first"] --> sb{"superblock in block 0,<br/>or its copy in block 1:<br/>whole, version 3,<br/>no unknown feature bit?"}
     sb -- no --> nas([NotAStore])
     sb -- yes --> same{"id, page size and log_blocks as in cfg,<br/>block size as the device has it?"}
     same -- no --> nas
-    same -- yes --> slot["Tree::open: the valid root slot<br/>with the greater number"]
+    same -- yes --> slot["Tree::open: the valid root slot, or copy,<br/>with the greater number"]
     slot -- "two valid slots, not of<br/>checkpoints in a row" --> corrupt([Corrupt])
     slot --> meta["its meta: L, and the position<br/>where replay starts"]
     meta --> gap{"replay starts after L + 1?"}
     gap -- yes --> corrupt
     gap -- no --> log["Wal::open: read units from that position,<br/>following the chain of unit checksums,<br/>until a block is not the next unit"]
-    log --> ahead{"the log ends before L, or a root slot<br/>is not valid and the ring has a later unit?"}
+    log --> ahead{"the log ends before L, or a page of the other<br/>root slot is not valid and the ring has a later unit?"}
     ahead -- yes --> corrupt
     ahead -- no --> rec{"a record<br/>with LSN > L?"}
     rec -- yes --> redo["decode -> replay(lsn, payload)<br/>-> tree.apply"]
     redo --> rec
-    rec -- no more --> clear["Wal::clear_left_out: if the log ended at a unit<br/>that the ring had no room for, clear it, sync"]
+    rec -- no more --> repair["Tree::repair_slot: if only one page of a pair<br/>holds its root slot, write it to the other one, sync"]
+    repair --> clear["Wal::clear_left_out: if the log ended at a unit<br/>that the ring had no room for, clear it, sync"]
     clear --> ready([the store, as it was at the last durable commit])
 ```
 
@@ -399,8 +401,9 @@ Details: [`design.md`](design.md) sections 12, 15 and 38.
 |---|---|
 | A page fails checksum, address, level or key-order checks on load | `Corrupt` for that call only |
 | A torn or lost page write | Found by the checksum the parent holds |
-| The newest root slot is damaged | The other one is used if the log from its start is whole; else `Corrupt` |
-| Both root slots are valid, but their numbers do not differ by 1 | `Corrupt` |
+| One page of a root slot is damaged or cannot be read | Its copy is used; nothing is lost. `open` writes the page again |
+| The newest root slot and its copy are damaged | The other one is used if the log from its start is whole; else `Corrupt` |
+| Both root slots are valid, but their numbers do not differ by 1 | `Corrupt`, unless a page of the older one is damaged |
 | A torn log unit | It is not a unit: replay stops there |
 | A bad read of a log unit at open | It is read again. If the unit is there the second time, or its header differs: `Corrupt`, and nothing is written |
 | A device write fails | The store is poisoned; open it again |
