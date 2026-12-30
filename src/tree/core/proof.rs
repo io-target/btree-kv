@@ -29,6 +29,10 @@ pub struct ExFrame<B>(Frame<B>);
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExBase(Base);
 
+#[verifier::external_type_specification]
+#[expect(dead_code, reason = "only Verus reads it")]
+pub struct ExPageState(super::PageState);
+
 // The other types in a field of `Core` are opaque so far: `external_body` hides their fields from Verus, so no
 // contract can speak of them, and nothing is trusted. A proof that needs a field opens the type first.
 #[verifier::external_type_specification]

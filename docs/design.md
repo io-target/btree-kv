@@ -3610,7 +3610,7 @@ What a release uploads, and what tells a user about it:
 | Crate docs | `README.md`, which `lib.rs` includes with `include_str!`, then a table of paths and one of the layers | One text for GitHub, crates.io and docs.rs. Its example is a doctest, so `cargo test` keeps it compiling. Its links are absolute: relative ones break on docs.rs |
 | docs.rs | `all-features = true`, one Linux target | It documents `uring` too |
 | Versions | `CHANGELOG.md`, with a `Format:` line for each release | The on-disk format has its own version (`SB_VERSION`, now 3). A new format is a breaking release, and `Store::open` refuses a store of another format |
-| Oldest Rust | `rust-version = "1.88"` | `if let` chains (1.88), `get_disjoint_mut` (1.86), `is_multiple_of` (1.87). The plan said 1.85, the first with edition 2024; the code already needed more |
+| Oldest Rust | `rust-version = "1.88"` | `if let` chains (1.88), `is_multiple_of` (1.87). The plan said 1.85, the first with edition 2024; the code already needed more |
 | Search | Keywords `btree`, `key-value`, `storage`, `async`, `io-uring`; categories database implementations, data structures, asynchronous | |
 
 Clippy's `incompatible_msrv` lint reads `rust-version` and flags a call
@@ -5138,7 +5138,8 @@ the frames, the map by address, the free places, the count of dirty frames
 and the clock. `Core` has it in one field and reaches it only through its
 functions. It names no `Device`. What also needs the bitmap or the running
 checkpoint stays in `Core`. `frame` and `buf` are functions of `Cache`, the
-others here are functions of `Core`.
+others here are functions of `Core`. The cache has an invariant and more
+contracts since: section 63.
 
 | Function | Proved |
 |---|---|
@@ -5174,7 +5175,7 @@ What Verus had to be told:
 | `IoBuf`, `Device` | That they exist, with `Buf`, `geometry`, `alloc` and `alloc_for_read`. The `async fn`s are left out |
 | `AsRef`, `AsMut` | The same. `std` gives them a bound that stable Rust cannot name, so `lib.rs` turns on a second nightly feature, `sized_hierarchy`, behind `cfg(verus_only)` |
 | `Core`, `Cache` | One attribute on each type |
-| `Frame`, `Base` | Their fields |
+| `Frame`, `Base`, `PageState` | Their fields and variants |
 | The other types in a field of `Core` | Only that they exist. No contract can speak of their fields. A proof that needs one opens the type first |
 
 | Part | Where |
@@ -5198,6 +5199,7 @@ contract yet:
 
 | Asked | Why it holds |
 |---|---|
+| `frame`, `buf`: the invariant of the cache (section 63) | Every function of `Cache` with a contract keeps it. The clock and the steps of `Core` have none yet |
 | `frame`, `buf`: frame `f` holds a page | The index or the `expect` in `frame` stops the program otherwise |
 | `buf`: its buffer is not out for a device write | An `expect` in `buf` stops the program otherwise |
 | `check_entry`: a page has at least `MIN_PAGE` bytes | `Core::with` calls `blocks_per_page`, which refuses a smaller one |
@@ -5206,7 +5208,7 @@ contract yet:
 | `free_pages`: the bitmap is valid | Every function of `alloc.rs` is proved to keep it valid (section 57) |
 | `block_of`: the product fits in a `u64` | A lemma proves it from `sized` for every page of the device. `Tree` asks only for such pages: `in_tree` checked the address of a page to read, and the address of a page to write comes from the bitmap or is that of a root slot or its copy |
 
-Not proved: every other function of `core.rs` and `cache.rs`, and what `buf` returns. The
+Not proved: every other function of `core.rs`, and what `buf` returns. The
 second needs a trusted contract for `as_ref` of every buffer type. Four
 functions on plain numbers are among the first:
 
@@ -5320,7 +5322,8 @@ Not proved:
 - which number `write` gives. A map by address hashes a `u64`, which goes
   to `write_u64`;
 - that the hasher is a valid one for a `HashMap`, that is, that the same
-  address always gives the same hash. A proof about a map needs that;
+  address always gives the same hash. A proof about a map needs that, and
+  section 63 trusts it;
 - anything about the derived functions. `default` gives the number that each
   hash starts from;
 - that the hashes spread well. A unit test in the file looks at that.
@@ -5399,3 +5402,89 @@ Test: a wrong body and a wrong contract are refused.
 | The contract of `seal` does not say that the count stays | `postcondition not satisfied`, in `sealed_page` |
 | The contract of `append` does not say that a refused entry leaves the page as it was | `loop invariant not satisfied`, in the round trip |
 | The round trip does not ask for whole changes | `postcondition not satisfied`, in the round trip |
+
+## 63. Verus: the invariant of the page cache
+
+`Cache<B>` in `src/tree/core/cache.rs` keeps the same facts in more than one
+place, and three `debug_assert`s compare some of them. The invariant `inv`
+says it for all of them:
+
+| Part | Says |
+|---|---|
+| The map and the frames agree | An address maps to frame `f` exactly if frame `f` holds the page of that address. So there is one frame per address |
+| The count | `dirty` is the number of frames with the dirty mark |
+| The free list | It holds exactly the empty places, each once |
+| For the proof | `vstd` can speak of the map, and there are fewer than `u32::MAX` places, since a frame number is a `u32` |
+
+With it, "frame `f` holds a page" follows from a lookup. The function
+`a_lookup_gives_a_frame` in the proof file looks an address up and calls
+`frame`, and asks for nothing but the invariant.
+
+| Function | Proved |
+|---|---|
+| `new` | An empty cache with the invariant |
+| `limit`, `map`, `frames` | They give the field |
+| `frame`, `buf` | As in section 58 |
+| `state_of` | `Absent` exactly if no frame holds the page of the address; `Ready` or `Busy` by the buffer of that frame |
+| `dirty_pages` | The number of dirty frames. Its `debug_assert` holds |
+| `next_install` | The next number, and nothing else changes |
+| `frame_mut`, `pair_mut` | Only the frames that were lent change. The invariant holds again if the caller left the address and the dirty mark as they were |
+| `buf_mut` | Only the buffer of the frame changes, so the invariant holds |
+| `take`, `evict` | The place is empty, the map has lost its address, and the invariant holds. Both `debug_assert`s of `evict` hold |
+| `add_frame` | The frame is in a place that was empty or is new, the map has its address, and the invariant holds |
+| `set_dirty`, `readdress` | Only the mark, or only the address, of that frame changes, and the invariant holds |
+
+Six bodies changed first, in commits with no Verus in them:
+
+| Function | Change | Why |
+|---|---|---|
+| `readdress` | It sets the address in the frame too, and `Core` no longer does | The map and the frame did not agree between the two steps |
+| `pair_mut` | `split_at_mut`; it gives the two frames | Verus does not support `get_disjoint_mut` |
+| `take`, `add_frame`, `set_dirty` | `dirty as usize` | `vstd` says nothing of the result of `usize::from(bool)` |
+| `dirty_pages` | A loop in `count_dirty` | Verus does not support `flatten` |
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each and the calls of the lemmas | `src/tree/core/cache.rs` |
+| The invariant, the contracts and the lemmas | `src/tree/core/cache/proof.rs` |
+| Trusted, new: `mem::replace` gives the old value back and leaves the new one | `src/tree/trusted.rs` |
+| Trusted, new: the hasher of the maps by address is a valid one (`addr_hasher_is_valid`) | `src/tree/trusted.rs` |
+
+What the caller must keep. Verus does not check it, because no caller has a
+contract yet:
+
+| Asked | Why it holds |
+|---|---|
+| The invariant | The functions above keep it. `Core` writes neither the address nor the dirty mark of a frame through `frame_mut` |
+| `frame_mut`, `buf_mut`, `take`, `evict`, `set_dirty`, `readdress`: the frame holds a page | An index or an `expect` stops the program otherwise |
+| `buf_mut`: its buffer is not out for a device write | An `expect` stops the program otherwise |
+| `pair_mut`: two different frames, and both hold a page | The same |
+| `evict`: the page is clean | `evict_one` looks at the mark. Only a debug build checks it |
+| `add_frame`: no frame holds the address yet | `install` looks it up first; `new_page` has the address from the bitmap |
+| `add_frame`: a free place, or fewer than `u32::MAX - 1` places | Nothing checks it. That many pages do not fit into memory |
+| `readdress`: no other frame holds the new address | `touch` has it from the bitmap; `settle` goes back to the address of the version on the device, which was not free |
+| `next_install`: fewer than `u64::MAX` installs | Nothing checks it. No run lasts that long |
+
+Not proved: the clock (`make_room`, `evict_one`), and that `Core` keeps what
+the table asks.
+
+Test: a wrong body and a wrong contract are refused.
+
+| Mistake | Verus says |
+|---|---|
+| `new` starts the count at 1 | `postcondition not satisfied` |
+| `limit` gives `hand`; `frames` gives an empty slice; `next_install` gives `evictions`; `dirty_pages` gives `hand` | `postcondition not satisfied`, for each |
+| The contract of `map` says nothing | `precondition not satisfied`, in `a_lookup_gives_a_frame` |
+| `frame` or `frame_mut` gives frame 0 | `postcondition not satisfied` |
+| `buf_mut` sets the dirty mark too | `postcondition not satisfied` |
+| `pair_mut` gives frame 0 for the lower one | `postcondition not satisfied` |
+| The contract of `frame_mut` does not ask the caller to leave the dirty mark alone | `assertion failed`, in `lending` |
+| `take` leaves the address in the map | `postcondition not satisfied` |
+| `evict` does not give the place to the free list | `precondition not satisfied`, at the lemma `emptied` |
+| The contract of `evict` does not ask for a clean page | `precondition not satisfied`, at its `debug_assert` |
+| `add_frame` gives the number of places, not that of the last one | `precondition not satisfied`, at the lemma `added` |
+| `set_dirty` takes off the new mark and adds the old one | `possible arithmetic underflow/overflow` |
+| `readdress` does not put the new address into the map | `postcondition not satisfied` |
+| `state_of` says `Ready` for a page whose buffer is out | `postcondition not satisfied` |
+| `count_dirty` counts the clean frames | `invariant not satisfied at end of loop body` |
+| A lemma that ends with `false`, from what is trusted of the map | `postcondition not satisfied` |
