@@ -57,7 +57,7 @@ against the source.
  src/tree/batch.rs             Batch and its byte format
  src/tree/batch/proof.rs       what Verus proves about the batch (feature `verify`)
  src/tree/delta.rs             leaf delta formats
- src/tree/delta/proof.rs       what Verus proves about the decoders of a delta page and `apply` (feature `verify`)
+ src/tree/delta/proof.rs       what Verus proves about the decoders and the writers of a delta page and `apply` (feature `verify`)
  src/tree/meta.rs              root slot and bitmap page formats
  src/tree/meta/proof.rs        what Verus proves about their decoders (feature `verify`)
  src/tree/trusted.rs           what the proofs of `tree` trust about `std` (feature `verify`)
@@ -140,7 +140,7 @@ most files. The tests of `core.rs` are in `tree.rs`.
 | `core/scan.rs` | 135 | `Cursor`, `Core::scan_leaf`, predecessor | A cursor is a key |
 | `tree.rs` | 2,595 | `Tree`, `Config` | Two thirds of the file are tests. `make_available` turns a `Want` into a read or a wait |
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
-| `delta.rs` | 445 | The changes of a delta entry and the delta page: `apply`, `merge`, `entries` (parse a page), `append`, `seal` | Device content: errors, never panics |
+| `delta.rs` | 445 | The changes of a delta entry and the delta page: `apply`, `merge`, `entries` (parse a page), `start`, `room`, `append`, `seal` | Device content: errors, never panics |
 | `meta.rs` | 310 | root slot, chain pages (bitmap, its change lists, delta directory) | Versioned and checksummed, with feature bits |
 | `alloc.rs` | 443 | the bitmap | One bit per page, a search hint, a free count; the words that changed, and a bitmap given as those words (`Changes`) |
 | `addr.rs` | 76 | `AddrMap`, `AddrSet` | A cheap hasher for page addresses |
