@@ -186,8 +186,19 @@ impl<B: IoBuf> Cache<B> {
 
     /// Number of dirty pages in memory.
     pub fn dirty_pages(&self) -> usize {
-        debug_assert_eq!(self.dirty, self.frames.iter().flatten().filter(|f| f.dirty).count());
+        debug_assert_eq!(self.dirty, self.count_dirty());
         self.dirty
+    }
+
+    /// The frames with the dirty mark, counted one by one.
+    fn count_dirty(&self) -> usize {
+        let mut n = 0;
+        for place in &self.frames {
+            if matches!(place, Some(frame) if frame.dirty) {
+                n += 1;
+            }
+        }
+        n
     }
 
     #[cfg(test)]
