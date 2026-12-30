@@ -165,7 +165,8 @@ pub(crate) fn start(p: &mut [u8]) -> usize {
 /// Bytes in use in a delta page of `psz` bytes after an entry with `len` bytes of changes is added to one with
 /// `used` bytes in use. `None`: it does not fit. A checkpoint plans its delta pages with this before it fills them.
 pub(crate) fn room(used: usize, len: usize, psz: usize) -> Option<usize> {
-    Some(used + ENTRY_HDR + len).filter(|&end| end <= psz)
+    let end = used.checked_add(ENTRY_HDR)?.checked_add(len)?;
+    if end <= psz { Some(end) } else { None }
 }
 
 /// Bytes in use in a delta page without entries.
@@ -387,6 +388,13 @@ mod tests {
             push_put(&mut changes, b"key", &vec![0; page::max_entry(PSZ) - 3 + more]);
             assert_eq!(apply(&mut leaf(&BTreeMap::new()), &changes), result);
         }
+    }
+
+    #[test]
+    fn room_is_the_sum_if_it_fits() {
+        assert_eq!(room(EMPTY, PSZ - HDR - ENTRY_HDR, PSZ), Some(PSZ));
+        assert_eq!(room(EMPTY, PSZ - HDR - ENTRY_HDR + 1, PSZ), None);
+        assert_eq!(room(EMPTY, usize::MAX, usize::MAX), None, "the sum overflows");
     }
 
     #[test]
