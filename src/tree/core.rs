@@ -519,21 +519,25 @@ impl<D: Device> Core<D> {
         chain.map_or(0, |c| c.bytes)
     }
 
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::height_post(self, r)))]
     pub fn height(&self) -> u8 {
         self.height
     }
 
     /// The number of the latest checkpoint.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::seq_post(self, r)))]
     pub fn seq(&self) -> u64 {
         self.seq
     }
 
     /// The caller's bytes of the latest checkpoint.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::meta_post(self, r)))]
     pub fn meta(&self) -> &[u8] {
         &self.meta
     }
 
     /// Pages of the device that are free.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::bitmap_ok(self) ensures proof::free_post(self, r)))]
     pub fn free_pages(&self) -> u64 {
         self.alloc.free()
     }
@@ -547,11 +551,13 @@ impl<D: Device> Core<D> {
         }
     }
 
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::page_size_post(self, r)))]
     pub fn page_size(&self) -> usize {
         self.psz
     }
 
     /// The device block where the page at `addr` starts.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::block_pre(self, addr) ensures proof::block_post(self, addr, r)))]
     pub fn block_of(&self, addr: u64) -> u64 {
         addr * self.bpp
     }
@@ -776,6 +782,7 @@ impl<D: Device> Core<D> {
     }
 
     /// True from the freeze of a checkpoint until its root slot is durable.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::began_post(self, r)))]
     pub fn checkpoint_began(&self) -> bool {
         self.ckpt.is_some()
     }
@@ -1433,6 +1440,7 @@ impl<D: Device> Core<D> {
     }
 
     /// True if a range delete left subtrees that [`Core::reap`] has not given up yet.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::has_dead_post(self, r)))]
     pub fn has_dead(&self) -> bool {
         !self.dead.is_empty()
     }
@@ -1571,7 +1579,7 @@ impl<D: Device> Core<D> {
         }
         if left == 0 {
             self.emptied.push((key.to_vec(), leaf));
-        } else if used < Self::thin(self.psz) {
+        } else if used < self.thin() {
             self.thinned.push(key.to_vec());
         }
     }
@@ -1586,8 +1594,9 @@ impl<D: Device> Core<D> {
     }
 
     /// A leaf with fewer bytes in use than this is worth merging: a third of a page.
-    fn thin(psz: usize) -> usize {
-        (psz - page::HDR) / 3
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::sized(self) ensures proof::thin_post(self, r)))]
+    fn thin(&self) -> usize {
+        (self.psz - page::HDR) / 3
     }
 
     /// Structural clean-up after a change: unlink the leaves a delete left empty.
@@ -1629,7 +1638,7 @@ impl<D: Device> Core<D> {
         let Some(&Hop { frame: parent, index }) = self.path.last() else {
             return;
         };
-        if page::nslots(self.cache.buf(leaf)) == 0 || page::used(self.cache.buf(leaf)) >= Self::thin(self.psz) {
+        if page::nslots(self.cache.buf(leaf)) == 0 || page::used(self.cache.buf(leaf)) >= self.thin() {
             return;
         }
         // counted without prefixes: the two pages may not share theirs
@@ -2100,11 +2109,13 @@ impl<D: Device> Core<D> {
     }
 
     /// Chains whose leaf could not be loaded for folding.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::fold_skipped_post(self, r)))]
     pub fn fold_skipped(&self) -> u64 {
         self.fold_skipped
     }
 
     /// Number of delta pages on the device, and bytes of chains in memory.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::delta_stats_post(self, r)))]
     pub fn delta_stats(&self) -> (usize, usize) {
         (self.dpages.len(), self.chain_bytes)
     }
@@ -2160,6 +2171,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Bytes of directory entries in one directory page.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::sized(self) ensures proof::dir_page_post(self, r)))]
     fn dir_page_bytes(&self) -> usize {
         meta::bits_per_page(self.psz) / meta::DIR_ENTRY * meta::DIR_ENTRY
     }

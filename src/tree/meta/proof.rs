@@ -28,12 +28,12 @@ pub open spec fn is_page(p: &[u8]) -> bool {
 }
 
 /// A page of `psz` bytes has room for the header of a chain page.
-pub open(super) spec fn has_header(psz: usize) -> bool {
+pub open(in crate::tree) spec fn has_header(psz: usize) -> bool {
     psz >= super::BITS_HDR
 }
 
 /// The contract of `bits_per_page`: all but the header.
-pub open(super) spec fn room_post(psz: usize, r: usize) -> bool {
+pub open(in crate::tree) spec fn room_post(psz: usize, r: usize) -> bool {
     r == psz - super::BITS_HDR
 }
 
