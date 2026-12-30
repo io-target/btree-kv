@@ -1,5 +1,5 @@
-//! What the proofs of `tree` trust about the standard library, where `vstd` has no contract. Verus does not check
-//! these contracts.
+//! What the proofs of `tree` trust about the standard library, where `vstd` has no contract, and about the hasher of
+//! the maps by address. Verus does not check these contracts.
 
 use vstd::prelude::*;
 
@@ -67,6 +67,27 @@ pub open spec fn be64(b: Seq<u8>) -> u64 {
 pub assume_specification[ u64::from_be_bytes ](b: [u8; 8]) -> (r: u64)
     ensures
         r == be64(b@),
+;
+
+/// The old value comes back, and the new one is in its place. `std`: "Moves `src` into the referenced `dest`,
+/// returning the previous `dest` value." In the words of `vstd`'s contract for `mem::swap`.
+pub assume_specification<T>[ core::mem::replace::<T> ](dest: &mut T, src: T) -> (r: T)
+    ensures
+        *final(dest) == src,
+        r == *old(dest),
+    opens_invariants none
+    no_unwind
+;
+
+/// The hasher of the maps by address is a valid one: two hashers it builds give the same hash after the same writes.
+/// `BuildHasherDefault` makes each one with `default`, which gives the number 0, and `AddrHasher` has no other state
+/// and calls nothing that could differ from one time to the next. In the words of `vstd`'s axiom for the default
+/// hasher of `std`, `axiom_random_state_builds_valid_hashers`; `vstd` asks for such a line for any other hasher.
+pub axiom fn addr_hasher_is_valid()
+    ensures
+        vstd::std_specs::hash::builds_valid_hashers::<
+            core::hash::BuildHasherDefault<crate::tree::addr::AddrHasher>,
+        >(),
 ;
 
 } // verus!
