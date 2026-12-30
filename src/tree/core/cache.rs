@@ -8,9 +8,12 @@ use crate::io::IoBuf;
 use crate::tree::addr::AddrMap;
 
 #[cfg(feature = "verify")]
+use vstd::prelude::*;
+
+#[cfg(feature = "verify")]
 mod proof;
 
-#[cfg_attr(feature = "verify", vstd::prelude::verus_verify)]
+#[cfg_attr(feature = "verify", verus_verify)]
 pub(crate) struct Cache<B> {
     frames: Vec<Option<Frame<B>>>,
     free_frames: Vec<u32>,
@@ -41,16 +44,19 @@ impl<B: IoBuf> Cache<B> {
     }
 
     /// The limit it was made with. [`Core::cache_pages`](super::Core::cache_pages) says if it applies now.
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::limit_post(self, r)))]
     pub(super) fn limit(&self) -> usize {
         self.cache_pages
     }
 
     /// The frame of each page in memory, by the address of the page.
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::map_post(self, r)))]
     pub(super) fn map(&self) -> &AddrMap<u32> {
         &self.map
     }
 
     /// All frames; `None`: an empty place.
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::frames_post(self, r)))]
     pub(super) fn frames(&self) -> &[Option<Frame<B>>] {
         &self.frames
     }
@@ -90,12 +96,13 @@ impl<B: IoBuf> Cache<B> {
     }
 
     /// Count an install, and return its number.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::next_install_pre(*old(self)) ensures proof::next_install_post(*old(self), *final(self), r)))]
     pub(super) fn next_install(&mut self) -> u64 {
         self.installs += 1;
         self.installs
     }
 
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::live(self, f) ensures proof::frame_post(self, f, r)))]
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::holds_page(self, f) ensures proof::frame_post(self, f, r)))]
     pub(super) fn frame(&self, f: u32) -> &Frame<B> {
         self.frames[f as usize].as_ref().expect("a live frame")
     }
@@ -104,7 +111,7 @@ impl<B: IoBuf> Cache<B> {
         self.frames[f as usize].as_mut().expect("a live frame")
     }
 
-    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::in_memory(self, f)))]
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::holds_buf(self, f)))]
     pub(super) fn buf(&self, f: u32) -> &[u8] {
         self.frame(f).buf.as_ref().expect("the page is in memory").as_ref()
     }
@@ -146,7 +153,10 @@ impl<B: IoBuf> Cache<B> {
     }
 
     /// Where the page at `addr` is right now.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(self) ensures proof::state_of_post(self, addr, r)))]
     pub fn state_of(&self, addr: u64) -> PageState {
+        #[cfg(feature = "verify")]
+        proof!(proof::looking(self, addr));
         match self.map.get(&addr) {
             None => PageState::Absent,
             Some(&f) if self.frame(f).buf.is_some() => PageState::Ready,
@@ -155,19 +165,26 @@ impl<B: IoBuf> Cache<B> {
     }
 
     /// Number of dirty pages in memory.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::inv(self) ensures proof::dirty_pages_post(self, r)))]
     pub fn dirty_pages(&self) -> usize {
         debug_assert_eq!(self.dirty, self.count_dirty());
         self.dirty
     }
 
     /// The frames with the dirty mark, counted one by one.
+    #[cfg_attr(feature = "verify", verus_spec(n => ensures proof::dirty_pages_post(self, n)))]
     fn count_dirty(&self) -> usize {
         let mut n = 0;
+        #[cfg_attr(verus_only, verus_spec(it => invariant proof::counting(self, it.index(), n)))]
         for place in &self.frames {
+            #[cfg(feature = "verify")]
+            proof!(proof::count_next(self, it.index()));
             if matches!(place, Some(frame) if frame.dirty) {
                 n += 1;
             }
         }
+        #[cfg(feature = "verify")]
+        proof!(proof::counted(self));
         n
     }
 
