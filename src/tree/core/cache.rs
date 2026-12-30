@@ -154,36 +154,6 @@ impl<B: IoBuf> Cache<B> {
         }
     }
 
-    /// Evict pages until there is room for one more, as far as pages can leave.
-    pub fn make_room(&mut self, limit: usize) {
-        while self.map.len() >= limit && self.evict_one() {}
-    }
-
-    /// CLOCK: go round the frames; a page that was used since the hand last passed gets another round, the first one
-    /// that was not is evicted. A page cannot leave while it is dirty, while its buffer is out, or shortly after it
-    /// came in (the task that asked for it has not used it yet). `false`: no page can leave now.
-    fn evict_one(&mut self) -> bool {
-        let n = self.frames.len();
-        let fresh = (self.cache_pages / 2) as u64;
-        for _ in 0..2 * n {
-            let f = self.hand;
-            self.hand = (self.hand + 1) % n;
-            let Some(frame) = &self.frames[f] else {
-                continue;
-            };
-            let just_came = frame.installed.is_some_and(|at| self.installs - at < fresh);
-            if frame.dirty || frame.buf.is_none() || just_came {
-                continue;
-            }
-            if !frame.referenced.replace(false) {
-                self.evict(f as u32);
-                self.evictions += 1;
-                return true;
-            }
-        }
-        false
-    }
-
     /// Number of dirty pages in memory.
     pub fn dirty_pages(&self) -> usize {
         debug_assert_eq!(self.dirty, self.count_dirty());
@@ -214,5 +184,37 @@ impl<B: IoBuf> Cache<B> {
                 self.evict(f);
             }
         }
+    }
+}
+
+impl<B: IoBuf> Cache<B> {
+    /// Evict pages until there is room for one more, as far as pages can leave.
+    pub fn make_room(&mut self, limit: usize) {
+        while self.map.len() >= limit && self.evict_one() {}
+    }
+
+    /// CLOCK: go round the frames; a page that was used since the hand last passed gets another round, the first one
+    /// that was not is evicted. A page cannot leave while it is dirty, while its buffer is out, or shortly after it
+    /// came in (the task that asked for it has not used it yet). `false`: no page can leave now.
+    fn evict_one(&mut self) -> bool {
+        let n = self.frames.len();
+        let fresh = (self.cache_pages / 2) as u64;
+        for _ in 0..2 * n {
+            let f = self.hand;
+            self.hand = (self.hand + 1) % n;
+            let Some(frame) = &self.frames[f] else {
+                continue;
+            };
+            let just_came = frame.installed.is_some_and(|at| self.installs - at < fresh);
+            if frame.dirty || frame.buf.is_none() || just_came {
+                continue;
+            }
+            if !frame.referenced.replace(false) {
+                self.evict(f as u32);
+                self.evictions += 1;
+                return true;
+            }
+        }
+        false
     }
 }
