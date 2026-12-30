@@ -1516,8 +1516,7 @@ impl<D: Device> Core<D> {
         let (kind, level) = (page::kind(self.cache.buf(left)), page::level(self.cache.buf(left)));
         let right = self.new_page(kind, level);
         self.cache.frame_mut(left).whole = true;
-        let [l, r] = self.cache.pair_mut(left, right).expect("two different frames");
-        let (l, r) = (l.as_mut().unwrap(), r.as_mut().unwrap());
+        let (l, r) = self.cache.pair_mut(left, right);
         page::split(l.buf.as_mut().unwrap().as_mut(), r.buf.as_mut().unwrap().as_mut(), at);
         right
     }
@@ -1673,11 +1672,8 @@ impl<D: Device> Core<D> {
             self.touch(lf, Some((parent, l)));
             self.cache.frame_mut(lf).whole = true;
             self.cache.frame_mut(parent).whole = true;
-            let [left, right] = self.cache.pair_mut(lf, rf).expect("two frames");
-            let (left, right) = (
-                left.as_mut().unwrap().buf.as_mut().unwrap(),
-                right.as_ref().unwrap().buf.as_ref().unwrap(),
-            );
+            let (left, right) = self.cache.pair_mut(lf, rf);
+            let (left, right) = (left.buf.as_mut().unwrap(), right.buf.as_ref().unwrap());
             let (left, right) = (left.as_mut(), right.as_ref());
             for i in 0..page::nslots(right) {
                 let at = page::nslots(left);

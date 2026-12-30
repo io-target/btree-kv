@@ -6,7 +6,6 @@
 use super::{Frame, PageState};
 use crate::io::IoBuf;
 use crate::tree::addr::AddrMap;
-use std::slice::GetDisjointMutError;
 
 #[cfg(feature = "verify")]
 mod proof;
@@ -56,9 +55,22 @@ impl<B: IoBuf> Cache<B> {
         &self.frames
     }
 
-    /// Two frames at once, to move entries from one page to the other.
-    pub(super) fn pair_mut(&mut self, a: u32, b: u32) -> Result<[&mut Option<Frame<B>>; 2], GetDisjointMutError> {
-        self.frames.get_disjoint_mut([a as usize, b as usize])
+    /// Two different frames at once, to move entries from one page to the other.
+    pub(super) fn pair_mut(&mut self, a: u32, b: u32) -> (&mut Frame<B>, &mut Frame<B>) {
+        let (a, b) = (a as usize, b as usize);
+        if a < b {
+            let (low, high) = self.frames.split_at_mut(b);
+            (
+                low[a].as_mut().expect("a live frame"),
+                high[0].as_mut().expect("a live frame"),
+            )
+        } else {
+            let (low, high) = self.frames.split_at_mut(a);
+            (
+                high[0].as_mut().expect("a live frame"),
+                low[b].as_mut().expect("a live frame"),
+            )
+        }
     }
 
     /// Take the page in frame `f` out of memory, dirty or not.
