@@ -52,7 +52,7 @@ against the source.
  src/tree/core.rs              Core: every step that does not wait
  src/tree/core/proof.rs        what Verus proves about `check_entry` and the plain numbers of Core (feature `verify`)
  src/tree/core/cache.rs        Cache: the pages in memory, the map by address, the choice of the page to evict
- src/tree/core/cache/proof.rs  what Verus proves about `frame` and `buf` (feature `verify`)
+ src/tree/core/cache/proof.rs  the invariant of the cache, and what Verus proves about every function but the clock (feature `verify`)
  src/tree/core/scan.rs         Cursor, one scan step, predecessor
  src/tree/tree.rs              Tree: the async layer
  src/tree/batch.rs             Batch and its byte format
@@ -61,7 +61,7 @@ against the source.
  src/tree/delta/proof.rs       what Verus proves about the decoders and the writers of a delta page and `apply` (feature `verify`)
  src/tree/meta.rs              root slot and bitmap page formats
  src/tree/meta/proof.rs        what Verus proves about their decoders (feature `verify`)
- src/tree/trusted.rs           what the proofs of `tree` trust about `std` (feature `verify`)
+ src/tree/trusted.rs           what the proofs of `tree` trust about `std` and the hasher of the maps by address (feature `verify`)
  src/tree/alloc.rs             the page bitmap in memory
  src/tree/alloc/proof.rs       what Verus proves about the bitmap (feature `verify`)
  src/tree/addr.rs              hash map and set keyed by page address
@@ -136,8 +136,8 @@ most files. The tests of `core.rs` are in `tree.rs`.
 | File | Lines | Key items | Notes |
 |---|---|---|---|
 | `page.rs` | 1,333 | `search`, `route`, `insert_leaf`, `insert_child`, `remove`, `split`, `seal`, `validate`, `ChildRef` | Plain functions over `&[u8]`. After `validate` returns `Ok`, no accessor can panic |
-| `core.rs` | 2,682 | `Core`, `Frame`, `Want`, `Stop`, `PageState`, `Base`, `Ckpt` | The heart. See the table below |
-| `core/cache.rs` | 194 | `Cache` | Its fields are private to the file. It knows neither the bitmap nor the running checkpoint |
+| `core.rs` | 2,675 | `Core`, `Frame`, `Want`, `Stop`, `PageState`, `Base`, `Ckpt` | The heart. See the table below |
+| `core/cache.rs` | 269 | `Cache` | Its fields are private to the file. It knows neither the bitmap nor the running checkpoint |
 | `core/scan.rs` | 135 | `Cursor`, `Core::scan_leaf`, predecessor | A cursor is a key |
 | `tree.rs` | 2,595 | `Tree`, `Config` | Two thirds of the file are tests. `make_available` turns a `Want` into a read or a wait |
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
