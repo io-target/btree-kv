@@ -557,6 +557,7 @@ impl<D: Device> Core<D> {
     }
 
     /// The device block where the page at `addr` starts.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::block_pre(self, addr) ensures proof::block_post(self, addr, r)))]
     pub fn block_of(&self, addr: u64) -> u64 {
         addr * self.bpp
     }
@@ -1593,6 +1594,7 @@ impl<D: Device> Core<D> {
     }
 
     /// A leaf with fewer bytes in use than this is worth merging: a third of a page.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::sized(self) ensures proof::thin_post(self, r)))]
     fn thin(&self) -> usize {
         (self.psz - page::HDR) / 3
     }
