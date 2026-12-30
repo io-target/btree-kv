@@ -29,7 +29,7 @@ against the source.
  src/lib.rs                    the layers; the public API: Store, Config, Error ... at the root
  src/io.rs                     I/O foundation, depends on nothing: re-exports
  src/io/device.rs              Device, IoBuf, Geometry, Error
- src/io/device/proof.rs        what Verus proves about Geometry (feature `verify`)
+ src/io/device/proof.rs        what Verus proves about Geometry, and what is trusted of a buffer type (feature `verify`)
  src/io/clock.rs               Clock
  src/io/slice.rs               Slice: a block range as a device
  src/io/event.rs               Event: "something changed, look again"
@@ -50,7 +50,7 @@ against the source.
  src/tree/page.rs              the slotted page
  src/tree/page/proof.rs        what Verus proves about `validate`, the read accessors, `rebuild`, `clear`, the inserts, `remove`, `set_value` and `split` (feature `verify`)
  src/tree/core.rs              Core: every step that does not wait
- src/tree/core/proof.rs        what Verus proves about `check_entry` and the plain numbers of Core (feature `verify`)
+ src/tree/core/proof.rs        what Verus proves about `check_entry`, `install` and the plain numbers of Core (feature `verify`)
  src/tree/core/cache.rs        Cache: the pages in memory, the map by address, the choice of the page to evict
  src/tree/core/cache/proof.rs  the invariant of the cache, and what Verus proves about every function (feature `verify`)
  src/tree/core/scan.rs         Cursor, one scan step, predecessor
@@ -136,8 +136,8 @@ most files. The tests of `core.rs` are in `tree.rs`.
 | File | Lines | Key items | Notes |
 |---|---|---|---|
 | `page.rs` | 1,333 | `search`, `route`, `insert_leaf`, `insert_child`, `remove`, `split`, `seal`, `validate`, `ChildRef` | Plain functions over `&[u8]`. After `validate` returns `Ok`, no accessor can panic |
-| `core.rs` | 2,675 | `Core`, `Frame`, `Want`, `Stop`, `PageState`, `Base`, `Ckpt` | The heart. See the table below |
-| `core/cache.rs` | 271 | `Cache` | Its fields are private to the file. It knows neither the bitmap nor the running checkpoint. Proved whole |
+| `core.rs` | 2,679 | `Core`, `Frame`, `Want`, `Stop`, `PageState`, `Base`, `Ckpt` | The heart. See the table below |
+| `core/cache.rs` | 278 | `Cache` | Its fields are private to the file. It knows neither the bitmap nor the running checkpoint. Proved whole |
 | `core/scan.rs` | 135 | `Cursor`, `Core::scan_leaf`, predecessor | A cursor is a key |
 | `tree.rs` | 2,595 | `Tree`, `Config` | Two thirds of the file are tests. `make_available` turns a `Want` into a read or a wait |
 | `batch.rs` | 245 | `Batch`, `Op`, `Ops`, `decode` | Encoded once, in the form the log stores |
@@ -151,7 +151,7 @@ Where things are inside `core.rs`:
 
 | Topic | Functions |
 |---|---|
-| Cache | `resident`, `install`; in `core/cache.rs`: `add_frame`, `make_room`, `evict_one`, `state_of` |
+| Cache | `resident`, `install`; in `core/cache.rs`: `admit`, `add_frame`, `make_room`, `evict_one`, `state_of` |
 | Copy on write | `touch`, `new_page`, `drop_page` |
 | Point operations | `find`, `put_in`, `del_in`, `split_page`, `add_child` |
 | Batch | `apply` (prepare, then apply), `check_entry` |
