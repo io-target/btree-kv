@@ -62,8 +62,10 @@ pub struct Tree<D: Device> {
     /// True after a device write failed, or a checkpoint that began was dropped: the tree in memory and the device may
     /// no longer agree.
     poisoned: Cell<bool>,
-    /// True if `open` found only one valid root slot.
-    lone_slot: bool,
+    /// True if `open` found a page that is not valid in the root slot it did not take.
+    other_damaged: bool,
+    /// For each root slot: the page of its pair that does not hold it, if there is one, and what belongs there.
+    stale: Cell<Vec<(u64, D::Buf)>>,
     /// Notified when a read of a page ended or was dropped, a write ended, or a flush ended or was dropped.
     changed: Event,
     /// Pages read from and written to the device.
@@ -199,7 +201,8 @@ impl<D: Device + Clone> Tree<D> {
             flushing: Cell::new(false),
             hook_given: Cell::new(false),
             poisoned: Cell::new(false),
-            lone_slot: false,
+            other_damaged: false,
+            stale: Cell::default(),
             changed: Event::default(),
             reads: Cell::new(0),
             writes: Cell::new(0),
@@ -221,39 +224,81 @@ impl<D: Device + Clone> Tree<D> {
         Ok(t)
     }
 
-    /// The tree of the latest checkpoint on `dev`.
+    /// The tree of the latest checkpoint on `dev`. Writes nothing: see [`Tree::repair_slot`].
     pub async fn open(dev: D, cfg: Config) -> Result<Self> {
         let bpp = Core::blocks_per_page(&dev, cfg)?;
         let read = async |addr: u64| {
             let (r, buf) = dev.read_at(addr * bpp, dev.alloc_for_read(cfg.page_size)).await;
             r.map(|()| buf).map_err(Error::Io)
         };
+        let pages = dev.geometry().blocks / bpp;
+        if pages < meta::MIN_PAGES {
+            return Err(Error::Corrupt("the device is too small for a tree".into()));
+        }
+        // Each root slot is there twice. The copies differ if a crash came between their writes: the newer one counts.
+        let pair = |at: usize| [at as u64, meta::copy_of(at as u64, pages)];
+        let mut slots = [None, None];
+        let mut bufs = [None, None];
+        // the slot in each page
+        let mut held = [[None, None], [None, None]];
+        for (at, slot) in slots.iter_mut().enumerate() {
+            let mut failed = None;
+            for (i, addr) in pair(at).into_iter().enumerate() {
+                let (found, buf) = match read(addr).await {
+                    Ok(buf) => (Slot::decode(buf.as_ref()), Some(buf)),
+                    Err(e) => {
+                        failed = Some(e);
+                        (None, None)
+                    }
+                };
+                held[at][i] = found.clone();
+                if let Some(found) = found
+                    && slot.as_ref().is_none_or(|s: &Slot| found.newer(s))
+                {
+                    *slot = Some(found);
+                    bufs[at] = buf;
+                }
+            }
+            if let (None, Some(e)) = (&slot, failed) {
+                return Err(e);
+            }
+        }
         // the valid root slot with the greater number is the latest checkpoint
-        let mut slot: Option<Slot> = None;
-        let mut lone_slot = false;
-        for addr in 0..2 {
-            let found = Slot::decode(read(addr).await?.as_ref());
-            lone_slot |= found.is_none();
-            // each checkpoint writes over the older slot: other numbers are damage, and may hide the latest checkpoint
-            if let (Some(found), Some(s)) = (&found, &slot)
-                && !found.next_to(s)
-            {
+        let [a, b] = slots;
+        let (at, slot, older) = match (a, b) {
+            (Some(a), Some(b)) if b.newer(&a) => (1, Some(b), Some(a)),
+            (Some(a), b) => (0, Some(a), b),
+            (None, b) => (1, b, None),
+        };
+        let slot = slot.ok_or_else(|| Error::Corrupt("no valid root slot".into()))?;
+        let other_damaged = held[1 - at].contains(&None);
+        // Each checkpoint writes over the older slot: other numbers are damage, and may hide the latest checkpoint. But if
+        // a write of `repair_slot` failed, a slot from before the older one can be left when the older one is damaged.
+        if let Some(older) = &older
+            && !slot.next_to(older)
+        {
+            if !other_damaged {
                 return Err(Error::Corrupt(
                     "the root slots are not of two checkpoints in a row".into(),
                 ));
             }
-            if let Some(found) = found
-                && slot.as_ref().is_none_or(|s| found.newer(s))
-            {
-                slot = Some(found);
-            }
+            // zeroes for the damaged page, not the slot: with two good pages, the next `open` would refuse the store
+            bufs[1 - at] = Some(dev.alloc(cfg.page_size));
         }
-        let slot = slot.ok_or_else(|| Error::Corrupt("no valid root slot".into()))?;
+        // The page of each pair that does not hold the slot that counts there. Not only by its number: after a bad read,
+        // a later checkpoint can get the number of one that a crash left.
+        let stale = (0..2)
+            .filter_map(|p| {
+                let counts = if p == at { Some(&slot) } else { older.as_ref() };
+                let i = held[p].iter().position(|s| s.as_ref() != counts)?;
+                Some((pair(p)[i], bufs[p].take()?))
+            })
+            .collect();
         if slot.seq > meta::MAX_SEQ {
             return Err(Error::Corrupt("the checkpoint number is too high".into()));
         }
         // before anything is read at an address of the slot: one below the pages of the device has a block
-        if slot.pages != dev.geometry().blocks / bpp {
+        if slot.pages != pages {
             return Err(Error::Corrupt("the root slot does not fit the device".into()));
         }
         let bad = || Error::Corrupt("the bitmap of the checkpoint is damaged".into());
@@ -325,9 +370,30 @@ impl<D: Device + Clone> Tree<D> {
         }
         let core = Core::load(dev.clone(), cfg, slot, alloc, (chain, changes), dir, deltas)?;
         Ok(Tree {
-            lone_slot,
+            other_damaged,
+            stale: Cell::new(stale),
             ..Tree::with(dev, core)
         })
+    }
+
+    /// If only one page of a pair holds its root slot, write it to the other one too, and make that durable: a crash
+    /// came between the two writes, or the page is damaged.
+    ///
+    /// Also for the slot that [`Tree::open`] did not take: if its other page could not be read, a checkpoint that a crash
+    /// left may be there. The next checkpoint gets the same number, and `open` could not tell the two apart.
+    ///
+    /// The caller does this once it has accepted the tree, and before it writes over anything that the checkpoint before
+    /// this one needs.
+    pub async fn repair_slot(&self) -> Result<()> {
+        let mut written = false;
+        for (addr, buf) in self.stale.take() {
+            // a page that takes no write is no reason to refuse a store whose other page is good
+            written |= self.write(addr, buf).await.0.is_ok();
+        }
+        if written {
+            self.dev.sync().await.map_err(Error::Io)?;
+        }
+        Ok(())
     }
 
     /// `Err`: the tree is poisoned.
@@ -801,8 +867,10 @@ impl<D: Device + Clone> Tree<D> {
     }
 
     async fn write_slot(&self, meta: &[u8]) -> Result<()> {
-        let (addr, buf) = self.core.borrow_mut().ckpt_slot_page(meta);
-        self.write(addr, buf).await.0?;
+        let ([addr, copy], buf) = self.core.borrow_mut().ckpt_slot_page(meta);
+        let (r, buf) = self.write(addr, buf).await;
+        r?;
+        self.write(copy, buf).await.0?;
         self.dev.sync().await.map_err(Error::Io)?;
         self.core.borrow_mut().ckpt_done(meta);
         Ok(())
@@ -813,10 +881,10 @@ impl<D: Device + Clone> Tree<D> {
         self.core.borrow().meta().to_vec()
     }
 
-    /// True if [`Tree::open`] found one of the two root slots not valid: a crash tore it, or it is damaged. If it was
-    /// the newer one, this tree is not that of the latest checkpoint.
-    pub fn lone_slot(&self) -> bool {
-        self.lone_slot
+    /// True if a page of the root slot that [`Tree::open`] did not take is not valid: a crash tore it, or it is damaged.
+    /// If it was of a newer checkpoint, this tree is not that of the latest one.
+    pub fn other_damaged(&self) -> bool {
+        self.other_damaged
     }
 
     /// Pages of the device that are free.
@@ -1598,14 +1666,18 @@ pub(crate) mod tests {
         let dev = t.dev();
         let writes = dev.stats().writes;
         t.flush();
-        assert_eq!(dev.stats().writes - writes, 1, "nothing changed: only the root slot");
+        assert_eq!(
+            dev.stats().writes - writes,
+            2,
+            "nothing changed: only the root slot and its copy"
+        );
 
         let writes = dev.stats().writes;
         t.put(&key(77, 8), b"new").unwrap();
         t.flush();
         // the change as a delta entry in one delta page, the directory, one page with the list of the bits that
-        // changed, and the root slot: no tree page at all, and not the bitmap, which is three pages here
-        assert_eq!(dev.stats().writes - writes, 1 + 1 + 1 + 1);
+        // changed, and the root slot and its copy: no tree page at all, and not the bitmap, which is three pages here
+        assert_eq!(dev.stats().writes - writes, 1 + 1 + 1 + 2);
     }
 
     #[test]
@@ -1734,6 +1806,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_device_with_no_room_for_the_copies_of_the_root_slots_is_an_error_at_open() {
+        for pages in [1, 2, 3, meta::MIN_PAGES - 1] {
+            let dev = Rc::new(SimDevice::new(4096, pages, 0));
+            assert!(
+                matches!(block_on(Tree::open(dev, CFG)), Err(Error::Corrupt(_))),
+                "{pages}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_smallest_device_holds_an_empty_tree() {
+        let mut t = on(Rc::new(SimDevice::new(4096, meta::MIN_PAGES, 0)));
+        assert_eq!(t.reopen().check(), Ok(0));
+        let less = Rc::new(SimDevice::new(4096, meta::MIN_PAGES - 1, 0));
+        assert!(matches!(block_on(Tree::create(less, CFG)), Err(Error::NoSpace)));
+    }
+
+    #[test]
     fn a_directory_that_names_a_delta_page_twice_is_an_error_at_open() {
         let dev = with_directory(|_, _, list| list.extend_from_within(..meta::DIR_ENTRY));
         let bad = block_on(Tree::open(dev, CFG)).map(|_| ());
@@ -1805,9 +1896,11 @@ pub(crate) mod tests {
         (slot.root, slot.height) = (below, height);
         for seq in [slot.seq, slot.seq + 1] {
             slot.seq = seq;
-            let mut buf = dev.alloc(PSZ);
-            slot.encode(buf.as_mut());
-            write(seq & 1, buf);
+            for at in [seq & 1, meta::copy_of(seq & 1, slot.pages)] {
+                let mut buf = dev.alloc(PSZ);
+                slot.encode(buf.as_mut());
+                write(at, buf);
+            }
         }
         dev
     }
@@ -1885,7 +1978,7 @@ pub(crate) mod tests {
         let mut free = 0;
         let dev = with_directory(|dev, slot, list| {
             // a good delta page without entries, at an address that the tree never used
-            free = slot.pages - 1;
+            free = slot.pages - 3;
             let mut buf = dev.alloc(PSZ);
             let used = delta::start(buf.as_mut());
             let crc = delta::seal(buf.as_mut(), free, used);
@@ -3978,17 +4071,25 @@ pub(crate) mod tests {
             assert_eq!(again.check(), Ok(want.len() + 1));
         }
         assert!(olds > 10, "crashes before the root slot: {olds}");
-        // the new tree shows only when the torn root slot happens to land whole
-        assert!(news <= 1, "at most the crash in the root slot write: {news}");
+        // the new tree shows when the root slot is whole and the crash is in the write of its copy, or when the torn root
+        // slot happens to land whole
+        assert!(
+            (1..=2).contains(&news),
+            "the crashes in the writes of the root slot: {news}"
+        );
     }
 
     #[test]
-    fn a_damaged_root_slot_falls_back_to_the_other_slot() {
-        let (t, old, _) = two_states(1);
+    fn a_damaged_root_slot_falls_back_to_its_copy_and_then_to_the_other_slot() {
+        let (t, old, new) = two_states(1);
         block_on(t.checkpoint(b"two")).unwrap();
         // checkpoints so far: create (1), "one" (2), "two" (3). A checkpoint writes slot (number & 1): "two" is in
-        // page 1, which is blocks 2 and 3
+        // page 1, which is blocks 2 and 3, and in the last page
         t.dev.flip_byte(2, 50);
+        let mut back = T(block_on(Tree::open(t.dev.clone(), CFG8)).unwrap());
+        assert_eq!(back.0.meta(), b"two");
+        assert_same(&mut back, &new);
+        t.dev.flip_byte(4096 - 2, 50);
         let mut back = T(block_on(Tree::open(t.dev.clone(), CFG8)).unwrap());
         assert_eq!(back.0.meta(), b"one");
         assert_same(&mut back, &old);
@@ -4907,7 +5008,7 @@ pub(crate) mod tests {
         t.put(&key(77, 8), b"new").unwrap();
         t.flush();
         let bitmap_pages = (dev.geometry().blocks / 8).div_ceil(meta::bits_per_page(PSZ) as u64);
-        assert_eq!(dev.stats().writes - writes, u64::from(t.height()) + bitmap_pages + 1);
+        assert_eq!(dev.stats().writes - writes, u64::from(t.height()) + bitmap_pages + 2);
     }
 
     #[test]

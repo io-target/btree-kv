@@ -593,10 +593,11 @@ A checkpoint makes the tree as it is now the durable one.
 ### 8.1 What is on the device
 
 ```
- page:   0        1        2 ...
-       +--------+--------+----------------------------------------------+
-       | slot A | slot B | tree pages and bitmap pages, in any order    |
-       +--------+--------+----------------------------------------------+
+ page:   0        1        2 ...                             last two
+       +--------+--------+---------------------------+--------+--------+
+       | slot A | slot B | tree pages and bitmap     | copy   | copy   |
+       |        |        | pages, in any order       | of A   | of B   |
+       +--------+--------+---------------------------+--------+--------+
 
  root slot:    checkpoint number, root page (address, checksum), height,
                first bitmap page (address, checksum),
@@ -609,8 +610,42 @@ A checkpoint makes the tree as it is now the durable one.
 
 - **Root slot.** Checkpoint number `n` is written to slot `n & 1`. On open,
   the valid slot with the greater number wins. A torn or damaged slot
-  fails its checksum, and the other slot is used. `Tree::lone_slot` says
-  so to the store, which then looks at the log (section 10.4).
+  fails its checksum, and its copy is used, or else the other slot.
+- **The copy.** The slot is written, then its copy, then one sync covers
+  both. The copy is needed because a checkpoint releases the log that the
+  one before it needs: without the newest slot, commits are lost. It is
+  in the last two pages, far from the slot, so that damage to one part of
+  the device does not take both. A page that cannot be read counts as
+  damaged; if its copy is not valid either, `open` returns the error of
+  the read. If a page of the slot that is not taken is not valid, it may
+  have been of a newer checkpoint. `Tree::other_damaged` says so to the
+  store, which then looks at the log (section 10.4).
+- **The repair.** A crash between the two writes, or damage, leaves the
+  newest slot on one page only. The next commits can go over the log that
+  the other slot needs, so one bad page more would lose the checkpoint.
+  `Tree::open` keeps what belongs on the other page, and
+  `Tree::repair_slot` writes it there and syncs. `Store::open` calls it
+  after its last check and before any commit. If the page
+  takes no write, the store still opens from the good one; the next
+  checkpoint that goes to this slot then fails. If the sync fails, `open`
+  fails. So a page of either slot that is bad for good can still stop
+  `open`: some devices report a failed write only at the sync, such as a
+  file without direct I/O, and `open` then gives `Io`.
+  The pair of the slot that is not taken is made the same, too. A crash
+  can leave checkpoint `n` on one page, and one read of it can fail.
+  `open` then takes `n - 1`, and the next checkpoint is `n` again. If the
+  first `n` were still there, a crash between the two writes would leave
+  two slots with the number `n`, and nothing says which is the new one.
+  One case stays: the page takes no write at that `open` either, and can
+  be read again later. A later `open` can then take the old `n` and give
+  `Corrupt`. `open` does not refuse the store for it, because one page
+  that is bad for good must not lose the store.
+  Another case stays, too: the repair of `n` cannot write, a crash ends
+  checkpoint `n + 1` before its slot, and then one read of the good page
+  of `n` fails. `open` takes `n - 1`, whose pages may be written over:
+  `Corrupt`, at `open` or at a later read. If `open` accepts the store,
+  it also writes over the page of `n`.
+- **Checkpoint numbers.**
   A checkpoint adds 1 to `n`, so the greater number is `Corrupt` if it is
   `u64::MAX`, and a checkpoint that would get this number fails.
   Checkpoint `n` writes over the slot of `n - 2`, so two valid slots are
@@ -618,6 +653,13 @@ A checkpoint makes the tree as it is now the durable one.
   is wrong, or the device lost the write of a slot, and nothing says
   which: `Corrupt`. A wrong number that still
   differs by 1, such as 6 in place of 4 beside 5, is not found.
+  The rule is skipped if a page of the older slot is damaged. A crash
+  between the two writes of slot `n` leaves the copy of `n - 2` beside
+  it. If the repair cannot write there, checkpoint `n + 1` is made, and
+  then the good page of `n` is damaged, `n + 1` is whole beside `n - 2`.
+  `open` takes `n + 1`. It writes zeroes over the damaged page and not
+  the slot `n - 2`: with two good pages, the next `open` would refuse the
+  store.
   A slot with more than 128 levels is not valid. No real tree gets near
   that, and a made-up one that opens has room in the `u8` for the splits
   of its root. A checkpoint of a higher tree fails.
@@ -638,7 +680,7 @@ A checkpoint makes the tree as it is now the durable one.
 | 1a | Delta pages and their directory (section 19) | The same |
 | 2 | The change list of the bitmap, or the whole bitmap, also to free addresses | The same |
 | 3 | `sync` | The same |
-| 4 | The root slot | Torn: the previous slot wins. Whole: this checkpoint |
+| 4 | The root slot, then its copy | Both torn: the previous slot wins. One whole: this checkpoint |
 | 5 | `sync`, then free the retired pages in memory | This checkpoint |
 
 `checkpoint_begin` does steps 1 to 3 and `checkpoint_end` does 4 and 5,
@@ -660,7 +702,8 @@ whole of it, with the store's part, is drawn in section 10.3.
 So a page the durable tree uses is never overwritten, and after a crash
 the bitmap on the device is exactly the pages its tree uses.
 
-`Tree::check` verifies that too: every page marked in use is a root slot,
+`Tree::check` verifies that too: every page marked in use is a root slot
+or its copy,
 a reachable tree page, a page of the bitmap, of a change list or of the
 delta directory, a delta page, a retired page, or a page a running
 checkpoint waits to free, each exactly once.
@@ -685,7 +728,8 @@ pages it was writing went with it. A guard ends it in its `Drop`:
 - A crash at every write of a checkpoint (pages of two blocks, so pages
   and the root slot can tear): after a restart the tree is exactly the old
   or the new one, passes `check`, and works on.
-- A damaged newest slot falls back to the other slot.
+- A damaged newest slot falls back to its copy, and to the other slot if
+  that is damaged too.
 - Thousands of rewritten pages go through a device of 400 pages: old
   pages are freed and used again.
 - With writers, readers and a checkpointer in flight, a copy of the
@@ -899,7 +943,7 @@ unit.
 |---|---|---|
 | 1 | `tree.checkpoint_begin_with(hook, at_freeze)`: the freeze, then pages, delta pages and bitmap (steps 1 to 3 of section 8.2). `at_freeze` notes `L`, the last LSN, inside the freeze. Commits go on (section 11) | The tree it writes is the tree after exactly the batches up to LSN `L` |
 | 2 | `wal.durable(L)` | The checkpoint must never be ahead of the log |
-| 3 | `tree.checkpoint_end(meta)`: the root slot, with `L` and where replay starts (steps 4 and 5 of section 8.2) | This is the commit point of the checkpoint |
+| 3 | `tree.checkpoint_end(meta)`: the root slot and its copy, with `L` and where replay starts (steps 4 and 5 of section 8.2) | This is the commit point of the checkpoint |
 | 4 | `wal.release(...)` | Only now may the log forget records up to `L` |
 
 ```mermaid
@@ -916,7 +960,7 @@ sequenceDiagram
     T->>D: tree pages, delta pages and directory,<br/>change list or bitmap, then sync
     S->>W: durable(L).await
     S->>T: checkpoint_end(meta: L, replay start)
-    T->>D: the root slot, then sync
+    T->>D: the root slot and its copy, then sync
     Note over D: a crash before this write: the old checkpoint.<br/>After it: this one
     S->>W: release(replay start)
 ```
@@ -977,19 +1021,44 @@ gets it back for every batch that is applied again, in LSN order. A
 caller keeps its own state (an allocator, say) in step with the tree this
 way.
 
-**A root slot that is not valid.** The tree is then that of the other
-slot. If the damaged slot was the newer one, its checkpoint released the
-log from the older start on, and new units may lie there:
+**A root slot that is not valid.** Its copy is used (section 8.1), so one
+damaged page loses nothing. If the copy is not valid either, the tree is
+that of the other slot. If the damaged slot was the newer one, its
+checkpoint released the log from the older start on, and new units may lie
+there:
 
 ```
  older checkpoint:   replay starts at S
  newer checkpoint:   releases S and what follows; the ring wraps, new units go over S
- its slot damaged:   replay from S ends too early
+ its slot and the copy damaged:   replay from S ends too early
 ```
 
 So `open` reads the part of the ring that the replay did not reach. A whole
 unit of this log there with a later LSN means that commits are missing:
 `Corrupt`.
+
+The log could be held for the older slot too, up to its start. That was
+decided first, and measured: `run` then makes about twice as many
+checkpoints, because the log that is held counts as in use. Bytes of the
+tree written for each update (`examples/bench`, 100 000 objects and
+updates, no checkpoint by time; the log that is held was measured on an
+older version, whose first column was the same within 1 %):
+
+| Run | Slot written once | Log held for the older slot | A copy of each slot |
+|---|---|---|---|
+| Cache larger than the tree, log of 8 MiB, uniform | 2204 | 2485 | 2207 |
+| The same, skewed | 1129 | 1294 | 1130 |
+| Cache larger than the tree, log of 64 MiB, uniform | 1859 | 2216 | 1859 |
+| The same, skewed | 505 | 830 | 505 |
+| Cache a quarter of the tree, log of 64 MiB, uniform | 3931 | 3938 | 3973 |
+| The same, skewed | 1846 | 1835 | 1853 |
+
+The copy costs one page for each checkpoint. It also works where a held
+log does not: before the first checkpoint of a new store, and after a
+crash ended a later checkpoint that had written over pages of the older
+one. What only a held log could save is a store with both copies damaged.
+
+In this table a slot is damaged if neither it nor its copy is valid:
 
 | State | Units after the end of the replay | `open` |
 |---|---|---|
@@ -1026,9 +1095,23 @@ store with the same id (section 40).
 - Five tasks commit while another makes checkpoints, for several seeds:
   the store, and the store after a restart, equal a model that applied
   the batches in LSN order.
-- A damaged newest slot: every commit is there while the log is whole, and
-  `open` fails once the log was written over, also if the replay finds a
-  unit. An older slot that fails its checksum does no harm; one that is
+- 600 commits in a ring that holds 128: whichever one of the four pages of
+  the root slots is damaged, the newest checkpoint and every commit are
+  there. `open` repairs that page: the other one of the pair is damaged
+  next, and nothing is lost. A page that cannot be read loses nothing
+  either.
+- A crash between the two writes of a slot, for both slots: the checkpoint
+  counts, and `open` writes the old page again, durably. If the old page is
+  put back and the good one is damaged, `open` fails.
+- Both pairs need a repair, and one of the two writes fails: the other one
+  is durable after `open`.
+- After such a crash, the repair cannot write and the good page is damaged
+  one checkpoint later; or the good page cannot be read once and a second
+  crash tears the next checkpoint in the same way. Each opens with every
+  commit.
+- Both copies of the newest slot damaged: every commit is there while the
+  log is whole, and `open` fails once the log was written over, also if the
+  replay finds a unit. An older slot that fails its checksum does no harm; one that is
   valid but has a number that is too high makes `open` fail, unless the
   two numbers still differ by 1 (section 8.1).
 - A commit that finds the log full waits for a checkpoint and does not
@@ -2991,7 +3074,7 @@ none to keep.
 | Bitmap | Written whole at every checkpoint | A list of what changed; the whole bitmap when the lists are as long | 36.1 |
 | Bitmap in memory | Copied at every freeze | The words that changed are kept; nothing is copied or compared | 36.5 |
 | Root slot | Version 2, 84 bytes | Version 3, 128 bytes: the change lists, a word of feature bits, room | 36.2 |
-| Superblock | Version 1, 40 bytes, one copy | Version 2, 128 bytes, in blocks 0 and 1: three words of feature bits, where the log and the tree start, room | 36.3 |
+| Superblock | Version 1, 40 bytes, one copy | Version 2 (now 3, for the copies of the root slots: section 8.1), 128 bytes, in blocks 0 and 1: three words of feature bits, where the log and the tree start, room | 36.3 |
 
 ### 36.1 The bitmap is written as change lists
 
@@ -3524,7 +3607,7 @@ What a release uploads, and what tells a user about it:
 | The package | `include` in `Cargo.toml`: `src/`, `tests/`, `examples/`, `README.md`, `CHANGELOG.md`, the licenses. Not the TLA+ models (`src/*/model/`) | `docs/` holds diagrams and plans; nothing builds from them, nor from the models |
 | Crate docs | `README.md`, which `lib.rs` includes with `include_str!`, then a table of paths and one of the layers | One text for GitHub, crates.io and docs.rs. Its example is a doctest, so `cargo test` keeps it compiling. Its links are absolute: relative ones break on docs.rs |
 | docs.rs | `all-features = true`, one Linux target | It documents `uring` too |
-| Versions | `CHANGELOG.md`, with a `Format:` line for each release | The on-disk format has its own version (`SB_VERSION`, now 2). A new format is a breaking release, and `Store::open` refuses a store of another format |
+| Versions | `CHANGELOG.md`, with a `Format:` line for each release | The on-disk format has its own version (`SB_VERSION`, now 3). A new format is a breaking release, and `Store::open` refuses a store of another format |
 | Oldest Rust | `rust-version = "1.88"` | `if let` chains (1.88), `get_disjoint_mut` (1.86), `is_multiple_of` (1.87). The plan said 1.85, the first with edition 2024; the code already needed more |
 | Search | Keywords `btree`, `key-value`, `storage`, `async`, `io-uring`; categories database implementations, data structures, asynchronous | |
 
@@ -3671,9 +3754,9 @@ damage; the proof covers every content.
 
 Section 48 proves that both read back what the encoders wrote.
 
-Six small functions beside them check what the slot and the delta
-directory say. They ask nothing of the caller, so no numbers and no bytes
-make them panic:
+Seven small functions beside them check what the slot and the delta
+directory say. All but `copy_of` ask nothing of the caller, so no numbers and no
+bytes make them panic:
 
 | Function | Proved |
 |---|---|
@@ -3681,7 +3764,8 @@ make them panic:
 | `Slot::next_to` | `true` exactly when the two checkpoint numbers differ by 1 |
 | `Slot::bitmap_counts_ok` | `true` exactly when there are no more change list pages than bitmap pages, and no more bitmap pages than pages |
 | `Slot::delta_count_ok` | `true` exactly when there are no more pages of the delta directory than pages |
-| `in_tree` | `true` exactly when the address is 2 or more, so no root slot, and below the page count it is given |
+| `in_tree` | `true` exactly when the address is 2 or more, so no root slot, and below the last two pages of the page count it is given, so no copy of one |
+| `copy_of` | For slot 0 or 1 and at least 2 pages, the page of its copy: on the device, and not `in_tree`. `Tree::open` asks for `MIN_PAGES` first |
 | `dir_entry` | `Some` exactly when the entry has its 20 bytes and names a page that is `in_tree`. Then it gives the checkpoint, the address and the checksum at their offsets |
 
 The page count is the one that the slot states. `Tree::open` compares it
@@ -4030,7 +4114,7 @@ To run it:
 ```sh
 scripts/tla.sh
 #   Model checking completed. No error has been found.
-#   59197 states generated, 18243 distinct states found, 0 states left on queue.
+#   119263 states generated, 41571 distinct states found, 0 states left on queue.
 #   mistake reported by VisibleBeforeDurable: commit returns before its record is durable
 #   ... each mistake with the steps that lead to it
 #   accepted by the model: 173 traces of a_crash_at_any_write_keeps_every_acknowledged_commit
@@ -4058,9 +4142,9 @@ order that the code allows.
 | `Return` | `commit` returns |
 | `Freeze` | The step that starts a checkpoint: its tree is the tree of now |
 | `WritePages`, `SyncPages` | `Tree::write_pages` |
-| `WriteSlot` | The log is durable up to the checkpoint: `Wal::position_after`, then the write of the root slot |
-| `SyncSlot` | The root slot is durable, and `Wal::release` |
-| `Crash` | The power is lost, then `Store::open` with its replay |
+| `WriteSlot` | The log is durable up to the checkpoint: `Wal::position_after`, then the writes of the root slot and its copy, in one step: a crash after it can leave either alone |
+| `SyncSlot` | The root slot and its copy are durable, and `Wal::release` |
+| `Crash` | The power is lost, then `Store::open` with its replay. The repair of a root slot is left out: the slot that counts is the same without it |
 | `Die` | Only the process dies: the device keeps every write. Then `Store::open`, which syncs before it reads |
 
 The device keeps two values for each place: what a read returns, and what a
@@ -4107,7 +4191,7 @@ Store -> Taped -> SimDevice     Taped notes each write when it is called, and ea
 | `ret` | `commit` returned | `Return`: the LSN |
 | `freeze`, `pages` | Both at the first write or sync of a checkpoint | `Freeze`, `WritePages` |
 | `psync` | The pages are synced | `SyncPages` |
-| `slot`, `ssync` | A root slot is written, and synced | `WriteSlot`: its page, its number, its LSN, and where replay starts. `SyncSlot` |
+| `slot`, `ssync` | A root slot is written, and synced. The recorder checks that its copy, with the same bytes, is written before the sync | `WriteSlot`: its page, its number, its LSN, and where replay starts. `SyncSlot` |
 | `open` | `Store::open` returned | `Crash`: the LSN of the checkpoint, and the last LSN after the replay |
 
 Each event is one step, or none for a `ret` that came with an earlier

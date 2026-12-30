@@ -216,9 +216,14 @@ pub open(super) spec fn delta_count_post(slot: &Slot, r: bool) -> bool {
     r == (slot.delta_pages <= slot.pages)
 }
 
-/// `addr` is a page of a tree of `pages` pages: after the two root slots, and below `pages`.
+/// `addr` is a page of a tree of `pages` pages: after the two root slots, and before their copies in the last two pages.
 pub open spec fn tree_page(addr: u64, pages: u64) -> bool {
-    2 <= addr < pages
+    2 <= addr < pages - 2
+}
+
+/// The contract of `copy_of`: the copy is on the device, and no page of the tree.
+pub open spec fn copy_post(slot: u64, pages: u64, r: u64) -> bool {
+    r == pages - 2 + slot && r < pages && !tree_page(r, pages)
 }
 
 /// The contract of `in_tree`.

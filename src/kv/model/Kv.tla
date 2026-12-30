@@ -81,7 +81,7 @@ NoTree == <<0>>
 Init ==
     /\ dev = [log |-> [b \in Blocks |-> NoUnit],
               img |-> [a \in 0 .. 1 |-> IF a = 0 THEN <<>> ELSE NoTree],
-              slot |-> [a \in 0 .. 1 |-> IF a = 0 THEN [NoSlot EXCEPT !.ok = TRUE] ELSE NoSlot]]
+              slot |-> [a \in 0 .. 3 |-> IF a % 2 = 0 THEN [NoSlot EXCEPT !.ok = TRUE] ELSE NoSlot]]
     /\ safe = dev
     /\ mem = <<>> /\ waiting = <<>> /\ ring = <<>>
     /\ head = [block |-> 0, lsn |-> 1] /\ nextLsn = 1 /\ durable = 0 /\ writing = FALSE
@@ -159,12 +159,14 @@ SyncPages ==
     /\ pc' = "log"
     /\ UNCHANGED <<dev, mem, wal, seq, frozen, image, start, made, returned, ckpts, crashes>>
 
-\* `checkpoint_now` after `wal.durable(frozen)`: `position_after`, then `checkpoint_end` up to the write of the slot.
+\* `checkpoint_now` after `wal.durable(frozen)`: `position_after`, then `checkpoint_end` up to the writes of the slot and
+\* of its copy: slot `a` has its copy at `a + 2`. The code awaits between the two writes. One step is enough here: a
+\* crash after it can leave either write alone, and nothing else looks at the slots.
 WriteSlot ==
     /\ pc = "log" /\ durable >= frozen
     /\ start' = PositionAfter(frozen)
-    /\ dev' = [dev EXCEPT !.slot[(seq + 1) % 2] =
-                  [ok |-> TRUE, seq |-> seq + 1, lsn |-> frozen, start |-> start', tree |-> image]]
+    /\ LET new == [ok |-> TRUE, seq |-> seq + 1, lsn |-> frozen, start |-> start', tree |-> image]
+       IN dev' = [dev EXCEPT !.slot = [a \in 0 .. 3 |-> IF a % 2 = (seq + 1) % 2 THEN new ELSE @[a]]]
     /\ pc' = "slot"
     /\ UNCHANGED <<safe, mem, wal, seq, frozen, image, made, returned, ckpts, crashes>>
 
@@ -193,9 +195,9 @@ Outcomes ==
                                           i \in Places(dev.img, safe.img, NoTree),
                                           s \in Places(dev.slot, safe.slot, NoSlot)}
 
-\* `Tree::open`: the valid slot with the greater number.
+\* `Tree::open`: the valid slot, or copy, with the greater number.
 Slot(d) ==
-    LET valid == {a \in 0 .. 1 : d.slot[a].ok}
+    LET valid == {a \in 0 .. 3 : d.slot[a].ok}
     IN IF valid = {} THEN NoSlot ELSE d.slot[CHOOSE a \in valid : \A b \in valid : d.slot[a].seq >= d.slot[b].seq]
 
 \* `Wal::open` with the filter of `Store::open`: follow the units from `at`, apply the records after `lsn`.
@@ -211,7 +213,9 @@ Replay(d, lsn, at, n, tree, units) ==
        ELSE Replay(d, lsn, [block |-> (at.block + 1) % Ring, lsn |-> last + 1], n - 1,
                    tree \o [i \in 1 .. Len(new) |-> new[i].id], Append(units, [at |-> at, last |-> last]))
 
-\* `Store::open` on the device `d`. The tree of a slot is its pages only if they are the pages it was written with.
+\* `Store::open` on the device `d`. It also makes the two pages of each slot the same. The model leaves that out: `Slot` is
+\* the same without it, and more crashes are checked.
+\* The tree of a slot is its pages only if they are the pages it was written with.
 Open(d) ==
     LET s == Slot(d)
         log == Replay(d, s.lsn, s.start, Ring, s.tree, <<>>)

@@ -196,7 +196,7 @@ The base is the "best-fit design" of the requirement note, section 7.
 | Page | One size set at format time (default 8 KiB, 4 to 32 KiB). Slotted. Header: checksum, own address, LSN, format version |
 | Range delete | Unlink whole subtrees; read only the two edge paths; free the rest later |
 | Cache | A fixed page budget, CLOCK eviction, pages loaded by a scan go first |
-| Layout | Superblock and its copy, WAL ring, then the page area with root slots A and B. The superblock says where the two start. Fixed size in the base |
+| Layout | Superblock and its copy, WAL ring, then the page area with root slots A and B in its first two pages and a copy of each in its last two. The superblock says where the two areas start. Fixed size in the base |
 | Page allocator | A bitmap in memory. Each checkpoint saves what changed in it, and the whole bitmap when those lists are as long (`design.md` 36.1). A freed page is reusable only after the root slot is durable |
 
 ### 5.1 Async, and the one rule that keeps it correct
@@ -383,6 +383,7 @@ The plan for what is not done is in [`plan-next.md`](plan-next.md).
 | 22 | Benchmark on a disk | Done on a virtual disk (`design.md` 27, 30). Done on a real NVMe drive set to write-through, with a profile and ceph-rust next to it (`design.md` 31). A drive with power-loss protection is still to do |
 | - | A profile on NVMe: one descent for each operation, one kernel call for a round of requests, and three smaller things | Done. 8% to 30% more transactions a second. See `design.md` section 35 |
 | - | Format 2: the bitmap written as change lists; feature bits, room and a second copy for the superblock; feature bits and room in the root slot | Done. On a device of 256 GiB the tree bytes for each update fall by half with a small cache. Older stores are not read. See `design.md` section 36 |
+| - | Format 3: a copy of each root slot in the last two pages (#157). One damaged page must not lose the newest checkpoint, whose log is all that is kept. This takes the place of the decision to keep the log of the older slot too: that made up to 64% more tree bytes for each update, because `run` made about twice as many checkpoints; the copy makes about 1% at most | Done. See `disk-format.md` 5.1 and 10.2 |
 | - | `Tree::check` on a cold tree is quadratic | Done: the tree is loaded level by level first (`design.md` 33) |
 | 23 | Publish on crates.io as one crate, `btree-kv` (section 2) | Ready to publish. Done: the layers are modules, checked by a test; io_uring is the feature `uring`; `tree` and `wal` private, one flat `Error`. The crate is at the root of the repository; `README.md` is the crate docs, `CHANGELOG.md` names the format of each release, and the package metadata is set (`design.md` 41); CI runs a publish dry run. Left to the owner: tag `v0.1.0`, `cargo publish`, add the `io-target` team as an owner |
 

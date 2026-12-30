@@ -224,7 +224,7 @@ pub(crate) struct Core<D: Device> {
     root: ChildRef,
     /// Levels of the tree: 1 when the root is a leaf.
     height: u8,
-    /// The pages in use. Pages 0 and 1 are the root slots.
+    /// The pages in use. Pages 0 and 1 are the root slots, the last two their copies.
     alloc: Bitmap,
     /// Pages the tree no longer uses but the latest checkpoint still does. They are free once the next checkpoint is
     /// durable.
@@ -401,11 +401,13 @@ impl<D: Device> Core<D> {
     /// A new, empty tree. Nothing is on the device before the first checkpoint.
     pub fn format(dev: D, cfg: Config) -> Result<Self> {
         let mut t = Core::with(dev, cfg)?;
-        if t.pages < 8 {
+        if t.pages < meta::MIN_PAGES {
             return Err(Error::NoSpace);
         }
-        t.alloc.set(0);
-        t.alloc.set(1);
+        for slot in 0..2 {
+            t.alloc.set(slot);
+            t.alloc.set(meta::copy_of(slot, t.pages));
+        }
         let root = t.new_page(LEAF, 0);
         t.root = t.child_ref(root);
         Ok(t)
@@ -424,7 +426,10 @@ impl<D: Device> Core<D> {
     ) -> Result<Self> {
         let mut t = Core::with(dev, cfg)?;
         let used = |a: u64| alloc.is_set(a);
-        if alloc.pages() != t.pages || !used(0) || !used(1) || !used(slot.root.addr) {
+        if alloc.pages() != t.pages
+            || (0..2).any(|s| !used(s) || !used(meta::copy_of(s, t.pages)))
+            || !used(slot.root.addr)
+        {
             return Err(Error::Corrupt("the root slot does not fit the device".into()));
         }
         // The pages of the chains are in use, each once. A list could say otherwise, and then a page of the bitmap
@@ -856,7 +861,7 @@ impl<D: Device> Core<D> {
         !self.alloc.is_set(addr)
             || self.retired.contains(&addr)
             || self.ckpt.as_ref().is_some_and(|ck| ck.retired.contains(&addr))
-            || addr < 2
+            || !meta::in_tree(addr, self.pages)
             || self.dpages.contains_key(&addr)
             || self.own.contains(&addr)
     }
@@ -2601,8 +2606,8 @@ impl<D: Device> Core<D> {
         out
     }
 
-    /// After the bitmap pages are durable: the root slot of this checkpoint, and the page to write it to.
-    pub fn ckpt_slot_page(&mut self, meta: &[u8]) -> (u64, D::Buf) {
+    /// After the bitmap pages are durable: the root slot of this checkpoint, and the two pages to write it to.
+    pub fn ckpt_slot_page(&mut self, meta: &[u8]) -> ([u64; 2], D::Buf) {
         let ck = self.ckpt.as_ref().expect("a checkpoint is running");
         let slot = Slot {
             seq: self.seq + 1,
@@ -2619,7 +2624,8 @@ impl<D: Device> Core<D> {
         };
         let mut buf = self.dev.alloc(self.psz);
         slot.encode(buf.as_mut());
-        ((self.seq + 1) & 1, buf)
+        let at = (self.seq + 1) & 1;
+        ([at, meta::copy_of(at, self.pages)], buf)
     }
 
     /// After the root slot is durable: the checkpoint is the current one, and what it replaced is free.
@@ -2668,7 +2674,7 @@ impl<D: Device> Core<D> {
         let mut used = Bitmap::new(self.pages);
         let waiting = self.ckpt.iter().flat_map(|ck| ck.retired.iter().copied());
         let deltas = self.dpages.keys().chain(self.dir.iter()).copied();
-        let known = [0, 1]
+        let known = [0, 1, self.pages - 2, self.pages - 1]
             .into_iter()
             .chain(seen)
             .chain(self.chain.iter().copied())

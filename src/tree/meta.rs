@@ -1,7 +1,7 @@
 //! What a checkpoint writes besides tree pages: the bitmap pages and the root slot.
 //!
 //! ```text
-//! root slot (page 0 or 1), version 3:
+//! root slot (page 0 or 1, and a copy in one of the last two pages), version 3:
 //!   0 crc u32        |   4 magic u32      |   8 version u32      |  12 page_size u32
 //!  16 seq u64        |  24 incompat u64
 //!  32 root addr u64  |  40 root crc u32   |  44 height u32       |  48 pages u64
@@ -55,6 +55,8 @@ pub const MAX_META: usize = 256;
 /// The highest checkpoint number: a checkpoint adds 1 to the one before it, and that must not overflow. A tree counts
 /// from 1 and never gets there.
 pub(super) const MAX_SEQ: u64 = u64::MAX - 1;
+/// The fewest pages of a device: the two root slots and their copies, and room for a small tree to change.
+pub(super) const MIN_PAGES: u64 = 10;
 /// The most levels a root slot may state. A split leaves room in both halves, at every level, so each level more takes
 /// a multiple of the puts: no tree gets near this. A slot that lies has room above it, in the `u8`, for the splits.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
@@ -261,10 +263,17 @@ pub(crate) fn decode_bits(p: &[u8], named: ChildRef) -> Option<(&[u8], ChildRef)
     Some((&p[BITS_HDR..BITS_HDR + len], next))
 }
 
-/// Whether `addr` is a page of a tree of `pages` pages: below `pages`, and not a root slot.
+/// The page with the copy of the root slot in page `slot` (0 or 1), on a device of `pages` pages: one of the last two, so
+/// that damage to one part of the device does not take both.
+#[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires slot < 2 <= pages ensures proof::copy_post(slot, pages, r)))]
+pub(super) fn copy_of(slot: u64, pages: u64) -> u64 {
+    pages - 2 + slot
+}
+
+/// Whether `addr` is a page of a tree of `pages` pages: below `pages`, and not a root slot or a copy of one.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => ensures proof::in_tree_post(addr, pages, r)))]
 pub(super) fn in_tree(addr: u64, pages: u64) -> bool {
-    addr >= 2 && addr < pages
+    addr >= 2 && addr < pages.saturating_sub(2)
 }
 
 /// Read the entry `e` of the delta directory of a tree of `pages` pages: the checkpoint of a delta page, and the page.

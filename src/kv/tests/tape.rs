@@ -54,6 +54,7 @@ impl Taped {
             in_checkpoint: false,
             pages_synced: false,
             page_writes: 0,
+            slot: None,
             came_back: None,
         });
     }
@@ -118,6 +119,8 @@ enum Place {
     /// The header of a torn unit, written with zeroes. The model has no step for it: there, a torn unit is no unit.
     Clear,
     Slot,
+    /// The copy of the root slot. No event: the model writes both in one step.
+    Copy,
     Page,
 }
 
@@ -136,6 +139,8 @@ struct Tape {
     pages_synced: bool,
     /// Writes of tree pages in flight.
     page_writes: u64,
+    /// The last root slot written: its copy must be the same.
+    slot: Option<Vec<u8>>,
     /// The write that came back, if nothing was noted since. A sync right after it is its own: the store asks for it
     /// in the step in which the write comes back.
     came_back: Option<Place>,
@@ -155,10 +160,16 @@ impl Tape {
             } else {
                 Place::Log
             }
-        } else if block < self.lay.tree.0 + 2 * self.page_blocks {
-            Place::Slot
         } else {
-            Place::Page
+            let page = (block - self.lay.tree.0) / self.page_blocks;
+            let copies = self.lay.tree.1 / self.page_blocks - 2;
+            if page < 2 {
+                Place::Slot
+            } else if page >= copies {
+                Place::Copy
+            } else {
+                Place::Page
+            }
         }
     }
 
@@ -189,16 +200,23 @@ impl Tape {
                 Some(block - self.lay.log.0),
                 "a clear that is not at the last unit"
             ),
+            // `Store::open` repairs one page of the slot it took. No event: the slot that counts stays the same.
+            Place::Slot | Place::Copy if self.opening => {}
             Place::Slot => {
                 let page = (block - self.lay.tree.0) / self.page_blocks;
                 let (lsn, start) = decode_meta(&b[128..128 + u32_at(b, 104) as usize]).unwrap();
                 let unit = self.unit(start.block);
+                self.slot = Some(b.to_vec());
                 self.event(format!(
                     "\"slot\", {page}, {}, {lsn}, {unit}, {}",
                     u64_at(b, 16),
                     start.lsn
                 ));
             }
+            Place::Copy => assert!(
+                self.slot.as_deref() == Some(b),
+                "a copy that is not the root slot just written"
+            ),
             Place::Page => {
                 self.checkpoint();
                 if self.pages_synced {
@@ -237,7 +255,8 @@ impl Tape {
         match self.came_back {
             Some(Place::Log) => self.event("\"usync\"".into()),
             Some(Place::Clear) => self.came_back = None,
-            Some(Place::Slot) => {
+            Some(Place::Slot) => panic!("a sync before the copy of the root slot"),
+            Some(Place::Copy) => {
                 self.in_checkpoint = false;
                 self.pages_synced = false;
                 self.event("\"ssync\"".into());
