@@ -537,6 +537,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Pages of the device that are free.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::bitmap_ok(self) ensures proof::free_post(self, r)))]
     pub fn free_pages(&self) -> u64 {
         self.alloc.free()
     }

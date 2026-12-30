@@ -10,7 +10,10 @@ use crate::io::Device;
 use crate::tree::Result;
 // stable Rust, which only checks that this file compiles, does not see the spec functions of another file
 #[cfg(verus_only)]
-use crate::tree::page::proof::{max_entry_pre, max_key_of};
+use crate::tree::{
+    alloc::proof as alloc,
+    page::proof::{max_entry_pre, max_key_of},
+};
 
 verus! {
 
@@ -138,15 +141,31 @@ pub open(super) spec fn delta_stats_post<D: Device>(c: &Core<D>, r: (usize, usiz
     r == (c.dpages.len(), c.chain_bytes)
 }
 
+/// The bitmap of the pages in use is valid. `alloc.rs` keeps it: every function there is proved to give it back.
+/// Here `inv` and `alloc::free_post` are closed names: a proof that needs more of them needs a lemma of `alloc` first.
+pub open(super) spec fn bitmap_ok<D: Device>(c: &Core<D>) -> bool {
+    alloc::inv(c.alloc)
+}
+
+/// The contract of `free_pages`: that of `Bitmap::free`.
+pub open(super) spec fn free_post<D: Device>(c: &Core<D>, r: u64) -> bool {
+    alloc::free_post(c.alloc, r)
+}
+
 // Uses each contract. Without these calls Verus would say nothing if a function lost its attribute line: it would only
 // verify less.
 #[expect(dead_code, unused_variables, reason = "only Verus reads it")]
-fn the_numbers_keep_their_contracts<D: Device>(c: &Core<D>) {
+fn the_numbers_keep_their_contracts<D: Device>(c: &Core<D>)
+    requires
+        bitmap_ok(c),
+{
     let (height, seq, meta, psz) = (c.height(), c.seq(), c.meta(), c.page_size());
     assert(height == c.height && seq == c.seq && meta@ == c.meta@ && psz == c.psz);
     let (began, dead, skipped, stats) = (c.checkpoint_began(), c.has_dead(), c.fold_skipped(), c.delta_stats());
     assert(began == c.ckpt is Some && dead == (c.dead.len() > 0) && skipped == c.fold_skipped);
     assert(stats == (c.dpages.len(), c.chain_bytes));
+    let free = c.free_pages();
+    assert(alloc::free_post(c.alloc, free));
 }
 
 } // verus!

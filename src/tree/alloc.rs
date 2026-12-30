@@ -13,7 +13,7 @@ use crate::tree::meta::{put_u64, u64_at};
 use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
-mod proof;
+pub(super) mod proof;
 
 /// A set of page addresses.
 #[cfg_attr(feature = "verify", verus_verify)]
