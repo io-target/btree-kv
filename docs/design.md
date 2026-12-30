@@ -170,6 +170,7 @@ This file describes what is built. It grows with each commit.
 - [58. Verus: the type that holds the tree's steps](#58-verus-the-type-that-holds-the-trees-steps)
 - [59. Verus: a page that arrives from the device](#59-verus-a-page-that-arrives-from-the-device)
 - [60. Verus: what moved into proved functions, and what stays](#60-verus-what-moved-into-proved-functions-and-what-stays)
+- [61. Verus: the hasher of the maps by address, proved whole](#61-verus-the-hasher-of-the-maps-by-address-proved-whole)
 
 ## 1. `io`: the device and the clock
 
@@ -5251,3 +5252,39 @@ its checks.
 Nor is it proved that the async code calls the proved functions in the right
 order, with the right numbers, and heeds the answer. Only tests look at that,
 and not at every case (section 42.4).
+
+## 61. Verus: the hasher of the maps by address, proved whole
+
+The maps and sets by page address use a hasher of the crate's own,
+`AddrHasher` in `src/tree/addr.rs`. Every function that ships in the file
+has a contract, and `tests/proved.rs` keeps it so.
+
+| Function | Proved |
+|---|---|
+| All three | No panic, for any bytes, and the loop of `write` ends |
+| `write_u64(x)` | The new number is the old one XOR `x`, times `0x9e37_79b9_7f4a_7c15`, modulo 2^64 |
+| `finish` | The number XOR its own high half |
+
+| Part | Where |
+|---|---|
+| The functions, as they ship, with one attribute line each | `src/tree/addr.rs` |
+| The contracts | `src/tree/addr/proof.rs` |
+| Trusted | Nothing new. What `vstd` says of `std`: `wrapping_mul`, `chunks`, the slice `..n`, `copy_from_slice`, `u64::from_le_bytes` |
+
+Not proved:
+
+- which number `write` gives. A map by address hashes a `u64`, which goes
+  to `write_u64`;
+- that the hasher is a valid one for a `HashMap`, that is, that the same
+  address always gives the same hash. A proof about a map needs that;
+- anything about the derived functions. `default` gives the number that each
+  hash starts from;
+- that the hashes spread well. A unit test in the file looks at that.
+
+Test: a wrong body is refused.
+
+| Mistake | Verus says |
+|---|---|
+| `write_u64` has `\|` for `^` | `postcondition not satisfied` |
+| `finish` shifts by 33 | `postcondition not satisfied` |
+| `write` takes chunks of 9 bytes | `precondition not satisfied`, at the slice of `word` |
