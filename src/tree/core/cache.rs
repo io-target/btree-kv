@@ -62,7 +62,10 @@ impl<B: IoBuf> Cache<B> {
     }
 
     /// Two different frames at once, to move entries from one page to the other.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::pair_mut_pre(*old(self), a, b) ensures proof::pair_mut_post(*old(self), *final(self), a, b, *r.0, *final(r.0), *r.1, *final(r.1)), proof::pair_mut_keeps(*old(self), *final(self), a, b, *r.0, *final(r.0), *r.1, *final(r.1))))]
     pub(super) fn pair_mut(&mut self, a: u32, b: u32) -> (&mut Frame<B>, &mut Frame<B>) {
+        #[cfg(feature = "verify")]
+        proof!(proof::lending_two(*self, a, b));
         let (a, b) = (a as usize, b as usize);
         if a < b {
             let (low, high) = self.frames.split_at_mut(b);
@@ -107,7 +110,10 @@ impl<B: IoBuf> Cache<B> {
         self.frames[f as usize].as_ref().expect("a live frame")
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::holds_page(old(self), f) ensures proof::frame_mut_post(*old(self), *final(self), f, *r, *final(r)), proof::frame_mut_keeps(*old(self), *final(self), f, *r, *final(r))))]
     pub(super) fn frame_mut(&mut self, f: u32) -> &mut Frame<B> {
+        #[cfg(feature = "verify")]
+        proof!(proof::lending(*self, f));
         self.frames[f as usize].as_mut().expect("a live frame")
     }
 
@@ -116,6 +122,7 @@ impl<B: IoBuf> Cache<B> {
         self.frame(f).buf.as_ref().expect("the page is in memory").as_ref()
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::holds_buf(old(self), f) ensures proof::buf_mut_post(*old(self), *final(self), f)))]
     pub(super) fn buf_mut(&mut self, f: u32) -> &mut [u8] {
         self.frame_mut(f).buf.as_mut().expect("the page is in memory").as_mut()
     }

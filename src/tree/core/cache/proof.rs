@@ -1,4 +1,4 @@
-//! What Verus proves about the page cache: its invariant, and what the functions that read it give.
+//! What Verus proves about the page cache: its invariant, and the functions that read it or lend a frame of it.
 //! Only the feature `verify` compiles this file.
 
 use vstd::prelude::*;
@@ -115,6 +115,69 @@ pub open(super) spec fn next_install_post<B: IoBuf>(old: Cache<B>, now: Cache<B>
     &&& now == Cache { installs: r, ..old }
 }
 
+/// Nothing but the list of frames may differ.
+pub open(super) spec fn lent<B: IoBuf>(old: Cache<B>, now: Cache<B>) -> bool {
+    &&& now.map == old.map
+    &&& now.free_frames == old.free_frames
+    &&& now.dirty == old.dirty
+    &&& same_clock(old, now)
+}
+
+/// Only the frame in place `f` may differ, and it is `left` now.
+pub open(super) spec fn lent_frame<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, left: Frame<B>) -> bool {
+    now.frames@ == old.frames@.update(f as int, Some(left)) && lent(old, now)
+}
+
+/// Only the frames in the places `a` and `b` may differ, and they are `la` and `lb` now.
+pub open(super) spec fn lent_two<B: IoBuf>(old: Cache<B>, now: Cache<B>, a: u32, la: Frame<B>, b: u32, lb: Frame<B>) -> bool {
+    &&& now.frames@.len() == old.frames@.len()
+    &&& now.frames@[a as int] == Some(la)
+    &&& now.frames@[b as int] == Some(lb)
+    &&& forall|g: int| 0 <= g < old.frames@.len() && g != a && g != b ==> now.frames@[g] == old.frames@[g]
+    &&& lent(old, now)
+}
+
+/// The caller of `frame_mut` left the address and the dirty mark of the frame as they were.
+pub open(super) spec fn kept<B>(was: Frame<B>, left: Frame<B>) -> bool {
+    left.addr == was.addr && left.dirty == was.dirty
+}
+
+/// The contract of `frame_mut`: the caller gets the frame in place `f`, and what it leaves there is the frame from
+/// then on. Nothing else changes. The invariant holds again if it left the address and the dirty mark alone:
+/// they are `readdress`'s and `set_dirty`'s to change.
+pub open(super) spec fn frame_mut_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, r: Frame<B>, left: Frame<B>) -> bool {
+    &&& old.frames@[f as int] == Some(r)
+    &&& lent_frame(old, now, f, left)
+}
+
+pub open(super) spec fn frame_mut_keeps<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, r: Frame<B>, left: Frame<B>) -> bool {
+    frame_mut_post(old, now, f, r, left) && kept(r, left) ==> inv(&now)
+}
+
+/// The contract of `pair_mut`: as `frame_mut`, for two frames.
+pub open(super) spec fn pair_mut_pre<B: IoBuf>(c: Cache<B>, a: u32, b: u32) -> bool {
+    holds_page(&c, a) && holds_page(&c, b) && a != b
+}
+
+pub open(super) spec fn pair_mut_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, a: u32, b: u32, ra: Frame<B>, la: Frame<B>, rb: Frame<B>, lb: Frame<B>) -> bool {
+    &&& old.frames@[a as int] == Some(ra)
+    &&& old.frames@[b as int] == Some(rb)
+    &&& lent_two(old, now, a, la, b, lb)
+}
+
+pub open(super) spec fn pair_mut_keeps<B: IoBuf>(old: Cache<B>, now: Cache<B>, a: u32, b: u32, ra: Frame<B>, la: Frame<B>, rb: Frame<B>, lb: Frame<B>) -> bool {
+    pair_mut_post(old, now, a, b, ra, la, rb, lb) && kept(ra, la) && kept(rb, lb) ==> inv(&now)
+}
+
+/// The contract of `buf_mut`: only the buffer of frame `f` may differ, so the invariant holds.
+pub open(super) spec fn buf_mut_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32) -> bool {
+    let was = old.frames@[f as int].unwrap();
+    let left = now.frames@[f as int].unwrap();
+    &&& lent_frame(old, now, f, left)
+    &&& left == Frame { buf: left.buf, ..was }
+    &&& inv(&now)
+}
+
 /// The contract of `state_of`: `Absent` exactly if no frame holds the page of `addr`.
 pub open(super) spec fn state_of_post<B: IoBuf>(c: &Cache<B>, addr: u64, r: PageState) -> bool {
     if c.map@.contains_key(addr) {
@@ -206,6 +269,47 @@ pub(super) proof fn looking<B: IoBuf>(c: &Cache<B>, addr: u64)
     map_facts_hold();
 }
 
+/// For `frame_mut`: whatever the caller leaves in the frame, the invariant holds again if the address and the dirty
+/// mark are as before.
+pub(super) proof fn lending<B: IoBuf>(old: Cache<B>, f: u32)
+    requires
+        holds_page(&old, f),
+    ensures
+        forall|now: Cache<B>, left: Frame<B>| #[trigger]
+            lent_frame(old, now, f, left) && kept(old.frames@[f as int].unwrap(), left) ==> inv(&now),
+{
+    assert forall|now: Cache<B>, left: Frame<B>| #[trigger]
+        lent_frame(old, now, f, left) && kept(old.frames@[f as int].unwrap(), left) implies inv(&now) by {
+        assert(marks(now.frames@) =~= marks(old.frames@));
+    }
+}
+
+/// The same for `pair_mut`.
+pub(super) proof fn lending_two<B: IoBuf>(old: Cache<B>, a: u32, b: u32)
+    requires
+        pair_mut_pre(old, a, b),
+    ensures
+        forall|now: Cache<B>, la: Frame<B>, lb: Frame<B>| #[trigger]
+            lent_two(old, now, a, la, b, lb) && kept(old.frames@[a as int].unwrap(), la) && kept(
+                old.frames@[b as int].unwrap(),
+                lb,
+            ) ==> inv(&now),
+{
+    assert forall|now: Cache<B>, la: Frame<B>, lb: Frame<B>| #[trigger]
+        lent_two(old, now, a, la, b, lb) && kept(old.frames@[a as int].unwrap(), la) && kept(
+            old.frames@[b as int].unwrap(),
+            lb,
+        ) implies inv(&now) by {
+        assert(marks(now.frames@) =~= marks(old.frames@));
+        assert forall|addr: u64, g: u32| #![auto] now.map@.contains_pair(addr, g) <==> at(&now, g, addr) by {
+            assert(old.map@.contains_pair(addr, g) <==> at(&old, g, addr));
+        }
+        assert forall|g: u32| #![auto] now.free_frames@.contains(g) <==> g < now.frames@.len() && now.frames@[g as int] is None by {
+            assert(old.free_frames@.contains(g) <==> g < old.frames@.len() && old.frames@[g as int] is None);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the contracts are used
 
 // A lookup of an address gives a frame that holds a page: nothing but the invariant is asked. If `map` or `frame`
@@ -231,6 +335,17 @@ fn buf_keeps_its_contract<B: IoBuf>(c: &Cache<B>, f: u32) -> &[u8]
         holds_buf(c, f),
 {
     c.buf(f)
+}
+
+// A caller of `frame_mut` that leaves the address and the dirty mark alone has the invariant again.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn a_change_of_a_frame_keeps_the_invariant<B: IoBuf>(c: &mut Cache<B>, f: u32)
+    requires
+        holds_page(old(c), f),
+    ensures
+        inv(final(c)),
+{
+    c.frame_mut(f).whole = true;
 }
 
 } // verus!
