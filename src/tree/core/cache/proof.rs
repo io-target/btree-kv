@@ -1,5 +1,6 @@
-//! What Verus proves about the page cache: its invariant, and the functions that read it or lend a frame of it.
-//! Only the feature `verify` compiles this file.
+//! What Verus proves about the page cache: its invariant, and that every function that changes the cache keeps it, but
+//! the clock, which has no contract yet. `frame_mut` and `pair_mut` keep it if the caller leaves the address and the
+//! dirty mark of a frame alone. Only the feature `verify` compiles this file.
 
 use vstd::prelude::*;
 
@@ -87,6 +88,13 @@ pub open(super) spec fn same_clock<B: IoBuf>(old: Cache<B>, now: Cache<B>) -> bo
 }
 
 // ---------------------------------------------------------------- the contracts
+
+pub open(super) spec fn new_post<B: IoBuf>(cache_pages: usize, r: Cache<B>) -> bool {
+    &&& inv(&r)
+    &&& r.frames@.len() == 0
+    &&& r.cache_pages == cache_pages
+    &&& r.hand == 0 && r.installs == 0 && r.evictions == 0
+}
 
 pub open(super) spec fn limit_post<B: IoBuf>(c: &Cache<B>, r: usize) -> bool {
     r == c.cache_pages
@@ -178,6 +186,64 @@ pub open(super) spec fn buf_mut_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: 
     &&& inv(&now)
 }
 
+/// The place `f` is empty now, and the map no longer has the address of its page.
+pub open(super) spec fn gone<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32) -> bool {
+    &&& inv(&now)
+    &&& now.frames@ == old.frames@.update(f as int, None)
+    &&& now.map@ == old.map@.remove(old.frames@[f as int].unwrap().addr)
+    &&& same_clock(old, now)
+}
+
+pub open(super) spec fn take_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, r: Frame<B>) -> bool {
+    old.frames@[f as int] == Some(r) && gone(old, now, f)
+}
+
+/// What nothing checks: a clean page. The count of dirty pages would be wrong otherwise.
+pub open(super) spec fn evict_pre<B: IoBuf>(c: Cache<B>, f: u32) -> bool {
+    holds_page(&c, f) && !c.frames@[f as int].unwrap().dirty
+}
+
+pub open(super) spec fn evict_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32) -> bool {
+    gone(old, now, f)
+}
+
+/// What nothing checks: no frame holds a page of this address yet, and with one more place there are still fewer
+/// than `u32::MAX`.
+pub open(super) spec fn add_frame_pre<B: IoBuf>(c: Cache<B>, frame: Frame<B>) -> bool {
+    &&& inv(&c)
+    &&& !c.map@.contains_key(frame.addr)
+    &&& c.free_frames@.len() > 0 || c.frames@.len() + 1 < u32::MAX
+}
+
+pub open(super) spec fn add_frame_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, frame: Frame<B>, f: u32) -> bool {
+    &&& inv(&now)
+    &&& !live(&old, f)
+    &&& now.frames@.len() == old.frames@.len() + (if old.free_frames@.len() > 0 { 0int } else { 1 })
+    &&& now.frames@[f as int] == Some(frame)
+    &&& forall|g: int| 0 <= g < old.frames@.len() && g != f ==> now.frames@[g] == old.frames@[g]
+    &&& now.map@ == old.map@.insert(frame.addr, f)
+    &&& same_clock(old, now)
+}
+
+pub open(super) spec fn set_dirty_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, dirty: bool) -> bool {
+    &&& inv(&now)
+    &&& now.frames@ == old.frames@.update(f as int, Some(Frame { dirty, ..old.frames@[f as int].unwrap() }))
+    &&& now.map == old.map
+    &&& same_clock(old, now)
+}
+
+/// What nothing checks: no other frame holds a page of the address `new`.
+pub open(super) spec fn readdress_pre<B: IoBuf>(c: Cache<B>, f: u32, new: u64) -> bool {
+    holds_page(&c, f) && (at(&c, f, new) || !c.map@.contains_key(new))
+}
+
+pub open(super) spec fn readdress_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, new: u64) -> bool {
+    &&& inv(&now)
+    &&& now.frames@ == old.frames@.update(f as int, Some(Frame { addr: new, ..old.frames@[f as int].unwrap() }))
+    &&& now.map@ == old.map@.remove(old.frames@[f as int].unwrap().addr).insert(new, f)
+    &&& same_clock(old, now)
+}
+
 /// The contract of `state_of`: `Absent` exactly if no frame holds the page of `addr`.
 pub open(super) spec fn state_of_post<B: IoBuf>(c: &Cache<B>, addr: u64, r: PageState) -> bool {
     if c.map@.contains_key(addr) {
@@ -239,6 +305,35 @@ proof fn count_le(s: Seq<bool>)
     }
 }
 
+proof fn count_update(s: Seq<bool>, i: int, v: bool)
+    requires
+        0 <= i < s.len(),
+    ensures
+        count(s.update(i, v)) == count(s) - s[i] as nat + v as nat,
+        s[i] as nat <= count(s) <= s.len(),
+    decreases s.len(),
+{
+    count_le(s);
+    if i == s.len() - 1 {
+        assert(s.update(i, v).drop_last() == s.drop_last());
+    } else {
+        assert(s.update(i, v).drop_last() == s.drop_last().update(i, v));
+        count_update(s.drop_last(), i, v);
+    }
+}
+
+/// A frame changes: the count changes by its mark.
+proof fn frame_update<B: IoBuf>(s: Seq<Option<Frame<B>>>, i: int, v: Option<Frame<B>>)
+    requires
+        0 <= i < s.len(),
+    ensures
+        count(marks(s.update(i, v))) == count(marks(s)) - mark(s[i]) as nat + mark(v) as nat,
+        mark(s[i]) as nat <= count(marks(s)) <= s.len(),
+{
+    assert(marks(s.update(i, v)) == marks(s).update(i, mark(v)));
+    count_update(marks(s), i, mark(v));
+}
+
 pub(super) proof fn count_next<B: IoBuf>(c: &Cache<B>, i: int)
     requires
         0 <= i < c.frames@.len(),
@@ -267,6 +362,165 @@ pub(super) proof fn looking<B: IoBuf>(c: &Cache<B>, addr: u64)
         c.map@.contains_key(addr) ==> c.map@.contains_pair(addr, c.map@[addr]),
 {
     map_facts_hold();
+}
+
+/// For `evict`, before it empties the place: the map has the address of the frame.
+pub(super) proof fn evicting<B: IoBuf>(c: Cache<B>, f: u32)
+    requires
+        holds_page(&c, f),
+    ensures
+        map_facts(),
+        c.map@.contains_pair(c.frames@[f as int].unwrap().addr, f),
+{
+    map_facts_hold();
+    assert(at(&c, f, c.frames@[f as int].unwrap().addr));
+}
+
+/// For `take` and `evict`, when the place is empty, the map has lost the address and the free list has the place:
+/// the count is right once the mark of the frame is taken off.
+pub(super) proof fn emptied<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32)
+    requires
+        holds_page(&old, f),
+        now.frames@ == old.frames@.update(f as int, None),
+        hash_map_wf(&now.map),
+        now.map@ == old.map@.remove(old.frames@[f as int].unwrap().addr),
+        now.free_frames@ == old.free_frames@.push(f),
+        now.dirty == old.dirty,
+    ensures
+        mark(old.frames@[f as int]) as nat <= now.dirty,
+        inv(&Cache { dirty: (now.dirty - mark(old.frames@[f as int]) as nat) as usize, ..now }),
+{
+    frame_update(old.frames@, f as int, None);
+    let end = Cache { dirty: (now.dirty - mark(old.frames@[f as int]) as nat) as usize, ..now };
+    assert(at(&old, f, old.frames@[f as int].unwrap().addr));
+    assert forall|a: u64, g: u32| #![auto] end.map@.contains_pair(a, g) <==> at(&end, g, a) by {
+        assert(old.map@.contains_pair(a, g) <==> at(&old, g, a));
+    }
+    assert(!old.free_frames@.contains(f));
+    assert forall|g: u32| #![auto] end.free_frames@.contains(g) <==> g < end.frames@.len() && end.frames@[g as int] is None by {
+        assert(old.free_frames@.contains(g) <==> g < old.frames@.len() && old.frames@[g as int] is None);
+        if g == f {
+            assert(end.free_frames@[old.free_frames@.len() as int] == f);
+        } else if end.free_frames@.contains(g) {
+            let i = choose|i: int| 0 <= i < end.free_frames@.len() && end.free_frames@[i] == g;
+            assert(old.free_frames@[i] == g);
+        } else if old.free_frames@.contains(g) {
+            let i = choose|i: int| 0 <= i < old.free_frames@.len() && old.free_frames@[i] == g;
+            assert(end.free_frames@[i] == g);
+        }
+    }
+}
+
+/// For `add_frame`, before it looks for a place: the last of the free list is an empty place.
+pub(super) proof fn adding<B: IoBuf>(c: Cache<B>)
+    requires
+        inv(&c),
+    ensures
+        map_facts(),
+        c.free_frames@.len() > 0 ==> c.free_frames@.last() < c.frames@.len() && c.frames@[c.free_frames@.last() as int] is None,
+{
+    map_facts_hold();
+    if c.free_frames@.len() > 0 {
+        assert(c.free_frames@.contains(c.free_frames@[c.free_frames@.len() - 1]));
+    }
+}
+
+/// For `add_frame`, when the frame is in its place and the map has its address: the count is right once the mark of
+/// the frame is added.
+pub(super) proof fn added<B: IoBuf>(old: Cache<B>, now: Cache<B>, frame: Frame<B>, f: u32)
+    requires
+        add_frame_pre(old, frame),
+        if old.free_frames@.len() > 0 {
+            &&& f == old.free_frames@.last()
+            &&& now.free_frames@ == old.free_frames@.drop_last()
+            &&& now.frames@ == old.frames@.update(f as int, Some(frame))
+        } else {
+            &&& f == old.frames@.len()
+            &&& now.free_frames@ == old.free_frames@
+            &&& now.frames@ == old.frames@.push(Some(frame))
+        },
+        hash_map_wf(&now.map),
+        now.map@ == old.map@.insert(frame.addr, f),
+        now.dirty == old.dirty,
+    ensures
+        now.dirty + frame.dirty as nat <= usize::MAX,
+        inv(&Cache { dirty: (now.dirty + frame.dirty as nat) as usize, ..now }),
+        !live(&old, f),
+        now.frames@[f as int] == Some(frame),
+        forall|g: int| 0 <= g < old.frames@.len() && g != f ==> now.frames@[g] == old.frames@[g],
+{
+    let end = Cache { dirty: (now.dirty + frame.dirty as nat) as usize, ..now };
+    if old.free_frames@.len() > 0 {
+        assert(old.free_frames@.contains(old.free_frames@[old.free_frames@.len() - 1]));
+        frame_update(old.frames@, f as int, Some(frame));
+    } else {
+        assert(marks(now.frames@).drop_last() == marks(old.frames@));
+        count_le(marks(old.frames@));
+        assert forall|g: u32| old.free_frames@.contains(g) implies false by {
+            let i = choose|i: int| 0 <= i < old.free_frames@.len() && old.free_frames@[i] == g;
+        }
+    }
+    assert forall|a: u64, g: u32| #![auto] end.map@.contains_pair(a, g) <==> at(&end, g, a) by {
+        assert(old.map@.contains_pair(a, g) <==> at(&old, g, a));
+        assert(old.map@.contains_pair(frame.addr, g) <==> at(&old, g, frame.addr));
+    }
+    assert forall|g: u32| #![auto] end.free_frames@.contains(g) <==> g < end.frames@.len() && end.frames@[g as int] is None by {
+        assert(old.free_frames@.contains(g) <==> g < old.frames@.len() && old.frames@[g as int] is None);
+        if old.free_frames@.len() > 0 {
+            if end.free_frames@.contains(g) {
+                let i = choose|i: int| 0 <= i < end.free_frames@.len() && end.free_frames@[i] == g;
+                assert(old.free_frames@[i] == g);
+            } else if old.free_frames@.contains(g) && g != f {
+                let i = choose|i: int| 0 <= i < old.free_frames@.len() && old.free_frames@[i] == g;
+                assert(end.free_frames@[i] == g);
+            }
+        }
+    }
+}
+
+/// For `set_dirty`, when the frame has its new mark: the count is right once the old mark is taken off and the new
+/// one added.
+pub(super) proof fn marked<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, dirty: bool)
+    requires
+        holds_page(&old, f),
+        now.frames@ == old.frames@.update(f as int, Some(Frame { dirty, ..old.frames@[f as int].unwrap() })),
+        lent(old, now),
+    ensures
+        now.dirty + dirty as nat <= usize::MAX,
+        mark(old.frames@[f as int]) as nat <= now.dirty + dirty as nat,
+        inv(&Cache { dirty: (now.dirty + dirty as nat - mark(old.frames@[f as int]) as nat) as usize, ..now }),
+{
+    frame_update(old.frames@, f as int, Some(Frame { dirty, ..old.frames@[f as int].unwrap() }));
+    let end = Cache { dirty: (now.dirty + dirty as nat - mark(old.frames@[f as int]) as nat) as usize, ..now };
+    assert forall|a: u64, g: u32| #![auto] end.map@.contains_pair(a, g) <==> at(&end, g, a) by {
+        assert(old.map@.contains_pair(a, g) <==> at(&old, g, a));
+    }
+    assert forall|g: u32| #![auto] end.free_frames@.contains(g) <==> g < end.frames@.len() && end.frames@[g as int] is None by {
+        assert(old.free_frames@.contains(g) <==> g < old.frames@.len() && old.frames@[g as int] is None);
+    }
+}
+
+/// For `readdress`, when the frame has its new address and the map too.
+pub(super) proof fn moved<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, new: u64)
+    requires
+        readdress_pre(old, f, new),
+        now.frames@ == old.frames@.update(f as int, Some(Frame { addr: new, ..old.frames@[f as int].unwrap() })),
+        hash_map_wf(&now.map),
+        now.map@ == old.map@.remove(old.frames@[f as int].unwrap().addr).insert(new, f),
+        now.free_frames == old.free_frames,
+        now.dirty == old.dirty,
+    ensures
+        inv(&now),
+{
+    frame_update(old.frames@, f as int, Some(Frame { addr: new, ..old.frames@[f as int].unwrap() }));
+    assert(at(&old, f, old.frames@[f as int].unwrap().addr));
+    assert forall|a: u64, g: u32| #![auto] now.map@.contains_pair(a, g) <==> at(&now, g, a) by {
+        assert(old.map@.contains_pair(a, g) <==> at(&old, g, a));
+        assert(old.map@.contains_pair(new, g) <==> at(&old, g, new));
+    }
+    assert forall|g: u32| #![auto] now.free_frames@.contains(g) <==> g < now.frames@.len() && now.frames@[g as int] is None by {
+        assert(old.free_frames@.contains(g) <==> g < old.frames@.len() && old.frames@[g as int] is None);
+    }
 }
 
 /// For `frame_mut`: whatever the caller leaves in the frame, the invariant holds again if the address and the dirty

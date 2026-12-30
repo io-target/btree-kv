@@ -29,7 +29,9 @@ pub(crate) struct Cache<B> {
     evictions: u64,
 }
 
+#[cfg_attr(feature = "verify", verus_verify)]
 impl<B: IoBuf> Cache<B> {
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::new_post(cache_pages, r)))]
     pub(super) fn new(cache_pages: usize) -> Self {
         Cache {
             frames: Vec::new(),
@@ -83,19 +85,29 @@ impl<B: IoBuf> Cache<B> {
     }
 
     /// Take the page in frame `f` out of memory, dirty or not.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::holds_page(old(self), f) ensures proof::take_post(*old(self), *final(self), f, r)))]
     pub(super) fn take(&mut self, f: u32) -> Frame<B> {
+        #[cfg(feature = "verify")]
+        proof!(proof::map_facts_hold());
         let frame = self.frames[f as usize].take().expect("a live frame");
         self.map.remove(&frame.addr);
         self.free_frames.push(f);
+        #[cfg(feature = "verify")]
+        proof!(proof::emptied(*old(self), *self, f));
         self.dirty -= frame.dirty as usize;
         frame
     }
 
     /// The page in frame `f` moves to the address `new`.
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::readdress_pre(*old(self), f, new) ensures proof::readdress_post(*old(self), *final(self), f, new)))]
     pub(super) fn readdress(&mut self, f: u32, new: u64) {
+        #[cfg(feature = "verify")]
+        proof!(proof::map_facts_hold());
         let from = std::mem::replace(&mut self.frame_mut(f).addr, new);
         self.map.remove(&from);
         self.map.insert(new, f);
+        #[cfg(feature = "verify")]
+        proof!(proof::moved(*old(self), *self, f, new));
     }
 
     /// Count an install, and return its number.
@@ -127,8 +139,11 @@ impl<B: IoBuf> Cache<B> {
         self.frame_mut(f).buf.as_mut().expect("the page is in memory").as_mut()
     }
 
+    #[cfg_attr(feature = "verify", verus_spec(f => requires proof::add_frame_pre(*old(self), frame) ensures proof::add_frame_post(*old(self), *final(self), frame, f)))]
     pub(super) fn add_frame(&mut self, frame: Frame<B>) -> u32 {
         let (addr, dirty) = (frame.addr, frame.dirty);
+        #[cfg(feature = "verify")]
+        proof!(proof::adding(*self));
         let f = match self.free_frames.pop() {
             Some(f) => {
                 self.frames[f as usize] = Some(frame);
@@ -140,23 +155,33 @@ impl<B: IoBuf> Cache<B> {
             }
         };
         self.map.insert(addr, f);
+        #[cfg(feature = "verify")]
+        proof!(proof::added(*old(self), *self, frame, f));
         self.dirty += dirty as usize;
         f
     }
 
     /// Set the dirty mark of frame `f`, keeping the count of dirty pages right.
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::holds_page(old(self), f) ensures proof::set_dirty_post(*old(self), *final(self), f, dirty)))]
     pub(super) fn set_dirty(&mut self, f: u32, dirty: bool) {
         let was = std::mem::replace(&mut self.frame_mut(f).dirty, dirty);
+        #[cfg(feature = "verify")]
+        proof!(proof::marked(*old(self), *self, f, dirty));
         self.dirty = self.dirty + dirty as usize - was as usize;
     }
 
     /// Forget a clean page; it stays on the device.
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::evict_pre(*old(self), f) ensures proof::evict_post(*old(self), *final(self), f)))]
     pub fn evict(&mut self, f: u32) {
+        #[cfg(feature = "verify")]
+        proof!(proof::evicting(*self, f));
         let frame = self.frames[f as usize].take().expect("a live frame");
         debug_assert!(!frame.dirty);
         debug_assert_eq!(self.map.get(&frame.addr), Some(&f), "one frame per address");
         self.map.remove(&frame.addr);
         self.free_frames.push(f);
+        #[cfg(feature = "verify")]
+        proof!(proof::emptied(*old(self), *self, f));
     }
 
     /// Where the page at `addr` is right now.
