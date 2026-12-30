@@ -121,16 +121,6 @@ pub open(super) spec fn frame_post<B: IoBuf>(c: &Cache<B>, f: u32, r: &Frame<B>)
     c.frames@[f as int] == Some(*r)
 }
 
-/// What nothing checks: fewer than `u64::MAX` installs so far.
-pub open(super) spec fn next_install_pre<B: IoBuf>(c: Cache<B>) -> bool {
-    c.installs < u64::MAX
-}
-
-pub open(super) spec fn next_install_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, r: u64) -> bool {
-    &&& r == old.installs + 1
-    &&& now == Cache { installs: r, ..old }
-}
-
 /// Nothing but the list of frames may differ.
 pub open(super) spec fn lent<B: IoBuf>(old: Cache<B>, now: Cache<B>) -> bool {
     &&& now.map == old.map
@@ -217,7 +207,7 @@ pub open(super) spec fn evict_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u3
 }
 
 /// What nothing checks: no frame holds a page of this address yet, and with one more place there are still fewer
-/// than `i32::MAX`. And the install number of the frame, if it has one, is one that `next_install` gave.
+/// than `i32::MAX`. And the install number of the frame, if it has one, is one that `admit` gave.
 pub open(super) spec fn add_frame_pre<B: IoBuf>(c: Cache<B>, frame: Frame<B>) -> bool {
     &&& inv(&c)
     &&& !c.map@.contains_key(frame.addr)
@@ -329,6 +319,79 @@ pub open(super) spec fn making_room<B: IoBuf>(old: Cache<B>, now: Cache<B>) -> b
 /// The loop of `count_dirty`: `n` is the count of the first `i` places.
 pub open(super) spec fn counting<B: IoBuf>(c: &Cache<B>, i: int, n: usize) -> bool {
     0 <= i <= c.frames@.len() && n == count(marks(c.frames@).take(i))
+}
+
+// ---------------------------------------------------------------- what `core.rs` sees
+
+// `core.rs` cannot read the fields of the cache, so the names above are closed there. A contract that it must be able
+// to read is open to it, and speaks of the cache through `inv`, `cached`, `page_of` and `room` only.
+
+/// The page at `addr` is in memory.
+pub open(super) spec fn cached<B: IoBuf>(c: &Cache<B>, addr: u64) -> bool {
+    c.map@.contains_key(addr)
+}
+
+/// The frame of the page at `addr`, if it is in memory.
+pub open(super) spec fn page_of<B: IoBuf>(c: &Cache<B>, addr: u64) -> Frame<B> {
+    c.frames@[c.map@[addr] as int].unwrap()
+}
+
+/// What nothing checks: room in the two counters and in the list of frames for one more page.
+pub open(super) spec fn room<B: IoBuf>(c: Cache<B>) -> bool {
+    &&& c.installs < u64::MAX
+    &&& c.evictions + c.map@.len() < u64::MAX
+    &&& c.frames@.len() + 1 < i32::MAX
+}
+
+/// What `map` gives a caller that looks up an address: `vstd` lets it ask, and the answer is `cached`.
+pub open(in crate::tree::core) spec fn map_shows<B: IoBuf>(c: &Cache<B>, r: &AddrMap<u32>) -> bool {
+    &&& borrowed_key_hashing_matches::<u64, u64>()
+    &&& inv(c) ==> forall|k: &u64, found: bool| #[trigger] hash_map_contains_key_ensures(r, k, found) ==> found == cached(c, *k)
+}
+
+pub open(in crate::tree::core) spec fn admit_pre<B: IoBuf>(c: Cache<B>, frame: Frame<B>) -> bool {
+    inv(&c) && room(c) && !cached(&c, frame.addr)
+}
+
+/// The contract of `admit`: the page of the frame is in memory, in this frame with the number of its install. Every
+/// other page in memory was there before, in the same frame.
+pub open(in crate::tree::core) spec fn admit_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, frame: Frame<B>) -> bool {
+    &&& inv(&now)
+    &&& cached(&now, frame.addr)
+    &&& page_of(&now, frame.addr) == Frame { installed: page_of(&now, frame.addr).installed, ..frame }
+    &&& forall|a: u64| a != frame.addr && #[trigger] cached(&now, a) ==> cached(&old, a) && page_of(&now, a) == page_of(&old, a)
+}
+
+pub(super) proof fn shown<B: IoBuf>(c: &Cache<B>)
+    ensures
+        map_shows(c, &c.map),
+{
+    broadcast use group_hash_axioms;
+    addr_hasher_is_valid();
+    if inv(c) {
+        assert forall|k: &u64, found: bool| #[trigger] hash_map_contains_key_ensures(&c.map, k, found) implies found == cached(c, *k) by {
+            lemma_hash_map_contains_key_ensures_if_obeys_concrete_eq(&c.map, k, found);
+        }
+    }
+}
+
+/// `make_room` brings no page in: a page that is in memory after it was there before, in the same frame. In `admit`
+/// an install was counted before, and nothing else differs from the cache `old`.
+pub(super) proof fn none_came<B: IoBuf>(old: Cache<B>, now: Cache<B>)
+    requires
+        make_room_pre(Cache { installs: now.installs, ..old }),
+        make_room_post(Cache { installs: now.installs, ..old }, now),
+    ensures
+        forall|a: u64| #[trigger] now.map@.contains_key(a) ==> old.map@.contains_key(a) && now.map@[a] == old.map@[a] && live(&now, now.map@[a]) && page_of(&now, a) == page_of(&old, a),
+{
+    assert forall|a: u64| #[trigger] now.map@.contains_key(a) implies old.map@.contains_key(a) && now.map@[a] == old.map@[a] && live(&now, now.map@[a]) && page_of(&now, a) == page_of(&old, a) by {
+        let f = now.map@[a];
+        assert(now.map@.contains_pair(a, f));
+        assert(at(&now, f, a));
+        assert(now.frames@[f as int] == old.frames@[f as int]);
+        assert(at(&old, f, a));
+        assert(old.map@.contains_pair(a, f));
+    }
 }
 
 // ---------------------------------------------------------------- the map

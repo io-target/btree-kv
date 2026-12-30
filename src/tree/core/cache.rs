@@ -11,7 +11,7 @@ use crate::tree::addr::AddrMap;
 use vstd::prelude::*;
 
 #[cfg(feature = "verify")]
-mod proof;
+pub(super) mod proof;
 
 #[cfg_attr(feature = "verify", verus_verify)]
 pub(crate) struct Cache<B> {
@@ -52,8 +52,10 @@ impl<B: IoBuf> Cache<B> {
     }
 
     /// The frame of each page in memory, by the address of the page.
-    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::map_post(self, r)))]
+    #[cfg_attr(feature = "verify", verus_spec(r => ensures proof::map_post(self, r), proof::map_shows(self, r)))]
     pub(super) fn map(&self) -> &AddrMap<u32> {
+        #[cfg(feature = "verify")]
+        proof!(proof::shown(self));
         &self.map
     }
 
@@ -156,11 +158,13 @@ impl<B: IoBuf> Cache<B> {
 
     /// Take a page that came from the device into memory: count the install, make room under `limit`, and add the
     /// frame. The frame gets the number of the install.
-    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::next_install_pre(*old(self)) ensures proof::next_install_post(*old(self), *final(self), r)))]
+    #[cfg_attr(feature = "verify", verus_spec(requires proof::admit_pre(*old(self), frame) ensures proof::admit_post(*old(self), *final(self), frame)))]
     pub(super) fn admit(&mut self, limit: usize, mut frame: Frame<B>) {
         self.installs += 1;
         frame.installed = Some(self.installs);
         self.make_room(limit);
+        #[cfg(feature = "verify")]
+        proof!(proof::none_came(*old(self), *self));
         self.add_frame(frame);
     }
 
