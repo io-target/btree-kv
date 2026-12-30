@@ -66,7 +66,7 @@ in the one module that hands buffers to the kernel.
 
 | Rule | |
 |---|---|
-| On-disk format | Has its own version. Each release names it in the [changelog]: 0.1 writes and reads format 2 |
+| On-disk format | Has its own version. Each release names it in the [changelog]: 0.1 writes and reads format 3 |
 | A new format | Is a breaking release (0.x to 0.(x+1) before 1.0). `Store::open` refuses a store of another format |
 | Rust | 1.88 or newer. A minor release may raise it |
 

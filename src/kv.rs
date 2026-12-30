@@ -235,9 +235,9 @@ const TICK: Duration = Duration::from_millis(10);
 
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_MAGIC: u32 = 0x564b_5442; // "BTKV"
-/// Version 2: feature words, the place of the log and the tree, a copy in block 1. Version 1 is not read.
+/// Version 3: a copy of each root slot in the last two pages of the tree. Older versions are not read.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
-const SB_VERSION: u32 = 2;
+const SB_VERSION: u32 = 3;
 /// Bytes of the superblock that this code writes; a later one may be longer, and says so in `header_len`.
 #[cfg_attr(feature = "verify", vstd::prelude::verus_spec)]
 const SB_LEN: usize = 128;
@@ -574,9 +574,10 @@ impl<D: Device + Clone> Store<D> {
     ///
     /// `replay` is called for each record that is applied again, in LSN order, with the payload its batch carried.
     ///
-    /// If the root slot of the newest checkpoint is damaged, the checkpoint before it is used, as long as the log still
-    /// has every record after it. If not, this is [`Error::Corrupt`]. So are two valid root slots whose checkpoint
-    /// numbers do not follow each other.
+    /// Each root slot is on the device twice, and one good copy is enough. If both copies of the newest one are damaged,
+    /// the checkpoint before it is used, as long as the log still has every record after it. If not, this is
+    /// [`Error::Corrupt`]. So are two valid root slots whose checkpoint
+    /// numbers do not follow each other, unless a page of the older one is damaged.
     ///
     /// First the device ends the requests of calls that were dropped ([`Device::quiesce`]), such as a `commit` of a
     /// store on it before: such a write must not land on what this store writes later. Only `dev` itself knows its
@@ -584,8 +585,9 @@ impl<D: Device + Clone> Store<D> {
     /// for the writes of another process, also not of one that was just killed.
     ///
     /// Then the device is synced, before the first read, so a power loss cannot take away what `open` found. An error of
-    /// either step is returned as [`Error::Io`]. The only write is the last step, and rare: it clears a unit of the log
-    /// that the log had no room for.
+    /// either step is returned as [`Error::Io`]. The only writes are the last steps, and rare: a root slot that is good
+    /// in one of its two pages only is written to the other one again, and a unit of the log that the log had no room
+    /// for is cleared. An error of these is returned too, except that of the write to a root slot: its other page is good.
     pub async fn open(dev: D, cfg: Config, mut replay: impl FnMut(Lsn, &[u8])) -> Result<Self> {
         cfg.check()?;
         let bs = dev.geometry().block_size as usize;
@@ -640,9 +642,9 @@ impl<D: Device + Clone> Store<D> {
             }
         };
         let wal = Wal::open(log_dev, cfg.id, start, keep).await?;
-        // The newest checkpoint may be the one that is damaged. It released the log that the older one needs, and new
-        // units may lie there. A crash that tore a slot released nothing.
-        if tree.lone_slot()
+        // Both copies of the newest root slot may be damaged. That checkpoint released the log that the older one needs,
+        // and new units may lie there. A crash that tore a slot released nothing.
+        if tree.other_damaged()
             && let Some(lsn) = wal.later_unit().await?
         {
             return Err(Error::Corrupt(format!(
@@ -662,8 +664,11 @@ impl<D: Device + Clone> Store<D> {
             replay(*lsn, payload);
             tree.apply_if(ops, || true).await.map_err(in_log)?;
         }
-        // after the last check: a store that is refused is left as it was. Before the first checkpoint: it releases
-        // units, and the next open could then replay a batch that this one did not have.
+        // after the last check: a store that is refused is left as it was. Before the first commit: it can go over the
+        // log that the older root slot needs, and then one bad page more would lose the newest checkpoint.
+        tree.repair_slot().await?;
+        // Before the first checkpoint: it releases units, and the next open could then replay a batch that this one did
+        // not have.
         wal.clear_left_out().await.map_err(Error::Io)?;
         Ok(Store {
             tree,

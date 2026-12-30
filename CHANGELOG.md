@@ -6,7 +6,7 @@ Each release names the on-disk format it writes and reads, in a
 
 ## 0.1.0 (not released yet)
 
-Format: 2
+Format: 3
 
 The first release on crates.io.
 
@@ -22,10 +22,12 @@ The first release on crates.io.
 - Reads: `get`, `get_with` and `get_le_with` without a copy, and `scan`
   with a `ScanCursor` that can stop and go on.
 - Checkpoints beside commits, and recovery from the last checkpoint plus
-  the log. `open` syncs the device before it reads. If the newest
-  checkpoint is damaged and the log no longer reaches back to the one
-  before it, `open` returns `Corrupt`. It does so too if the numbers of
-  the two checkpoints do not follow each other. Back-pressure instead of
+  the log. `open` syncs the device before it reads. The page that names a
+  checkpoint is on the device twice, so one that is damaged or cannot be
+  read loses nothing, and `open` writes it again. If both copies of the
+  newest one are damaged and the log no longer reaches back to the
+  checkpoint before it, `open` returns `Corrupt`. It does so too if the numbers of the two checkpoints do not
+  follow each other and no page of the older one is damaged. Back-pressure instead of
   a `Busy` error. If the future of a checkpoint is dropped after it started
   to write, the store is poisoned; before that, the store works on.
 - Hooks: an opaque payload per batch, a replay hook at open, a

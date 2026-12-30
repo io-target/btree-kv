@@ -1282,7 +1282,6 @@ fn a_batch_that_one_open_had_no_room_for_does_not_come_back_in_the_next() {
     let cfg = Config { log_blocks: 256, ..CFG };
     let d = dev(23);
     let log = Layout::of(d.geometry(), cfg).unwrap().log.0;
-    let slot = Layout::of(d.geometry(), cfg).unwrap().tree.0;
     let read = |block| {
         let (r, b) = block_on(d.read_at(block, d.alloc(512)));
         r.unwrap();
@@ -1308,8 +1307,7 @@ fn a_batch_that_one_open_had_no_room_for_does_not_come_back_in_the_next() {
     assert_eq!(read(log + 240)[..2], [old[0], 0], "the last block holds one byte");
     block_on(d.write_at(log + 240, old)).0.unwrap();
     drop(s);
-    // the newest root slot is damaged
-    d.flip_byte(slot, 50);
+    damage_slot(&d, cfg, true);
 
     let open = || block_on(Store::open(d.clone(), cfg, |_, _| {})).unwrap();
     let s = open();
@@ -1345,10 +1343,10 @@ fn a_feature_bit_decides_whether_a_store_opens() {
     });
     open(&d);
     // another version, or another checksum, is refused, also when the copy is good: block 0 is whole and says so
-    edit_superblock(&d, 0, |b| b[8] = 3);
+    edit_superblock(&d, 0, |b| b[8] = 9);
     let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
     assert!(matches!(r, Err(Error::NotAStore(_))));
-    edit_superblock(&d, 0, |b| (b[8], b[80]) = (2, 2));
+    edit_superblock(&d, 0, |b| (b[8], b[80]) = (SB_VERSION as u8, 2));
     let r = block_on(Store::open(d.clone(), CFG, |_, _| {}));
     assert!(matches!(r, Err(Error::NotAStore(_))));
 }
@@ -1518,6 +1516,8 @@ struct Cached {
     unsynced: RefCell<Vec<(u64, Vec<u8>)>>,
     /// The process dies in the sync after this many more.
     syncs_left: Cell<u64>,
+    /// A block that takes no write.
+    bad: Cell<Option<u64>>,
 }
 
 impl Cached {
@@ -1528,6 +1528,7 @@ impl Cached {
             cache,
             unsynced: RefCell::default(),
             syncs_left: Cell::new(u64::MAX),
+            bad: Cell::new(None),
         })
     }
 
@@ -1562,6 +1563,9 @@ impl Device for Cached {
     }
 
     async fn write_at(&self, block: u64, buf: Vec<u8>) -> IoResult<Vec<u8>> {
+        if self.bad.get() == Some(block) {
+            return (Err(crate::io::Error::Io("bad sector".into())), buf);
+        }
         self.unsynced.borrow_mut().push((block, buf.clone()));
         self.cache.write_at(block, buf).await
     }
@@ -1620,11 +1624,57 @@ fn a_checkpoint_that_open_found_in_the_cache_survives_a_power_loss() {
     d.syncs_left.set(0);
     assert!(block_on(s.checkpoint()).is_err());
     drop(s);
-    // the power loss takes the oldest write: without a sync in `open`, that is the root slot
-    let s = open(&d.power_loss(1));
+    // the power loss takes the two oldest writes: without a sync in `open`, those are the root slot and its copy
+    let s = open(&d.power_loss(2));
     assert_eq!(s.last_lsn(), 2);
     assert_eq!(block_on(s.check()), Ok(100));
     assert_eq!(block_on(s.get(&key(0))).unwrap().as_deref(), Some(&[2; 100][..]));
+}
+
+#[test]
+fn a_root_slot_that_open_repaired_survives_a_power_loss() {
+    // the copy is damaged, or it is whole and of another checkpoint with the same number
+    for damaged in [true, false] {
+        let d = Cached::new(28);
+        drop(block_on(Store::create(d.clone(), CFG)).unwrap());
+        // the newest checkpoint of a new store is number 2, in page 0
+        let [slot, copy] = slot_blocks(&d, CFG, 0);
+        let mut b = block_on(d.read_at(slot_blocks(&d, CFG, 1)[0], d.alloc(CFG.page_size))).1;
+        b[16..24].copy_from_slice(&2u64.to_le_bytes());
+        let crc = crate::io::crc32c(0, &b[4..]);
+        b[..4].copy_from_slice(&(crc ^ u32::from(damaged)).to_le_bytes());
+        block_on(d.write_at(copy, b.clone())).0.unwrap();
+        // the first sync is the one before the reads, the second one that of the repair
+        d.syncs_left.set(1);
+        assert!(matches!(
+            block_on(Store::open(d.clone(), CFG, |_, _| {})),
+            Err(Error::Io(_))
+        ));
+        block_on(d.write_at(copy, b)).0.unwrap();
+        drop(d.open());
+        let after = d.power_loss(usize::MAX);
+        let read = |at| block_on(after.read_at(at, d.alloc(CFG.page_size))).1;
+        assert_eq!(read(copy), read(slot));
+    }
+}
+
+/// Both pairs need a repair, and one of the two writes fails: the other one is synced all the same.
+#[test]
+fn a_repair_of_a_root_slot_is_synced_if_that_of_the_other_one_fails() {
+    for bad in [0, 1] {
+        let d = Cached::new(28);
+        drop(block_on(Store::create(d.clone(), CFG)).unwrap());
+        let copies = [0, 1].map(|slot| slot_blocks(&d, CFG, slot)[1]);
+        for at in copies {
+            block_on(d.write_at(at, vec![0; CFG.page_size])).0.unwrap();
+        }
+        d.bad.set(Some(copies[bad]));
+        drop(d.open());
+        let after = d.power_loss(usize::MAX);
+        let read = |at| block_on(after.read_at(at, d.alloc(CFG.page_size))).1;
+        let [slot, copy] = slot_blocks(&d, CFG, 1 - bad as u64);
+        assert!(read(copy) == read(slot), "the repair is durable");
+    }
 }
 
 #[test]
@@ -1806,16 +1856,24 @@ fn numbered(d: &Dev, cfg: Config, checkpoints: &[u64], total: u64, large: u64) {
     assert_eq!(s.checkpointed_lsn(), *checkpoints.last().unwrap());
 }
 
-/// Damage the root slot of the newest checkpoint, or the one of the checkpoint before it.
+/// The first block of the root slot in page `slot` (0 or 1) of the tree, and that of its copy.
+fn slot_blocks(d: &impl Device, cfg: Config, slot: u64) -> [u64; 2] {
+    let (at, blocks) = Layout::of(d.geometry(), cfg).unwrap().tree;
+    let page = cfg.page_size as u64 / 512;
+    [slot, blocks / page - 2 + slot].map(|p| at + p * page)
+}
+
+/// Damage the root slot of the newest checkpoint, or the one of the checkpoint before it: both copies.
 fn damage_slot(d: &Dev, cfg: Config, newest: bool) {
-    let tree = Layout::of(d.geometry(), cfg).unwrap().tree.0;
-    let slots = [tree, tree + cfg.page_size as u64 / 512];
-    let seq = slots.map(|at| {
+    let slots = [0, 1].map(|slot| slot_blocks(d, cfg, slot));
+    let seq = slots.map(|[at, _]| {
         let (r, b) = block_on(d.read_at(at, d.alloc(512)));
         r.unwrap();
         u64_at(&b, 16)
     });
-    d.flip_byte(slots[usize::from((seq[1] > seq[0]) == newest)], 50);
+    for at in slots[usize::from((seq[1] > seq[0]) == newest)] {
+        d.flip_byte(at, 50);
+    }
 }
 
 /// Give the root slot in `page` (0 or 1) of the tree another checkpoint number, and a checksum that fits.
@@ -1937,4 +1995,223 @@ fn units_of_an_older_store_with_the_same_id_do_not_make_a_damaged_slot_an_error(
     damage_slot(&d, SMALL_LOG, true);
     let s = block_on(Store::open(d, SMALL_LOG, |_, _| {})).unwrap();
     assert_eq!((s.checkpointed_lsn(), s.last_lsn()), (2, 6));
+}
+
+/// Commits until the log wrapped more than once, with a checkpoint now and then. Whatever one page of the root slots is
+/// damaged, `open` has the latest checkpoint and every commit. It repairs that page, so the other one can go bad next.
+#[test]
+fn one_damaged_page_of_a_root_slot_loses_nothing_after_the_log_wrapped() {
+    let d = dev(29);
+    let s = block_on(Store::create(d.clone(), SMALL_LOG)).unwrap();
+    for n in 1..=600 {
+        let mut b = s.batch(&[]);
+        b.put(&key(n), &[n as u8; 600]);
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+        if n % 100 == 0 {
+            block_on(s.checkpoint()).unwrap();
+        }
+        if n % 7 != 0 {
+            continue;
+        }
+        for [a, b] in [0, 1].map(|slot| slot_blocks(&d, SMALL_LOG, slot)) {
+            for pages in [[a, b], [b, a]] {
+                let copy = Rc::new(d.restart());
+                for at in pages {
+                    copy.flip_byte(at, 50);
+                    let found = block_on(Store::open(copy.clone(), SMALL_LOG, |_, _| {})).unwrap();
+                    assert_eq!(
+                        (found.checkpointed_lsn(), found.last_lsn()),
+                        (s.checkpointed_lsn(), n),
+                        "block {at}"
+                    );
+                    assert_eq!(block_on(found.check()), Ok(n as usize));
+                }
+            }
+        }
+    }
+}
+
+/// A crash between the two writes of a root slot leaves an old copy beside the new one. `open` writes it again.
+#[test]
+fn a_root_slot_written_only_once_is_repaired_and_no_commit_is_lost_without_an_error() {
+    let read = |d: &Dev, at| {
+        let (r, b) = block_on(d.read_at(at, d.alloc(SMALL_LOG.page_size)));
+        r.unwrap();
+        b
+    };
+    let open = |d: &Dev| block_on(Store::open(d.clone(), SMALL_LOG, |_, _| {}));
+    // checkpoint 3 (batch 30) is in page 1, the next one in page 0, and so on: the one after batch 90 goes to `slot`
+    for (checkpoints, slot) in [(&[30, 60][..], 1), (&[30, 45, 60], 0)] {
+        for left in [0, 1] {
+            let d = dev(29);
+            numbered(&d, SMALL_LOG, checkpoints, 90, u64::MAX);
+            let at = slot_blocks(&d, SMALL_LOG, slot);
+            let old = read(&d, at[left]);
+            let s = open(&d).unwrap();
+            block_on(s.checkpoint()).unwrap();
+            drop(s);
+            assert_ne!(read(&d, at[left]), old, "the checkpoint is in this slot");
+            block_on(d.write_at(at[left], old.clone())).0.unwrap();
+            let s = open(&d).unwrap();
+            assert_eq!((s.checkpointed_lsn(), s.last_lsn()), (90, 90), "the new copy counts");
+            assert_eq!(read(&d, at[0]), read(&d, at[1]), "the old page is written again");
+            for n in 91..=200 {
+                let mut b = s.batch(&[]);
+                b.put(&key(n), &[n as u8; 600]);
+                assert_eq!(block_on(s.commit(b)), Ok(n));
+            }
+            // now the log that the checkpoint before needs is gone, and either page is enough
+            for page in at {
+                let bad = Rc::new(d.restart());
+                bad.flip_byte(page, 50);
+                let found = open(&bad).unwrap();
+                assert_eq!((found.checkpointed_lsn(), found.last_lsn()), (90, 200));
+            }
+            // had the page stayed old, and the one new copy is damaged
+            block_on(d.write_at(at[left], old)).0.unwrap();
+            let bad = Rc::new(d.restart());
+            bad.flip_byte(at[1 - left], 50);
+            let before = at.map(|page| read(&bad, page));
+            assert!(matches!(open(&bad), Err(Error::Corrupt(_))));
+            assert_eq!(
+                at.map(|page| read(&bad, page)),
+                before,
+                "a refused store stays as it was"
+            );
+        }
+    }
+}
+
+/// A device on which some blocks cannot be read, and some cannot be written.
+struct BadBlocks {
+    dev: Dev,
+    read: Vec<u64>,
+    write: Vec<u64>,
+}
+
+impl Device for BadBlocks {
+    type Buf = Vec<u8>;
+
+    fn geometry(&self) -> crate::io::Geometry {
+        self.dev.geometry()
+    }
+
+    fn alloc(&self, len: usize) -> Vec<u8> {
+        self.dev.alloc(len)
+    }
+
+    async fn read_at(&self, block: u64, buf: Vec<u8>) -> crate::io::IoResult<Vec<u8>> {
+        if self.read.contains(&block) {
+            return (Err(crate::io::Error::Io("bad sector".into())), buf);
+        }
+        self.dev.read_at(block, buf).await
+    }
+
+    async fn write_at(&self, block: u64, buf: Vec<u8>) -> crate::io::IoResult<Vec<u8>> {
+        if self.write.contains(&block) {
+            return (Err(crate::io::Error::Io("bad sector".into())), buf);
+        }
+        self.dev.write_at(block, buf).await
+    }
+
+    async fn sync(&self) -> crate::io::Result<()> {
+        self.dev.sync().await
+    }
+}
+
+#[test]
+fn a_root_slot_that_cannot_be_read_is_read_from_its_copy() {
+    let d = dev(29);
+    numbered(&d, SMALL_LOG, &[60, 100], 200, u64::MAX);
+    let open = |blocks: &[u64]| {
+        let bad = BadBlocks {
+            dev: d.clone(),
+            read: blocks.to_vec(),
+            write: blocks.to_vec(),
+        };
+        block_on(Store::open(Rc::new(bad), SMALL_LOG, |_, _| {})).map(|s| (s.checkpointed_lsn(), s.last_lsn()))
+    };
+    for slot in [0, 1] {
+        let at = slot_blocks(&d, SMALL_LOG, slot);
+        assert_eq!(open(&at[..1]), Ok((100, 200)));
+        assert_eq!(open(&at[1..]), Ok((100, 200)));
+        // the read may work the next time: this is not taken for damage
+        assert!(matches!(open(&at), Err(Error::Io(_))));
+    }
+}
+
+/// Batch `n` of 600 bytes, for each `n`.
+fn commit_all(s: &Store<Rc<BadBlocks>>, batches: std::ops::RangeInclusive<u64>) {
+    for n in batches {
+        let mut b = s.batch(&[]);
+        b.put(&key(n), &[n as u8; 600]);
+        assert_eq!(block_on(s.commit(b)), Ok(n));
+    }
+}
+
+/// A store with 90 batches, whose last checkpoint is of batch 90 and only in page `1 - left` of root slot `slot`: a crash
+/// came between the two writes. Also the two pages.
+fn slot_written_once(slot: u64, left: usize) -> (Dev, [u64; 2]) {
+    let d = dev(29);
+    let checkpoints: &[u64] = if slot == 1 { &[30, 60] } else { &[30, 45, 60] };
+    numbered(&d, SMALL_LOG, checkpoints, 90, u64::MAX);
+    let at = slot_blocks(&d, SMALL_LOG, slot);
+    let old = block_on(d.read_at(at[left], d.alloc(SMALL_LOG.page_size))).1;
+    let s = block_on(Store::open(d.clone(), SMALL_LOG, |_, _| {})).unwrap();
+    block_on(s.checkpoint()).unwrap();
+    drop(s);
+    block_on(d.write_at(at[left], old)).0.unwrap();
+    (d, at)
+}
+
+/// The repair cannot write, so a slot from before the older one stays. Then the older one is damaged.
+#[test]
+fn a_slot_that_a_failed_repair_left_does_not_make_a_whole_newer_slot_an_error() {
+    for (slot, left) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let (d, at) = slot_written_once(slot, left);
+        let bad = BadBlocks {
+            dev: d.clone(),
+            read: vec![],
+            write: vec![at[left]],
+        };
+        let s = block_on(Store::open(Rc::new(bad), SMALL_LOG, |_, _| {})).unwrap();
+        commit_all(&s, 91..=100);
+        block_on(s.checkpoint()).unwrap();
+        commit_all(&s, 101..=200);
+        drop(s);
+        d.flip_byte(at[1 - left], 50);
+        // the first `open` must not write what the second one refuses
+        for _ in 0..2 {
+            let s = block_on(Store::open(d.clone(), SMALL_LOG, |_, _| {})).unwrap();
+            assert_eq!((s.checkpointed_lsn(), s.last_lsn()), (100, 200));
+            assert_eq!(block_on(s.check()), Ok(200));
+        }
+        // had only the read failed, a later checkpoint than the one taken could be there, and come back
+        let page = block_on(d.read_at(at[1 - left], d.alloc(SMALL_LOG.page_size))).1;
+        assert_eq!(page, vec![0; SMALL_LOG.page_size]);
+    }
+}
+
+/// One bad read hides a checkpoint that a crash left on one page, so the next one gets the same number. A crash comes
+/// between the two writes of that one, too.
+#[test]
+fn two_checkpoints_with_the_same_number_are_never_in_one_root_slot() {
+    for (slot, left) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let (d, at) = slot_written_once(slot, left);
+        let bad = BadBlocks {
+            dev: d.clone(),
+            read: vec![at[1 - left]],
+            write: vec![],
+        };
+        let s = block_on(Store::open(Rc::new(bad), SMALL_LOG, |_, _| {})).unwrap();
+        assert_eq!(s.checkpointed_lsn(), 60, "the checkpoint before");
+        commit_all(&s, 91..=100);
+        let before = block_on(d.read_at(at[1 - left], d.alloc(SMALL_LOG.page_size))).1;
+        block_on(s.checkpoint()).unwrap();
+        drop(s);
+        block_on(d.write_at(at[1 - left], before)).0.unwrap();
+        let s = block_on(Store::open(d.clone(), SMALL_LOG, |_, _| {})).unwrap();
+        assert_eq!((s.checkpointed_lsn(), s.last_lsn()), (100, 100));
+        assert_eq!(block_on(s.check()), Ok(100));
+    }
 }
