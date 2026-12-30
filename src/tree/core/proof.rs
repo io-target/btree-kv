@@ -1,5 +1,5 @@
-//! What Verus proves about the steps of the tree: so far, that it reads [`Core`] at all, and the small
-//! functions on its plain numbers.
+//! What Verus proves about the steps of the tree: so far, that a page from the device enters the cache only after it was
+//! checked, and the small functions on the plain numbers of [`Core`].
 //! Only the feature `verify` compiles this file, and only `cargo verus verify --features verify` reads the contracts:
 //! a plain build erases them.
 
@@ -14,8 +14,12 @@ use crate::tree::Result;
 use crate::tree::{
     alloc::proof as alloc,
     meta::{BITS_HDR, DIR_ENTRY},
-    page::proof::{max_entry_pre, max_key_of},
+    page::proof::{crc_in, is_leaf_of, level_of, lsn_of, max_entry_pre, max_key_of, sealed_at, valid_page},
     page::{HDR, MAX_PAGE, MIN_PAGE},
+};
+#[cfg(verus_only)]
+use {
+    super::cache::proof as cache, crate::io::buf, crate::tree::trusted::addr_hasher_is_valid, vstd::std_specs::hash::*,
 };
 
 verus! {
@@ -33,13 +37,25 @@ pub struct ExBase(Base);
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExPageState(super::PageState);
 
-// The other types in a field of `Core` are opaque so far: `external_body` hides their fields from Verus, so no
-// contract can speak of them, and nothing is trusted. A proof that needs a field opens the type first.
 #[verifier::external_type_specification]
-#[verifier::external_body]
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExChain(Chain);
 
+#[verifier::external_type_specification]
+#[expect(dead_code, reason = "only Verus reads it")]
+pub struct ExWant(super::Want);
+
+#[verifier::external_type_specification]
+#[expect(dead_code, reason = "only Verus reads it")]
+pub struct ExFrozen(super::Frozen);
+
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(B)]
+#[expect(dead_code, reason = "only Verus reads it")]
+pub struct ExCkpt<B>(Ckpt<B>);
+
+// The other types in a field of `Core` are opaque so far: `external_body` hides their fields from Verus, so no
+// contract can speak of them, and nothing is trusted. A proof that needs a field opens the type first.
 #[verifier::external_type_specification]
 #[verifier::external_body]
 #[expect(dead_code, reason = "only Verus reads it")]
@@ -54,12 +70,6 @@ pub struct ExDeltaPage(DeltaPage);
 #[verifier::external_body]
 #[expect(dead_code, reason = "only Verus reads it")]
 pub struct ExHop(Hop);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(B)]
-#[expect(dead_code, reason = "only Verus reads it")]
-pub struct ExCkpt<B>(Ckpt<B>);
 
 // Two types of `std` that `vstd` does not declare: the hasher of the maps by address, and the cell of `referenced`.
 #[verifier::external_type_specification]
@@ -228,6 +238,101 @@ pub open(super) spec fn thin_post<D: Device>(c: &Core<D>, r: usize) -> bool {
 /// The most whole entries that the room of a page holds, in bytes. At least one: the callers divide by it.
 pub open(super) spec fn dir_page_post<D: Device>(c: &Core<D>, r: usize) -> bool {
     r == (c.psz - BITS_HDR) / DIR_ENTRY as int * DIR_ENTRY && r >= DIR_ENTRY
+}
+
+// ---------------------------------------------------------------- install
+
+/// `vstd` lets a function look up an address in a map or a set by address.
+pub open(super) spec fn by_address() -> bool {
+    borrowed_key_hashing_matches::<u64, u64>()
+}
+
+pub open(super) spec fn no_tree_pre<D: Device>(c: &Core<D>) -> bool {
+    bitmap_ok(c) && by_address()
+}
+
+/// What `install` needs.
+#[verifier::prophetic]
+pub open(super) spec fn install_pre<D: Device>(c: Core<D>) -> bool {
+    &&& cache::inv(&c.cache) && cache::room(c.cache)
+    &&& bitmap_ok(&c)
+    &&& chains_found(&c)
+    &&& buf::kept::<D::Buf>()
+}
+
+/// A lookup in the map of the delta chains finds nothing at an address that it does not have.
+pub open(super) spec fn chains_found<D: Device>(c: &Core<D>) -> bool {
+    forall|k: &u64, r: Option<&Vec<Chain>>| #[trigger] hash_map_get_ensures(&c.chains, k, r) && r is Some ==> c.chains@.contains_key(*k)
+}
+
+/// `chains_found` is true of every map that `vstd` can speak of.
+proof fn a_chain_is_found<D: Device>(c: &Core<D>)
+    requires
+        hash_map_wf(&c.chains),
+    ensures
+        chains_found(c),
+{
+    broadcast use group_hash_axioms;
+    addr_hasher_is_valid();
+    assert forall|k: &u64, r: Option<&Vec<Chain>>| #[trigger] hash_map_get_ensures(&c.chains, k, r) && r is Some implies c.chains@.contains_key(*k) by {
+        lemma_hash_map_get_ensures_if_obeys_concrete_eq(&c.chains, k, r);
+    }
+}
+
+/// `arrives` accepts the bytes `p` as the page that `want` names.
+pub open(super) spec fn accepted(p: Seq<u8>, psz: usize, want: super::Want) -> bool {
+    &&& p.len() == psz && valid_page(p)
+    &&& sealed_at(p, want.child.addr) && crc_in(p) == want.child.crc && level_of(p) == want.level
+}
+
+/// What the buffer `b` in the frame has to do with the buffer `buf` that was checked. It is the same one, unchanged, if
+/// the tree has no delta chain at the address; only a leaf has one. In any case it holds a valid page of the same size,
+/// and at level 0 a leaf.
+pub open(super) spec fn kept_page<D: Device>(c: Core<D>, want: super::Want, buf: D::Buf, b: D::Buf) -> bool {
+    &&& valid_page(buf::bytes(&b)) && buf::bytes(&b).len() == c.psz
+    &&& want.level == 0 ==> is_leaf_of(buf::bytes(&b))
+    &&& want.level != 0 || !c.chains@.contains_key(want.child.addr) ==> b == buf
+}
+
+/// The contract of `install`.
+pub open(super) spec fn install_post<D: Device>(old: Core<D>, now: Core<D>, want: super::Want, buf: D::Buf, r: Result<()>) -> bool {
+    let addr = want.child.addr;
+    match r {
+        Ok(()) => {
+            &&& cache::inv(&now.cache)
+            &&& now.cache == old.cache || {
+                &&& accepted(buf::bytes(&buf), old.psz, want)
+                &&& !cache::cached(&old.cache, addr) && cache::cached(&now.cache, addr)
+                &&& cache::page_of(&now.cache, addr).addr == addr
+                &&& cache::page_of(&now.cache, addr).base == Some(Base { at: want.child, checkpoint: lsn_of(buf::bytes(&buf)) })
+                &&& cache::page_of(&now.cache, addr).buf matches Some(b) && kept_page(old, want, buf, b)
+                &&& forall|a: u64| a != addr && #[trigger] cache::cached(&now.cache, a) ==> cache::cached(&old.cache, a) && cache::page_of(&now.cache, a) == cache::page_of(&old.cache, a)
+            }
+        },
+        Err(_) => now.cache == old.cache,
+    }
+}
+
+/// The loop of `install` over the entries of a chain: the buffer holds a valid leaf of `psz` bytes.
+pub open(super) spec fn applying<B: crate::io::IoBuf>(b: B, psz: usize) -> bool {
+    valid_page(buf::bytes(&b)) && is_leaf_of(buf::bytes(&b)) && buf::bytes(&b).len() == psz
+}
+
+// Uses the contract of `install`, for every device: its buffer type keeps the rule of `IoBuf`, which is trusted. If
+// `install` or `no_tree_page` loses its attribute line, Verus refuses this.
+#[expect(dead_code, reason = "only Verus reads it")]
+fn install_keeps_its_contract<D: Device>(c: &mut Core<D>, want: super::Want, b: D::Buf, limit: usize) -> (r: Result<()>)
+    requires
+        cache::inv(&old(c).cache),
+        cache::room(old(c).cache),
+        bitmap_ok(old(c)),
+        hash_map_wf(&old(c).chains),
+    ensures
+        install_post(*old(c), *final(c), want, b, r),
+{
+    proof!(buf::io_buf_keeps_its_bytes::<D::Buf>());
+    proof!(a_chain_is_found(c));
+    c.install(want, b, limit)
 }
 
 // Uses each contract. Without these calls Verus would say nothing if a function lost its attribute line: it would only

@@ -791,6 +791,7 @@ impl<D: Device> Core<D> {
     /// running checkpoint or the next one is durable. Or the store uses it for itself: a root slot, a delta page, or a
     /// page of the bitmap, of the change lists or of the delta directory. All but the slots get their address before
     /// they are written, and until then the device still holds what was there before: maybe an old page of the tree.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(requires proof::no_tree_pre(self)))]
     fn no_tree_page(&self, addr: u64) -> bool {
         !self.alloc.is_set(addr)
             || self.retired.contains(&addr)
@@ -801,6 +802,7 @@ impl<D: Device> Core<D> {
     }
 
     /// Take a page read from the device into memory, after checking it against what its parent says about it.
+    #[cfg_attr(feature = "verify", vstd::prelude::verus_spec(r => requires proof::install_pre(*vstd::prelude::old(self)) ensures proof::install_post(*vstd::prelude::old(self), *final(self), want, buf, r)))]
     pub fn install(&mut self, want: Want, mut buf: D::Buf, limit: usize) -> Result<()> {
         let addr = want.child.addr;
         if self.cache.map().contains_key(&addr) {
@@ -826,6 +828,7 @@ impl<D: Device> Core<D> {
             if want.level != 0 {
                 return Err(bad("a delta chain names a page that is not a leaf"));
             }
+            #[cfg_attr(verus_only, verifier::loop_isolation(false), vstd::prelude::verus_spec(invariant proof::applying(buf, self.psz)))]
             for (changes, _) in &chain.entries {
                 delta::apply(buf.as_mut(), changes).map_err(bad)?;
             }
