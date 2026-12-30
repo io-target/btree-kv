@@ -6,6 +6,8 @@
 //! | A function | The word `fn` and a name, at any depth |
 //! | Its contract line | `#[cfg_attr(feature = "verify", verus_spec(...))]` among its attributes. A bare `verus_spec` states no contract |
 //! | Its mark `external` | `verus_verify(external)` or `verifier::external`, also `external_body`, among its attributes. `external_derive` and `external_type_specification` are about types |
+//! | What it belongs to | The `impl` or `trait` around it, by indentation |
+//! | Its lines of code | From its `fn` to the first line that is indented no deeper and ends with `}` or `;`. Blank lines, comments, contracts and proofs do not count |
 //! | Test code | The item under `#[cfg(test)]`: it ends before the next line with the same indentation that begins something |
 
 /// The files that are proved whole. A module in a file of its own needs its own entry.
@@ -95,7 +97,13 @@ pub enum State {
 pub struct Function {
     pub line: usize,
     pub name: String,
+    /// The type or trait it belongs to.
+    pub owner: Option<String>,
+    /// Its lines of code.
+    pub lines: usize,
     pub state: State,
+    /// Its contract has an `ensures`: it says something about the result.
+    pub ensures: bool,
     /// Has the mark `external`, in whatever state: with `external_body`, Verus believes a contract and proves nothing.
     pub external: bool,
 }
@@ -105,12 +113,15 @@ pub fn functions(file: &str, text: &str) -> Vec<Function> {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = Vec::new();
     let mut contract = false;
+    let mut ensures = false;
     let mut external = false;
+    // the `impl` and `trait` blocks around the line, with their indentation
+    let mut owners: Vec<(usize, String)> = Vec::new();
     // inside test code: the indentation of its `#[cfg(test)]`, and whether the item under it has begun
     let mut test: Option<(usize, bool)> = None;
-    for (n, line) in text.lines().enumerate() {
-        let indent = line.len() - line.trim_start().len();
-        let code = line.split("//").next().unwrap().trim();
+    let all: Vec<&str> = text.lines().collect();
+    for (n, line) in all.iter().enumerate() {
+        let (indent, code) = split(line);
         if code.is_empty() {
             continue;
         }
@@ -123,11 +134,15 @@ pub fn functions(file: &str, text: &str) -> Vec<Function> {
             }
             test = None;
         }
+        owners.retain(|&(at, _)| at < indent);
+        owners.extend(owner(code).map(|name| (indent, name)));
         if code == "#[cfg(test)]" {
             test = Some((indent, false));
-            (contract, external) = (false, false);
+            (contract, ensures, external) = (false, false, false);
         } else if code.starts_with("#[") {
-            contract |= code.starts_with(r#"#[cfg_attr(feature = "verify", "#) && code.contains("verus_spec(");
+            let spec = code.starts_with(r#"#[cfg_attr(feature = "verify", "#) && code.contains("verus_spec(");
+            contract |= spec;
+            ensures |= spec && code.split(|c| !ident(c)).any(|word| word == "ensures");
             let has = |names: [&str; 2]| code.split(|c| !ident(c)).any(|word| names.contains(&word));
             external |= has(["verus_verify", "verifier"]) && has(["external", "external_body"]);
         } else {
@@ -151,12 +166,73 @@ pub fn functions(file: &str, text: &str) -> Vec<Function> {
                 out.push(Function {
                     line: n + 1,
                     name,
+                    owner: owners.last().map(|(_, name)| name.clone()),
+                    lines: lines_of_code(&all[n..]),
                     state,
+                    ensures,
                     external,
                 });
             }
-            (contract, external) = (false, false);
+            (contract, ensures, external) = (false, false, false);
         }
     }
     out
+}
+
+/// The indentation of a line, and its code without a comment.
+fn split(line: &str) -> (usize, &str) {
+    let code = line.split("//").next().unwrap().trim();
+    (line.len() - line.trim_start().len(), code)
+}
+
+/// The type of an `impl`, or the name of a `trait`, that begins with this line.
+fn owner(code: &str) -> Option<String> {
+    if !code.ends_with('{') {
+        return None;
+    }
+    let code = code.strip_prefix("unsafe ").unwrap_or(code);
+    if let Some(head) = code.strip_prefix("impl").filter(|head| head.starts_with([' ', '<'])) {
+        let mut depth = 0;
+        let no_generics: String = head
+            .chars()
+            .filter(|c| {
+                depth += i32::from(*c == '<');
+                let outside = depth == 0;
+                depth -= i32::from(*c == '>');
+                outside
+            })
+            .collect();
+        let of = no_generics.rsplit(" for ").next()?.split_whitespace().next()?;
+        return of.rsplit("::").next().map(str::to_string);
+    }
+    let (before, name) = code.split_once("trait ")?;
+    let name = name.split(|c: char| !c.is_alphanumeric() && c != '_').next()?;
+    (before.is_empty() || before.starts_with("pub")).then(|| name.to_string())
+}
+
+/// The lines of code of the function that begins with the first of `lines`.
+fn lines_of_code(lines: &[&str]) -> usize {
+    let at = split(lines[0]).0;
+    let mut n = 0;
+    let mut proof = false; // inside a statement that only Verus sees
+    for (indent, code) in lines
+        .iter()
+        .map(|line| split(line))
+        .filter(|(_, code)| !code.is_empty())
+    {
+        if proof {
+            proof = !code.ends_with(';');
+        } else if code == r#"#[cfg(feature = "verify")]"# {
+            proof = true;
+        } else if !["#[cfg_attr(feature = \"verify\",", "#[cfg_attr(verus_only,"]
+            .iter()
+            .any(|a| code.starts_with(a))
+        {
+            n += 1;
+            if indent <= at && code.ends_with(['}', ';']) {
+                break;
+            }
+        }
+    }
+    n
 }
