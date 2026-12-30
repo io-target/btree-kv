@@ -110,13 +110,6 @@ impl<B: IoBuf> Cache<B> {
         proof!(proof::moved(*old(self), *self, f, new));
     }
 
-    /// Count an install, and return its number.
-    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::next_install_pre(*old(self)) ensures proof::next_install_post(*old(self), *final(self), r)))]
-    pub(super) fn next_install(&mut self) -> u64 {
-        self.installs += 1;
-        self.installs
-    }
-
     #[cfg_attr(feature = "verify", verus_spec(r => requires proof::holds_page(self, f) ensures proof::frame_post(self, f, r)))]
     pub(super) fn frame(&self, f: u32) -> &Frame<B> {
         self.frames[f as usize].as_ref().expect("a live frame")
@@ -159,6 +152,16 @@ impl<B: IoBuf> Cache<B> {
         proof!(proof::added(*old(self), *self, frame, f));
         self.dirty += dirty as usize;
         f
+    }
+
+    /// Take a page that came from the device into memory: count the install, make room under `limit`, and add the
+    /// frame. The frame gets the number of the install.
+    #[cfg_attr(feature = "verify", verus_spec(r => requires proof::next_install_pre(*old(self)) ensures proof::next_install_post(*old(self), *final(self), r)))]
+    pub(super) fn admit(&mut self, limit: usize, mut frame: Frame<B>) {
+        self.installs += 1;
+        frame.installed = Some(self.installs);
+        self.make_room(limit);
+        self.add_frame(frame);
     }
 
     /// Set the dirty mark of frame `f`, keeping the count of dirty pages right.

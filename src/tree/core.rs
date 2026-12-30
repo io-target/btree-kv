@@ -830,21 +830,22 @@ impl<D: Device> Core<D> {
                 delta::apply(buf.as_mut(), changes).map_err(bad)?;
             }
         }
-        let installed = self.cache.next_install();
-        self.cache.make_room(limit);
-        self.cache.add_frame(Frame {
-            buf: Some(buf),
-            addr,
-            dirty: false,
-            generation: 0,
-            // a page a scan brought in is not marked as used: it leaves before the pages of point reads
-            referenced: Cell::new(!want.scan),
-            installed: Some(installed),
-            base: Some(base),
-            whole: false,
-            log: Vec::new(),
-            draft: None,
-        });
+        self.cache.admit(
+            limit,
+            Frame {
+                buf: Some(buf),
+                addr,
+                dirty: false,
+                generation: 0,
+                // a page a scan brought in is not marked as used: it leaves before the pages of point reads
+                referenced: Cell::new(!want.scan),
+                installed: None,
+                base: Some(base),
+                whole: false,
+                log: Vec::new(),
+                draft: None,
+            },
+        );
         Ok(())
     }
 
