@@ -5129,6 +5129,13 @@ does not wait. Verus can put a contract on a method only if it knows the
 type of `self`, and the traits and types in it. Now it does, and three small
 functions have the first contracts.
 
+The page cache is a type of its own, `Cache<B>` in `src/tree/core/cache.rs`:
+the frames, the map by address, the free places, the count of dirty frames
+and the clock. `Core` has it in one field and reaches it only through its
+functions. It names no `Device`. What also needs the bitmap or the running
+checkpoint stays in `Core`. `frame` and `buf` are functions of `Cache`,
+`check_entry` is one of `Core`.
+
 | Function | Proved |
 |---|---|
 | `frame(f)` | It gives the frame in place `f`, and does not panic |
@@ -5141,14 +5148,15 @@ What Verus had to be told:
 |---|---|
 | `IoBuf`, `Device` | That they exist, with `Buf`, `geometry`, `alloc` and `alloc_for_read`. The `async fn`s are left out |
 | `AsRef`, `AsMut` | The same. `std` gives them a bound that stable Rust cannot name, so `lib.rs` turns on a second nightly feature, `sized_hierarchy`, behind `cfg(verus_only)` |
-| `Core` | One attribute on the type |
+| `Core`, `Cache` | One attribute on each type |
 | `Frame`, `Base` | Their fields |
 | The other types in a field of `Core` | Only that they exist. No contract can speak of their fields. A proof that needs one opens the type first |
 
 | Part | Where |
 |---|---|
-| The type and the functions, as they ship, with one attribute line each | `src/tree/core.rs` |
-| The contracts, and the types in the fields | `src/tree/core/proof.rs` |
+| The types and the functions, as they ship, with one attribute line each | `src/tree/core.rs`, `src/tree/core/cache.rs` |
+| The contract of `check_entry`, and the types in the fields | `src/tree/core/proof.rs` |
+| The contracts of `frame` and `buf` | `src/tree/core/cache/proof.rs` |
 | The traits | `src/io/device/proof.rs` |
 | Trusted | `as_ref`, `as_mut`, `geometry`, `alloc` and `alloc_for_read` return for every input, whatever type a caller brings: Verus takes that of a declared member without a contract. Nothing is said of their results |
 
@@ -5170,7 +5178,7 @@ contract yet:
 | `check_entry`: a page has at least `MIN_PAGE` bytes | `Core::with` calls `blocks_per_page`, which refuses a smaller one |
 | `check_entry`: the two lengths add up to a `usize` | No slice of bytes is longer than `isize::MAX`. Verus does not know it |
 
-Not proved: every other function of `core.rs`, and what `buf` returns. The
+Not proved: every other function of `core.rs` and `cache.rs`, and what `buf` returns. The
 second needs a trusted contract for `as_ref` of every buffer type.
 
 Test: a wrong contract and a wrong body are refused.
