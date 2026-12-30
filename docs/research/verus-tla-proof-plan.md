@@ -244,6 +244,8 @@ Each row is a file of a few lines that I gave to `verus --edition 2024`.
 | A trait with an `async fn`, inside `verus!` | `error: Verus does not currently support 'impl Trait' types in trait definitions` |
 | The crate itself with `--no-external-by-default`, so that Verus reads everything | The same error, first at `src/io/clock.rs:15` |
 | `fn get(c: &RefCell<S>) -> u64 { c.borrow().n }` | `error: 'core::cell::RefCell' is not supported` |
+| A `fmt` of `Display` whose body is `f.write_str("..")` | `1 verified, 0 errors`: `vstd` declares `Formatter` and `write_str` (`vstd/std_specs/fmt.rs`) |
+| A `fmt` with `write!(f, ..)`, and one with `f.debug_struct(..)` | `error: 'core::fmt::impl&%12::write_fmt' is not supported`; the same for `debug_struct`, `field` and `finish_non_exhaustive`. Each `fmt` of the crate uses one of the two, but that of `Tree`, which borrows a `RefCell` |
 | A trait with an associated type, and a generic function that calls it | `3 verified, 0 errors` |
 | `struct Core<D: Dev>`, where `Dev` is outside `verus!` and has an `async fn` | `error: cannot use external trait 'Dev' as a bound without declaring the trait` |
 | The same, plus an `external_trait_specification` that names only the sync members (`type Buf`, `alloc`) and leaves the `async fn` out. A method of `Core<D>` calls `self.dev.alloc(4)` | `2 verified, 0 errors` |
