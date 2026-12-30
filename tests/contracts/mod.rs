@@ -15,6 +15,7 @@ pub const WHOLE: &[&str] = &[
     "src/tree/addr.rs",
     "src/tree/alloc.rs",
     "src/tree/batch.rs",
+    "src/tree/core/cache.rs",
     "src/tree/meta.rs",
     "src/wal/ring.rs",
 ];

@@ -1,6 +1,6 @@
-//! What Verus proves about the page cache: its invariant, and that every function that changes the cache keeps it, but
-//! the clock, which has no contract yet. `frame_mut` and `pair_mut` keep it if the caller leaves the address and the
-//! dirty mark of a frame alone. Only the feature `verify` compiles this file.
+//! What Verus proves about the page cache: its invariant, and that every function that changes the cache keeps it.
+//! `frame_mut` and `pair_mut` keep it if the caller leaves the address, the dirty mark and the install number of a
+//! frame alone. Only the feature `verify` compiles this file.
 
 use vstd::prelude::*;
 
@@ -53,8 +53,8 @@ pub open(super) spec fn count(marks: Seq<bool>) -> nat
 pub open(super) spec fn inv<B: IoBuf>(c: &Cache<B>) -> bool {
     // `vstd` can speak of the map: each entry is stored where the hash of its address says
     &&& hash_map_wf(&c.map)
-    // a frame number is a `u32`, and a count of frames a `usize`
-    &&& c.frames@.len() < u32::MAX
+    // a frame number is a `u32`, and the clock counts to twice the number of places in a `usize`
+    &&& c.frames@.len() < i32::MAX
     // the map and the frames agree
     &&& forall|addr: u64, f: u32|
         #![trigger c.map@.contains_pair(addr, f)]
@@ -67,6 +67,14 @@ pub open(super) spec fn inv<B: IoBuf>(c: &Cache<B>) -> bool {
     &&& forall|f: u32|
         #![trigger c.free_frames@.contains(f)]
         c.free_frames@.contains(f) <==> f < c.frames@.len() && c.frames@[f as int] is None
+    // the clock: the hand is at a place, and no page came in after the last install
+    &&& c.hand < c.frames@.len() || c.hand == 0
+    &&& forall|i: int| 0 <= i < c.frames@.len() ==> came(#[trigger] c.frames@[i], c.installs)
+}
+
+/// If a place holds a page with the number of an install, it is one of the first `installs`.
+pub open(super) spec fn came<B>(place: Option<Frame<B>>, installs: u64) -> bool {
+    place is Some && place.unwrap().installed is Some ==> place.unwrap().installed.unwrap() <= installs
 }
 
 /// The invariant holds, and frame `f` holds a page.
@@ -145,14 +153,14 @@ pub open(super) spec fn lent_two<B: IoBuf>(old: Cache<B>, now: Cache<B>, a: u32,
     &&& lent(old, now)
 }
 
-/// The caller of `frame_mut` left the address and the dirty mark of the frame as they were.
+/// The caller of `frame_mut` left the address, the dirty mark and the install number of the frame as they were.
 pub open(super) spec fn kept<B>(was: Frame<B>, left: Frame<B>) -> bool {
-    left.addr == was.addr && left.dirty == was.dirty
+    left.addr == was.addr && left.dirty == was.dirty && left.installed == was.installed
 }
 
 /// The contract of `frame_mut`: the caller gets the frame in place `f`, and what it leaves there is the frame from
-/// then on. Nothing else changes. The invariant holds again if it left the address and the dirty mark alone:
-/// they are `readdress`'s and `set_dirty`'s to change.
+/// then on. Nothing else changes. The invariant holds again if it left the address, the dirty mark and the install
+/// number alone: the first two are `readdress`'s and `set_dirty`'s to change, and nothing changes the third.
 pub open(super) spec fn frame_mut_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, r: Frame<B>, left: Frame<B>) -> bool {
     &&& old.frames@[f as int] == Some(r)
     &&& lent_frame(old, now, f, left)
@@ -203,16 +211,18 @@ pub open(super) spec fn evict_pre<B: IoBuf>(c: Cache<B>, f: u32) -> bool {
     holds_page(&c, f) && !c.frames@[f as int].unwrap().dirty
 }
 
+/// The length is for `make_room`, which ends because the map gets shorter.
 pub open(super) spec fn evict_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32) -> bool {
-    gone(old, now, f)
+    gone(old, now, f) && now.map@.len() == old.map@.len() - 1
 }
 
 /// What nothing checks: no frame holds a page of this address yet, and with one more place there are still fewer
-/// than `u32::MAX`.
+/// than `i32::MAX`. And the install number of the frame, if it has one, is one that `next_install` gave.
 pub open(super) spec fn add_frame_pre<B: IoBuf>(c: Cache<B>, frame: Frame<B>) -> bool {
     &&& inv(&c)
     &&& !c.map@.contains_key(frame.addr)
-    &&& c.free_frames@.len() > 0 || c.frames@.len() + 1 < u32::MAX
+    &&& c.free_frames@.len() > 0 || c.frames@.len() + 1 < i32::MAX
+    &&& came(Some(frame), c.installs)
 }
 
 pub open(super) spec fn add_frame_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, frame: Frame<B>, f: u32) -> bool {
@@ -260,6 +270,60 @@ pub open(super) spec fn state_of_post<B: IoBuf>(c: &Cache<B>, addr: u64, r: Page
 
 pub open(super) spec fn dirty_pages_post<B: IoBuf>(c: &Cache<B>, r: usize) -> bool {
     r == count(marks(c.frames@))
+}
+
+/// What nothing checks: fewer than `u64::MAX` evictions so far.
+pub open(super) spec fn evict_one_pre<B: IoBuf>(c: Cache<B>) -> bool {
+    inv(&c) && c.evictions < u64::MAX
+}
+
+/// The page in frame `f` left. It was clean, and its buffer was not out.
+pub open(super) spec fn left<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32) -> bool {
+    &&& holds_buf(&old, f)
+    &&& !old.frames@[f as int].unwrap().dirty
+    &&& now.frames@ == old.frames@.update(f as int, None)
+    &&& now.map@ == old.map@.remove(old.frames@[f as int].unwrap().addr)
+    &&& now.map@.len() == old.map@.len() - 1
+}
+
+/// The contract of `evict_one`: `true` if one page left, `false` if none did. Which one is not said: that depends on
+/// the "used lately" bit, of which the proofs know nothing.
+pub open(super) spec fn evict_one_post<B: IoBuf>(old: Cache<B>, now: Cache<B>, r: bool) -> bool {
+    &&& inv(&now)
+    &&& now.cache_pages == old.cache_pages && now.installs == old.installs
+    &&& if r {
+        now.evictions == old.evictions + 1 && exists|f: u32| #![trigger old.frames@[f as int]] left(old, now, f)
+    } else {
+        now == Cache { hand: now.hand, ..old }
+    }
+}
+
+/// The loop of `evict_one`: until a page leaves, only the hand moves.
+pub open(super) spec fn turning<B: IoBuf>(old: Cache<B>, now: Cache<B>, n: usize) -> bool {
+    &&& evict_one_pre(old) && inv(&now)
+    &&& n == now.frames@.len()
+    &&& now == Cache { hand: now.hand, ..old }
+}
+
+/// What nothing checks: the count of evictions has room for every page in memory.
+pub open(super) spec fn make_room_pre<B: IoBuf>(c: Cache<B>) -> bool {
+    inv(&c) && c.evictions + c.map@.len() < u64::MAX
+}
+
+/// The contract of `make_room`: a page that left was clean, and its buffer was not out. Every other frame is as before.
+pub open(super) spec fn make_room_post<B: IoBuf>(old: Cache<B>, now: Cache<B>) -> bool {
+    &&& inv(&now)
+    &&& now.cache_pages == old.cache_pages && now.installs == old.installs
+    &&& now.frames@.len() == old.frames@.len()
+    &&& forall|i: int| 0 <= i < old.frames@.len() ==> #[trigger] now.frames@[i] == old.frames@[i] || {
+        &&& now.frames@[i] is None
+        &&& !old.frames@[i].unwrap().dirty && old.frames@[i].unwrap().buf is Some
+    }
+}
+
+/// The loop of `make_room`.
+pub open(super) spec fn making_room<B: IoBuf>(old: Cache<B>, now: Cache<B>) -> bool {
+    make_room_pre(now) && make_room_post(old, now)
 }
 
 /// The loop of `count_dirty`: `n` is the count of the first `i` places.
@@ -386,6 +450,7 @@ pub(super) proof fn emptied<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32)
         now.map@ == old.map@.remove(old.frames@[f as int].unwrap().addr),
         now.free_frames@ == old.free_frames@.push(f),
         now.dirty == old.dirty,
+        same_clock(old, now),
     ensures
         mark(old.frames@[f as int]) as nat <= now.dirty,
         inv(&Cache { dirty: (now.dirty - mark(old.frames@[f as int]) as nat) as usize, ..now }),
@@ -442,6 +507,7 @@ pub(super) proof fn added<B: IoBuf>(old: Cache<B>, now: Cache<B>, frame: Frame<B
         hash_map_wf(&now.map),
         now.map@ == old.map@.insert(frame.addr, f),
         now.dirty == old.dirty,
+        same_clock(old, now),
     ensures
         now.dirty + frame.dirty as nat <= usize::MAX,
         inv(&Cache { dirty: (now.dirty + frame.dirty as nat) as usize, ..now }),
@@ -509,6 +575,7 @@ pub(super) proof fn moved<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, new: u
         now.map@ == old.map@.remove(old.frames@[f as int].unwrap().addr).insert(new, f),
         now.free_frames == old.free_frames,
         now.dirty == old.dirty,
+        same_clock(old, now),
     ensures
         inv(&now),
 {
@@ -523,8 +590,8 @@ pub(super) proof fn moved<B: IoBuf>(old: Cache<B>, now: Cache<B>, f: u32, new: u
     }
 }
 
-/// For `frame_mut`: whatever the caller leaves in the frame, the invariant holds again if the address and the dirty
-/// mark are as before.
+/// For `frame_mut`: whatever the caller leaves in the frame, the invariant holds again if the address, the dirty
+/// mark and the install number are as before.
 pub(super) proof fn lending<B: IoBuf>(old: Cache<B>, f: u32)
     requires
         holds_page(&old, f),
@@ -591,7 +658,7 @@ fn buf_keeps_its_contract<B: IoBuf>(c: &Cache<B>, f: u32) -> &[u8]
     c.buf(f)
 }
 
-// A caller of `frame_mut` that leaves the address and the dirty mark alone has the invariant again.
+// A caller of `frame_mut` that leaves the address, the dirty mark and the install number alone has the invariant again.
 #[expect(dead_code, reason = "only Verus reads it")]
 fn a_change_of_a_frame_keeps_the_invariant<B: IoBuf>(c: &mut Cache<B>, f: u32)
     requires

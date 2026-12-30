@@ -79,6 +79,11 @@ pub assume_specification<T>[ core::mem::replace::<T> ](dest: &mut T, src: T) -> 
     no_unwind
 ;
 
+/// It returns. Nothing is said of the value: `std` promises "Replaces the contained value with `val`, and returns the old
+/// contained value", but the change goes through a shared reference, and a proof does not see it. It cannot panic: it
+/// is a `mem::replace` of the content.
+pub assume_specification<T>[ core::cell::Cell::<T>::replace ](cell: &core::cell::Cell<T>, val: T) -> T;
+
 /// The hasher of the maps by address is a valid one: two hashers it builds give the same hash after the same writes.
 /// `BuildHasherDefault` makes each one with `default`, which gives the number 0, and `AddrHasher` has no other state
 /// and calls nothing that could differ from one time to the next. In the words of `vstd`'s axiom for the default
