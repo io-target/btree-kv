@@ -254,7 +254,7 @@ impl<B: IoBuf> Cache<B> {
             let Some(frame) = &self.frames[f] else {
                 continue;
             };
-            let just_came = frame.installed.is_some_and(|at| self.installs - at < fresh);
+            let just_came = matches!(frame.installed, Some(at) if self.installs - at < fresh);
             if frame.dirty || frame.buf.is_none() || just_came {
                 continue;
             }
